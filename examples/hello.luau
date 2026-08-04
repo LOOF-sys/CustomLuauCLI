@@ -1,0 +1,6 @@
+print("Hello from embedded Luau!")
+print("Host version:", host.version())
+print("Luau source version:", host.luauVersion())
+print("Platform:", host.platform())
+print("2 + 3 through C++:", host.add(2, 3))
+host.log("This message came through a C++ host binding.")

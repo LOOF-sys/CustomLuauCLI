@@ -1,0 +1,15 @@
+Custom Luau VM devirtualization report
+requested_profile: auto
+detected_profile: luraph
+detection_reason: many short-lived interpreter-shaped frames share table state across Lua handlers
+traced_instructions: 15630864
+table_accesses: 1067091
+selected_write_nodes: 500421
+selected_tables: 224
+cross_frame_vreg_tables: 192
+effect_roots: 24
+retained_branches: 18483
+llvm_optimized: true
+llvm_backend: C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\LLVM-C.dll
+file_spill_used: false
+coverage: concrete executed paths only; unexecuted virtual branches are not invented

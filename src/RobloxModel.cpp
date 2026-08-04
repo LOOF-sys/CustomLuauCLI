@@ -1,0 +1,1066 @@
+#include "RobloxModel.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+#include <type_traits>
+
+namespace roblox
+{
+namespace
+{
+std::string lower(std::string_view text)
+{
+    std::string result(text);
+    std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return result;
+}
+
+bool equalsIgnoreCase(std::string_view left, std::string_view right)
+{
+    return lower(left) == lower(right);
+}
+
+const std::unordered_map<std::string, std::string>& inheritance()
+{
+    static const std::unordered_map<std::string, std::string> values = {
+        {"DataModel", "ServiceProvider"},
+        {"ServiceProvider", "Instance"},
+        {"Workspace", "WorldRoot"},
+        {"WorldRoot", "Model"},
+        {"Model", "PVInstance"},
+        {"PVInstance", "Instance"},
+        {"Folder", "Instance"},
+        {"Actor", "Model"},
+
+        {"BasePart", "PVInstance"},
+        {"Part", "BasePart"},
+        {"MeshPart", "BasePart"},
+        {"UnionOperation", "PartOperation"},
+        {"NegateOperation", "PartOperation"},
+        {"PartOperation", "BasePart"},
+        {"SpawnLocation", "Part"},
+        {"Seat", "Part"},
+        {"VehicleSeat", "BasePart"},
+        {"TrussPart", "BasePart"},
+        {"WedgePart", "FormFactorPart"},
+        {"CornerWedgePart", "Part"},
+        {"FormFactorPart", "BasePart"},
+        {"Terrain", "BasePart"},
+
+        {"Attachment", "Instance"},
+        {"Bone", "Attachment"},
+        {"Constraint", "Instance"},
+        {"WeldConstraint", "Constraint"},
+        {"HingeConstraint", "Constraint"},
+        {"BallSocketConstraint", "Constraint"},
+        {"RopeConstraint", "Constraint"},
+        {"RodConstraint", "Constraint"},
+        {"SpringConstraint", "Constraint"},
+        {"AlignPosition", "Constraint"},
+        {"AlignOrientation", "Constraint"},
+        {"JointInstance", "Instance"},
+        {"Weld", "JointInstance"},
+        {"Motor", "JointInstance"},
+        {"Motor6D", "Motor"},
+        {"Snap", "JointInstance"},
+
+        {"LuaSourceContainer", "Instance"},
+        {"BaseScript", "LuaSourceContainer"},
+        {"Script", "BaseScript"},
+        {"LocalScript", "Script"},
+        {"ModuleScript", "LuaSourceContainer"},
+
+        {"LayerCollector", "GuiBase2d"},
+        {"ScreenGui", "LayerCollector"},
+        {"SurfaceGui", "LayerCollector"},
+        {"BillboardGui", "LayerCollector"},
+        {"GuiBase2d", "Instance"},
+        {"GuiObject", "GuiBase2d"},
+        {"Frame", "GuiObject"},
+        {"ScrollingFrame", "GuiObject"},
+        {"CanvasGroup", "GuiObject"},
+        {"GuiButton", "GuiObject"},
+        {"TextButton", "GuiButton"},
+        {"ImageButton", "GuiButton"},
+        {"TextLabel", "GuiObject"},
+        {"TextBox", "GuiObject"},
+        {"ImageLabel", "GuiObject"},
+        {"ViewportFrame", "GuiObject"},
+        {"VideoFrame", "GuiObject"},
+        {"UIComponent", "Instance"},
+        {"UIListLayout", "UIGridStyleLayout"},
+        {"UIGridLayout", "UIGridStyleLayout"},
+        {"UIPageLayout", "UIGridStyleLayout"},
+        {"UITableLayout", "UIGridStyleLayout"},
+        {"UIGridStyleLayout", "UIComponent"},
+        {"UIPadding", "UIComponent"},
+        {"UICorner", "UIComponent"},
+        {"UIStroke", "UIComponent"},
+        {"UIScale", "UIComponent"},
+        {"UIAspectRatioConstraint", "UIComponent"},
+        {"UISizeConstraint", "UIComponent"},
+        {"UITextSizeConstraint", "UIComponent"},
+        {"UIGradient", "UIComponent"},
+
+        {"ValueBase", "Instance"},
+        {"BoolValue", "ValueBase"},
+        {"IntValue", "ValueBase"},
+        {"NumberValue", "ValueBase"},
+        {"StringValue", "ValueBase"},
+        {"ObjectValue", "ValueBase"},
+        {"Vector3Value", "ValueBase"},
+        {"CFrameValue", "ValueBase"},
+        {"Color3Value", "ValueBase"},
+        {"BrickColorValue", "ValueBase"},
+
+        {"Camera", "PVInstance"},
+        {"Humanoid", "Instance"},
+        {"Animator", "Instance"},
+        {"Animation", "Instance"},
+        {"AnimationTrack", "Instance"},
+        {"Sound", "Instance"},
+        {"Decal", "FaceInstance"},
+        {"Texture", "Decal"},
+        {"FaceInstance", "Instance"},
+        {"SpecialMesh", "FileMesh"},
+        {"FileMesh", "DataModelMesh"},
+        {"DataModelMesh", "Instance"},
+        {"ClickDetector", "Instance"},
+        {"ProximityPrompt", "Instance"},
+        {"TouchTransmitter", "Instance"},
+        {"ParticleEmitter", "Instance"},
+        {"Beam", "Instance"},
+        {"Trail", "Instance"},
+        {"Highlight", "Instance"},
+        {"SelectionBox", "Instance"},
+        {"SelectionSphere", "Instance"},
+
+        {"Backpack", "Instance"},
+        {"PlayerGui", "LayerCollector"},
+        {"PlayerScripts", "Instance"},
+        {"Tool", "BackpackItem"},
+        {"HopperBin", "BackpackItem"},
+        {"BackpackItem", "Instance"},
+        {"Player", "Instance"},
+        {"Team", "Instance"},
+
+        {"Tween", "Instance"},
+        {"RBXScriptConnection", "Instance"},
+
+        {"Service", "Instance"},
+        {"Players", "Service"},
+        {"ReplicatedStorage", "Service"},
+        {"ReplicatedFirst", "Service"},
+        {"ServerStorage", "Service"},
+        {"ServerScriptService", "Service"},
+        {"StarterGui", "Service"},
+        {"StarterPlayer", "Service"},
+        {"Lighting", "Service"},
+        {"SoundService", "Service"},
+        {"TweenService", "Service"},
+        {"RunService", "Service"},
+        {"UserInputService", "Service"},
+        {"ContextActionService", "Service"},
+        {"HttpService", "Service"},
+        {"CollectionService", "Service"},
+        {"Debris", "Service"},
+        {"MarketplaceService", "Service"},
+        {"Teams", "Service"},
+        {"TextService", "Service"},
+        {"GuiService", "Service"},
+        {"CoreGui", "Service"},
+        {"Stats", "Service"},
+        {"TestService", "Service"},
+        {"InsertService", "Service"},
+        {"LocalizationService", "Service"},
+        {"TeleportService", "Service"},
+        {"PathfindingService", "Service"},
+        {"PhysicsService", "Service"},
+        {"BadgeService", "Service"},
+        {"Chat", "Service"},
+        {"MaterialService", "Service"},
+        {"MemoryStoreService", "Service"},
+        {"MessagingService", "Service"},
+        {"PolicyService", "Service"},
+        {"ProximityPromptService", "Service"},
+        {"VRService", "Service"},
+        {"VoiceChatService", "Service"},
+    };
+    return values;
+}
+
+void appendDescendants(const std::shared_ptr<Instance>& instance, std::vector<std::shared_ptr<Instance>>& output)
+{
+    for (const std::shared_ptr<Instance>& child : instance->children())
+    {
+        output.push_back(child);
+        appendDescendants(child, output);
+    }
+}
+
+std::vector<std::shared_ptr<Instance>> ancestorChain(std::shared_ptr<Instance> instance)
+{
+    std::vector<std::shared_ptr<Instance>> output;
+    while (instance)
+    {
+        output.push_back(instance);
+        instance = instance->parent();
+    }
+    return output;
+}
+
+std::vector<std::string> splitPath(std::string_view path)
+{
+    std::string normalized(path);
+
+    // Accept common command-line forms such as game:GetService("ReplicatedStorage").Folder.
+    for (;;)
+    {
+        const std::size_t call = normalized.find(":GetService(");
+        if (call == std::string::npos)
+            break;
+        const std::size_t quote = normalized.find_first_of("\"'", call + 12);
+        if (quote == std::string::npos)
+            break;
+        const char quoteCharacter = normalized[quote];
+        const std::size_t endQuote = normalized.find(quoteCharacter, quote + 1);
+        const std::size_t close = endQuote == std::string::npos ? std::string::npos : normalized.find(')', endQuote + 1);
+        if (endQuote == std::string::npos || close == std::string::npos)
+            break;
+        const std::string service = normalized.substr(quote + 1, endQuote - quote - 1);
+        normalized.replace(call, close - call + 1, "." + service);
+    }
+
+    std::vector<std::string> parts;
+    std::string current;
+    bool quoted = false;
+    char quoteCharacter = '\0';
+    for (char character : normalized)
+    {
+        if ((character == '\'' || character == '\"'))
+        {
+            if (!quoted)
+            {
+                quoted = true;
+                quoteCharacter = character;
+                continue;
+            }
+            if (quoteCharacter == character)
+            {
+                quoted = false;
+                continue;
+            }
+        }
+
+        if (!quoted && (character == '.' || character == '/' || character == '\\'))
+        {
+            if (!current.empty())
+            {
+                parts.push_back(current);
+                current.clear();
+            }
+        }
+        else if (!std::isspace(static_cast<unsigned char>(character)) || quoted)
+        {
+            current.push_back(character);
+        }
+    }
+    if (!current.empty())
+        parts.push_back(current);
+    return parts;
+}
+} // namespace
+
+std::uint64_t Instance::id() const noexcept { return id_; }
+const std::string& Instance::className() const noexcept { return className_; }
+const std::string& Instance::name() const noexcept { return name_; }
+bool Instance::destroyed() const noexcept { return destroyed_; }
+bool Instance::archivable() const noexcept { return archivable_; }
+std::shared_ptr<Instance> Instance::parent() const { return parent_.lock(); }
+const std::vector<std::shared_ptr<Instance>>& Instance::children() const noexcept { return children_; }
+const std::unordered_map<std::string, Value>& Instance::properties() const noexcept { return properties_; }
+const std::unordered_map<std::string, Value>& Instance::attributes() const noexcept { return attributes_; }
+
+Instance::Instance(DataModel* owner, std::uint64_t id, std::string className)
+    : owner_(owner)
+    , id_(id)
+    , className_(std::move(className))
+    , name_(className_)
+{
+    initializeDefaults();
+}
+
+void Instance::initializeDefaults()
+{
+    properties_["Name"] = name_;
+    properties_["Archivable"] = true;
+
+    if (DataModel::classIsA(className_, "BasePart"))
+    {
+        properties_["Position"] = Vector3{};
+        properties_["Size"] = Vector3{4.0, 1.0, 2.0};
+        properties_["CFrame"] = CFrame{};
+        properties_["Color"] = Color3{0.639, 0.635, 0.647};
+        properties_["Transparency"] = 0.0;
+        properties_["LocalTransparencyModifier"] = 0.0;
+        properties_["Anchored"] = false;
+        properties_["CanCollide"] = true;
+        properties_["CanTouch"] = true;
+        properties_["CanQuery"] = true;
+        properties_["Material"] = EnumValue{"Material", "Plastic", 256};
+        properties_["Reflectance"] = 0.0;
+        properties_["AssemblyLinearVelocity"] = Vector3{};
+        properties_["AssemblyAngularVelocity"] = Vector3{};
+    }
+
+    if (DataModel::isLayerCollector(className_))
+    {
+        properties_["Enabled"] = true;
+        properties_["DisplayOrder"] = std::int64_t{0};
+        properties_["IgnoreGuiInset"] = false;
+        properties_["ResetOnSpawn"] = true;
+    }
+
+    if (DataModel::isGuiObject(className_))
+    {
+        properties_["Position"] = UDim2{};
+        properties_["Size"] = UDim2{UDim{0.0, 100}, UDim{0.0, 100}};
+        properties_["AnchorPoint"] = Vector2{};
+        properties_["AbsolutePosition"] = Vector2{};
+        properties_["AbsoluteSize"] = Vector2{100.0, 100.0};
+        properties_["Visible"] = true;
+        properties_["Active"] = false;
+        properties_["Selectable"] = false;
+        properties_["ClipsDescendants"] = false;
+        properties_["BackgroundColor3"] = Color3{1.0, 1.0, 1.0};
+        properties_["BackgroundTransparency"] = 0.0;
+        properties_["BorderColor3"] = Color3{};
+        properties_["BorderSizePixel"] = std::int64_t{1};
+        properties_["Rotation"] = 0.0;
+        properties_["ZIndex"] = std::int64_t{1};
+        properties_["LayoutOrder"] = std::int64_t{0};
+    }
+
+    if (className_ == "TextLabel" || className_ == "TextButton" || className_ == "TextBox")
+    {
+        properties_["Text"] = std::string{};
+        properties_["TextColor3"] = Color3{};
+        properties_["TextTransparency"] = 0.0;
+        properties_["TextSize"] = 14.0;
+        properties_["TextScaled"] = false;
+        properties_["TextWrapped"] = false;
+        properties_["RichText"] = false;
+        properties_["Font"] = EnumValue{"Font", "Legacy", 0};
+    }
+
+    if (className_ == "ImageLabel" || className_ == "ImageButton")
+    {
+        properties_["Image"] = std::string{};
+        properties_["ImageColor3"] = Color3{1.0, 1.0, 1.0};
+        properties_["ImageTransparency"] = 0.0;
+    }
+
+    if (className_ == "Camera")
+    {
+        properties_["CFrame"] = CFrame{Vector3{0.0, 8.0, 18.0}};
+        properties_["Focus"] = CFrame{};
+        properties_["FieldOfView"] = 70.0;
+        properties_["CameraType"] = EnumValue{"CameraType", "Custom", 5};
+    }
+
+    if (className_ == "Humanoid")
+    {
+        properties_["Health"] = 100.0;
+        properties_["MaxHealth"] = 100.0;
+        properties_["WalkSpeed"] = 16.0;
+        properties_["JumpPower"] = 50.0;
+        properties_["HipHeight"] = 0.0;
+        properties_["AutoRotate"] = true;
+    }
+
+    if (className_ == "Player")
+    {
+        properties_["UserId"] = std::int64_t{0};
+        properties_["DisplayName"] = name_;
+        properties_["AccountAge"] = std::int64_t{0};
+    }
+
+    if (className_ == "Sound")
+    {
+        properties_["SoundId"] = std::string{};
+        properties_["Volume"] = 0.5;
+        properties_["PlaybackSpeed"] = 1.0;
+        properties_["Playing"] = false;
+        properties_["Looped"] = false;
+    }
+
+    if (className_ == "BoolValue") properties_["Value"] = false;
+    if (className_ == "IntValue") properties_["Value"] = std::int64_t{0};
+    if (className_ == "NumberValue") properties_["Value"] = 0.0;
+    if (className_ == "StringValue") properties_["Value"] = std::string{};
+    if (className_ == "ObjectValue") properties_["Value"] = InstanceRef{};
+    if (className_ == "Vector3Value") properties_["Value"] = Vector3{};
+    if (className_ == "CFrameValue") properties_["Value"] = CFrame{};
+    if (className_ == "Color3Value") properties_["Value"] = Color3{};
+
+    if (DataModel::classIsA(className_, "LuaSourceContainer"))
+    {
+        properties_["Source"] = std::string{};
+        properties_["Disabled"] = false;
+    }
+}
+
+void Instance::setName(std::string name)
+{
+    if (name_ == name)
+        return;
+    name_ = std::move(name);
+    properties_["Name"] = name_;
+    if (owner_)
+        owner_->emit({ModelEventType::PropertyChanged, shared_from_this(), {}, "Name"});
+}
+
+bool Instance::setParent(const std::shared_ptr<Instance>& newParent, std::string& error)
+{
+    if (destroyed_)
+    {
+        error = "cannot parent a destroyed Instance";
+        return false;
+    }
+    if (newParent && newParent.get() == this)
+    {
+        error = "an Instance cannot be parented to itself";
+        return false;
+    }
+    if (newParent && newParent->isDescendantOf(shared_from_this()))
+    {
+        error = "parent assignment would create an ancestry cycle";
+        return false;
+    }
+
+    std::shared_ptr<Instance> oldParent = parent_.lock();
+    if (oldParent == newParent)
+        return true;
+
+    const std::vector<std::shared_ptr<Instance>> subtree = [&]() {
+        std::vector<std::shared_ptr<Instance>> values{shared_from_this()};
+        appendDescendants(shared_from_this(), values);
+        return values;
+    }();
+    const std::vector<std::shared_ptr<Instance>> oldAncestors = ancestorChain(oldParent);
+
+    if (owner_)
+    {
+        for (const std::shared_ptr<Instance>& ancestor : oldAncestors)
+            for (const std::shared_ptr<Instance>& descendant : subtree)
+                owner_->emit({ModelEventType::DescendantRemoving, ancestor, descendant, {}});
+    }
+
+    if (oldParent)
+    {
+        oldParent->removeChildPointer(this);
+        if (owner_)
+            owner_->emit({ModelEventType::ChildRemoved, oldParent, shared_from_this(), {}});
+    }
+
+    parent_ = newParent;
+    if (newParent)
+    {
+        newParent->children_.push_back(shared_from_this());
+        if (owner_)
+            owner_->emit({ModelEventType::ChildAdded, newParent, shared_from_this(), {}});
+    }
+
+    if (owner_)
+    {
+        const std::vector<std::shared_ptr<Instance>> newAncestors = ancestorChain(newParent);
+        for (const std::shared_ptr<Instance>& ancestor : newAncestors)
+            for (const std::shared_ptr<Instance>& descendant : subtree)
+                owner_->emit({ModelEventType::DescendantAdded, ancestor, descendant, {}});
+        owner_->emit({ModelEventType::AncestryChanged, shared_from_this(), newParent, {}});
+        owner_->emit({ModelEventType::PropertyChanged, shared_from_this(), {}, "Parent"});
+    }
+    return true;
+}
+
+void Instance::setArchivable(bool value)
+{
+    if (archivable_ == value)
+        return;
+    archivable_ = value;
+    properties_["Archivable"] = value;
+    if (owner_)
+        owner_->emit({ModelEventType::PropertyChanged, shared_from_this(), {}, "Archivable"});
+}
+
+void Instance::setProperty(std::string name, Value value)
+{
+    if (name == "Name")
+    {
+        setName(valueToString(value));
+        return;
+    }
+    if (name == "Archivable")
+    {
+        setArchivable(valueToBoolean(value, true));
+        return;
+    }
+
+    if (name == "CFrame")
+    {
+        const CFrame frame = valueToCFrame(value);
+        properties_["CFrame"] = frame;
+        properties_["Position"] = frame.position;
+    }
+    else if (name == "Position" && DataModel::classIsA(className_, "BasePart"))
+    {
+        const Vector3 position = valueToVector3(value);
+        properties_["Position"] = position;
+        CFrame frame = valueToCFrame(properties_["CFrame"]);
+        frame.position = position;
+        properties_["CFrame"] = frame;
+    }
+    else
+    {
+        properties_[name] = std::move(value);
+    }
+
+    if (owner_)
+        owner_->emit({ModelEventType::PropertyChanged, shared_from_this(), {}, std::move(name)});
+}
+
+void Instance::setAttribute(std::string name, Value value)
+{
+    attributes_[name] = std::move(value);
+    if (owner_)
+        owner_->emit({ModelEventType::AttributeChanged, shared_from_this(), {}, std::move(name)});
+}
+
+void Instance::removeAttribute(std::string_view name)
+{
+    if (attributes_.erase(std::string(name)) != 0 && owner_)
+        owner_->emit({ModelEventType::AttributeChanged, shared_from_this(), {}, std::string(name)});
+}
+
+const Value* Instance::property(std::string_view name) const
+{
+    const auto iterator = properties_.find(std::string(name));
+    return iterator == properties_.end() ? nullptr : &iterator->second;
+}
+
+const Value* Instance::attribute(std::string_view name) const
+{
+    const auto iterator = attributes_.find(std::string(name));
+    return iterator == attributes_.end() ? nullptr : &iterator->second;
+}
+
+std::shared_ptr<Instance> Instance::findFirstChild(std::string_view childName, bool recursive) const
+{
+    for (const std::shared_ptr<Instance>& child : children_)
+    {
+        if (child->name() == childName)
+            return child;
+    }
+    if (recursive)
+    {
+        for (const std::shared_ptr<Instance>& child : children_)
+            if (std::shared_ptr<Instance> found = child->findFirstChild(childName, true))
+                return found;
+    }
+    return {};
+}
+
+std::shared_ptr<Instance> Instance::findFirstChildOfClass(std::string_view className, bool recursive) const
+{
+    for (const std::shared_ptr<Instance>& child : children_)
+    {
+        if (child->className() == className)
+            return child;
+    }
+    if (recursive)
+    {
+        for (const std::shared_ptr<Instance>& child : children_)
+            if (std::shared_ptr<Instance> found = child->findFirstChildOfClass(className, true))
+                return found;
+    }
+    return {};
+}
+
+std::shared_ptr<Instance> Instance::findFirstAncestor(std::string_view ancestorName) const
+{
+    std::shared_ptr<Instance> current = parent();
+    while (current)
+    {
+        if (current->name() == ancestorName)
+            return current;
+        current = current->parent();
+    }
+    return {};
+}
+
+std::shared_ptr<Instance> Instance::findFirstAncestorOfClass(std::string_view className) const
+{
+    std::shared_ptr<Instance> current = parent();
+    while (current)
+    {
+        if (current->className() == className)
+            return current;
+        current = current->parent();
+    }
+    return {};
+}
+
+std::vector<std::shared_ptr<Instance>> Instance::descendants() const
+{
+    std::vector<std::shared_ptr<Instance>> result;
+    appendDescendants(const_cast<Instance*>(this)->shared_from_this(), result);
+    return result;
+}
+
+bool Instance::isDescendantOf(const std::shared_ptr<Instance>& other) const
+{
+    if (!other)
+        return false;
+    std::shared_ptr<Instance> current = parent();
+    while (current)
+    {
+        if (current == other)
+            return true;
+        current = current->parent();
+    }
+    return false;
+}
+
+bool Instance::isAncestorOf(const std::shared_ptr<Instance>& other) const
+{
+    return other && other->isDescendantOf(const_cast<Instance*>(this)->shared_from_this());
+}
+
+bool Instance::isA(std::string_view className) const
+{
+    return DataModel::classIsA(className_, className);
+}
+
+std::string Instance::fullName() const
+{
+    std::vector<std::string> components;
+    const Instance* current = this;
+    while (current)
+    {
+        const std::shared_ptr<Instance> currentParent = current->parent();
+        if (!currentParent)
+        {
+            if (current->className() != "DataModel")
+                components.push_back(current->name());
+            break;
+        }
+        components.push_back(current->name());
+        if (currentParent->className() == "DataModel")
+            break;
+        current = currentParent.get();
+    }
+
+    std::reverse(components.begin(), components.end());
+    std::ostringstream output;
+    for (std::size_t index = 0; index < components.size(); ++index)
+    {
+        if (index != 0)
+            output << '.';
+        output << components[index];
+    }
+    return output.str();
+}
+
+std::shared_ptr<Instance> Instance::clone() const
+{
+    if (!owner_ || !archivable_ || destroyed_)
+        return {};
+
+    std::shared_ptr<Instance> result = owner_->createInstance(className_);
+    result->name_ = name_;
+    result->archivable_ = archivable_;
+    result->properties_ = properties_;
+    result->attributes_ = attributes_;
+    for (const std::shared_ptr<Instance>& child : children_)
+    {
+        if (std::shared_ptr<Instance> clonedChild = child->clone())
+        {
+            std::string ignored;
+            clonedChild->setParent(result, ignored);
+        }
+    }
+    return result;
+}
+
+void Instance::clearAllChildren()
+{
+    std::vector<std::shared_ptr<Instance>> copy = children_;
+    for (const std::shared_ptr<Instance>& child : copy)
+        child->destroy();
+}
+
+void Instance::destroy()
+{
+    if (destroyed_)
+        return;
+    if (owner_)
+        owner_->emit({ModelEventType::Destroying, shared_from_this(), {}, {}});
+    clearAllChildren();
+    std::string ignored;
+    setParent({}, ignored);
+    destroyed_ = true;
+}
+
+void Instance::removeChildPointer(const Instance* child)
+{
+    children_.erase(
+        std::remove_if(children_.begin(), children_.end(), [child](const std::shared_ptr<Instance>& value) {
+            return value.get() == child;
+        }),
+        children_.end()
+    );
+}
+
+DataModel::DataModel()
+{
+    root_ = std::shared_ptr<Instance>(new Instance(this, nextId_++, "DataModel"));
+    root_->name_ = "game";
+    root_->properties_["Name"] = std::string("game");
+    createDefaultServices();
+}
+
+std::shared_ptr<Instance> DataModel::root() const { return root_; }
+std::shared_ptr<Instance> DataModel::workspace() const { return workspace_.lock(); }
+std::shared_ptr<Instance> DataModel::localPlayer() const { return localPlayer_.lock(); }
+
+std::shared_ptr<Instance> DataModel::createInstance(std::string className)
+{
+    if (className.empty())
+        className = "Folder";
+    return std::shared_ptr<Instance>(new Instance(this, nextId_++, std::move(className)));
+}
+
+std::shared_ptr<Instance> DataModel::getService(std::string_view className)
+{
+    const std::string key = lower(className);
+    const auto iterator = services_.find(key);
+    if (iterator != services_.end())
+    {
+        if (std::shared_ptr<Instance> existing = iterator->second.lock())
+            return existing;
+    }
+
+    std::shared_ptr<Instance> service = createInstance(std::string(className));
+    service->name_ = std::string(className);
+    service->properties_["Name"] = service->name_;
+    std::string error;
+    service->setParent(root_, error);
+    services_[key] = service;
+    if (className == "Workspace")
+        workspace_ = service;
+    return service;
+}
+
+std::shared_ptr<Instance> DataModel::findService(std::string_view className) const
+{
+    const auto iterator = services_.find(lower(className));
+    return iterator == services_.end() ? std::shared_ptr<Instance>{} : iterator->second.lock();
+}
+
+std::shared_ptr<Instance> DataModel::findPath(std::string_view path) const
+{
+    const std::vector<std::string> parts = splitPath(path);
+    if (parts.empty())
+        return root_;
+
+    std::size_t index = 0;
+    std::shared_ptr<Instance> current = root_;
+    if (equalsIgnoreCase(parts[0], "game") || equalsIgnoreCase(parts[0], "DataModel"))
+        ++index;
+    else if (equalsIgnoreCase(parts[0], "workspace"))
+    {
+        current = workspace();
+        ++index;
+    }
+
+    for (; index < parts.size() && current; ++index)
+    {
+        const std::string& part = parts[index];
+        std::shared_ptr<Instance> next = current->findFirstChild(part, false);
+        if (!next && current == root_)
+        {
+            // Services are commonly referenced with class names whose case differs from Name.
+            for (const std::shared_ptr<Instance>& child : root_->children())
+            {
+                if (equalsIgnoreCase(child->name(), part) || equalsIgnoreCase(child->className(), part))
+                {
+                    next = child;
+                    break;
+                }
+            }
+        }
+        current = next;
+    }
+    return current;
+}
+
+std::vector<std::shared_ptr<Instance>> DataModel::allInstances() const
+{
+    std::vector<std::shared_ptr<Instance>> result{root_};
+    appendDescendants(root_, result);
+    return result;
+}
+
+void DataModel::setEventSink(EventSink sink)
+{
+    eventSink_ = std::move(sink);
+}
+
+void DataModel::emit(ModelEvent event) const
+{
+    if (eventSink_)
+        eventSink_(event);
+}
+
+void DataModel::attachRoots(const std::vector<std::shared_ptr<Instance>>& roots, const std::shared_ptr<Instance>& parent)
+{
+    for (const std::shared_ptr<Instance>& instance : roots)
+    {
+        std::string error;
+        instance->setParent(parent, error);
+    }
+}
+
+bool DataModel::classIsA(std::string_view className, std::string_view target)
+{
+    if (className == target || target == "Instance")
+        return true;
+
+    const std::string original(className);
+    std::string current(original);
+    std::unordered_set<std::string> visited;
+    while (!current.empty() && visited.insert(current).second)
+    {
+        const auto iterator = inheritance().find(current);
+        if (iterator == inheritance().end())
+            break;
+        current = iterator->second;
+        if (current == target)
+            return true;
+    }
+
+    // Unknown Roblox classes are still Instances. Service suffixes receive a useful fallback.
+    if (target == "Service" && original.ends_with("Service"))
+        return true;
+    return false;
+}
+
+bool DataModel::isRenderablePart(std::string_view className)
+{
+    return classIsA(className, "BasePart") && className != "Terrain";
+}
+
+bool DataModel::isGuiObject(std::string_view className)
+{
+    return classIsA(className, "GuiObject");
+}
+
+bool DataModel::isGuiButton(std::string_view className)
+{
+    return classIsA(className, "GuiButton");
+}
+
+bool DataModel::isLayerCollector(std::string_view className)
+{
+    return classIsA(className, "LayerCollector");
+}
+
+bool DataModel::isServiceClass(std::string_view className)
+{
+    return classIsA(className, "Service") || className == "Workspace" || className == "DataModel";
+}
+
+void DataModel::createDefaultServices()
+{
+    static constexpr std::string_view serviceNames[] = {
+        "Workspace", "Players", "ReplicatedStorage", "ReplicatedFirst", "ServerStorage",
+        "ServerScriptService", "StarterGui", "StarterPlayer", "Lighting", "SoundService",
+        "TweenService", "RunService", "UserInputService", "ContextActionService", "HttpService",
+        "CollectionService", "Debris", "MarketplaceService", "Teams", "TextService", "GuiService",
+        "CoreGui", "Stats", "TestService", "InsertService", "LocalizationService", "TeleportService",
+        "PathfindingService", "PhysicsService", "ProximityPromptService", "MaterialService",
+    };
+
+    for (std::string_view name : serviceNames)
+        (void)getService(name);
+
+    std::shared_ptr<Instance> camera = createInstance("Camera");
+    camera->setName("Camera");
+    std::string error;
+    camera->setParent(workspace(), error);
+    workspace()->setProperty("CurrentCamera", InstanceRef{camera});
+
+    std::shared_ptr<Instance> player = createInstance("Player");
+    player->setName("LocalPlayer");
+    player->setProperty("DisplayName", std::string("LocalPlayer"));
+    player->setParent(getService("Players"), error);
+    localPlayer_ = player;
+    getService("Players")->setProperty("LocalPlayer", InstanceRef{player});
+
+    for (std::string_view childClass : {"PlayerGui", "PlayerScripts", "Backpack"})
+    {
+        std::shared_ptr<Instance> child = createInstance(std::string(childClass));
+        child->setName(std::string(childClass));
+        child->setParent(player, error);
+    }
+
+    std::shared_ptr<Instance> character = createInstance("Model");
+    character->setName("LocalPlayer");
+    character->setParent(workspace(), error);
+    player->setProperty("Character", InstanceRef{character});
+
+    std::shared_ptr<Instance> humanoid = createInstance("Humanoid");
+    humanoid->setName("Humanoid");
+    humanoid->setParent(character, error);
+
+    std::shared_ptr<Instance> rootPart = createInstance("Part");
+    rootPart->setName("HumanoidRootPart");
+    rootPart->setProperty("Anchored", true);
+    rootPart->setProperty("Transparency", 1.0);
+    rootPart->setParent(character, error);
+    character->setProperty("PrimaryPart", InstanceRef{rootPart});
+}
+
+std::string valueToString(const Value& value)
+{
+    return std::visit([](const auto& item) -> std::string {
+        using T = std::decay_t<decltype(item)>;
+        if constexpr (std::is_same_v<T, std::monostate>) return "nil";
+        else if constexpr (std::is_same_v<T, bool>) return item ? "true" : "false";
+        else if constexpr (std::is_same_v<T, std::int64_t>) return std::to_string(item);
+        else if constexpr (std::is_same_v<T, double>)
+        {
+            std::ostringstream stream;
+            stream << std::setprecision(15) << item;
+            return stream.str();
+        }
+        else if constexpr (std::is_same_v<T, std::string>) return item;
+        else if constexpr (std::is_same_v<T, Vector2>) return std::to_string(item.x) + ", " + std::to_string(item.y);
+        else if constexpr (std::is_same_v<T, Vector3>) return std::to_string(item.x) + ", " + std::to_string(item.y) + ", " + std::to_string(item.z);
+        else if constexpr (std::is_same_v<T, Color3>) return std::to_string(item.r) + ", " + std::to_string(item.g) + ", " + std::to_string(item.b);
+        else if constexpr (std::is_same_v<T, UDim>) return "{" + std::to_string(item.scale) + ", " + std::to_string(item.offset) + "}";
+        else if constexpr (std::is_same_v<T, UDim2>) return "{" + std::to_string(item.x.scale) + ", " + std::to_string(item.x.offset) + "}, {" + std::to_string(item.y.scale) + ", " + std::to_string(item.y.offset) + "}";
+        else if constexpr (std::is_same_v<T, CFrame>) return std::to_string(item.position.x) + ", " + std::to_string(item.position.y) + ", " + std::to_string(item.position.z);
+        else if constexpr (std::is_same_v<T, NumberRange>) return std::to_string(item.minimum) + " " + std::to_string(item.maximum);
+        else if constexpr (std::is_same_v<T, Rect>) return "Rect";
+        else if constexpr (std::is_same_v<T, EnumValue>) return "Enum." + item.enumName + "." + item.itemName;
+        else if constexpr (std::is_same_v<T, InstanceRef>)
+        {
+            if (std::shared_ptr<Instance> instance = item.value.lock())
+                return instance->fullName();
+            return "nil";
+        }
+        else return {};
+    }, value);
+}
+
+double valueToNumber(const Value& value, double fallback)
+{
+    if (const auto* number = std::get_if<double>(&value)) return *number;
+    if (const auto* integer = std::get_if<std::int64_t>(&value)) return static_cast<double>(*integer);
+    if (const auto* boolean = std::get_if<bool>(&value)) return *boolean ? 1.0 : 0.0;
+    return fallback;
+}
+
+bool valueToBoolean(const Value& value, bool fallback)
+{
+    if (const auto* boolean = std::get_if<bool>(&value)) return *boolean;
+    if (const auto* number = std::get_if<double>(&value)) return *number != 0.0;
+    if (const auto* integer = std::get_if<std::int64_t>(&value)) return *integer != 0;
+    return fallback;
+}
+
+Vector2 valueToVector2(const Value& value, Vector2 fallback)
+{
+    if (const auto* vector = std::get_if<Vector2>(&value)) return *vector;
+    return fallback;
+}
+
+Vector3 valueToVector3(const Value& value, Vector3 fallback)
+{
+    if (const auto* vector = std::get_if<Vector3>(&value)) return *vector;
+    if (const auto* frame = std::get_if<CFrame>(&value)) return frame->position;
+    return fallback;
+}
+
+Color3 valueToColor3(const Value& value, Color3 fallback)
+{
+    if (const auto* color = std::get_if<Color3>(&value)) return *color;
+    return fallback;
+}
+
+UDim2 valueToUDim2(const Value& value, UDim2 fallback)
+{
+    if (const auto* dimension = std::get_if<UDim2>(&value)) return *dimension;
+    return fallback;
+}
+
+CFrame valueToCFrame(const Value& value, CFrame fallback)
+{
+    if (const auto* frame = std::get_if<CFrame>(&value)) return *frame;
+    if (const auto* position = std::get_if<Vector3>(&value))
+    {
+        fallback.position = *position;
+        return fallback;
+    }
+    return fallback;
+}
+
+CFrame cframeFromEuler(double xRadians, double yRadians, double zRadians, Vector3 position)
+{
+    const double cx = std::cos(xRadians), sx = std::sin(xRadians);
+    const double cy = std::cos(yRadians), sy = std::sin(yRadians);
+    const double cz = std::cos(zRadians), sz = std::sin(zRadians);
+
+    // Roblox CFrame.Angles uses XYZ intrinsic rotations. This matrix is adequate for the offline renderer.
+    CFrame frame;
+    frame.position = position;
+    frame.rotation = {
+        cy * cz, -cy * sz, sy,
+        sx * sy * cz + cx * sz, -sx * sy * sz + cx * cz, -sx * cy,
+        -cx * sy * cz + sx * sz, cx * sy * sz + sx * cz, cx * cy,
+    };
+    return frame;
+}
+
+CFrame multiply(const CFrame& left, const CFrame& right)
+{
+    CFrame result;
+    for (int row = 0; row < 3; ++row)
+    {
+        for (int column = 0; column < 3; ++column)
+        {
+            result.rotation[row * 3 + column] = 0.0;
+            for (int inner = 0; inner < 3; ++inner)
+                result.rotation[row * 3 + column] += left.rotation[row * 3 + inner] * right.rotation[inner * 3 + column];
+        }
+    }
+    result.position = transformPoint(left, right.position);
+    return result;
+}
+
+Vector3 transformPoint(const CFrame& frame, const Vector3& point)
+{
+    return {
+        frame.position.x + frame.rotation[0] * point.x + frame.rotation[1] * point.y + frame.rotation[2] * point.z,
+        frame.position.y + frame.rotation[3] * point.x + frame.rotation[4] * point.y + frame.rotation[5] * point.z,
+        frame.position.z + frame.rotation[6] * point.x + frame.rotation[7] * point.y + frame.rotation[8] * point.z,
+    };
+}
+} // namespace roblox

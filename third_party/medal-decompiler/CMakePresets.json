@@ -1,0 +1,210 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "vs2022-x64",
+      "displayName": "Visual Studio 2022 - x64",
+      "description": "Multi-configuration Visual Studio 2022 build with the CLI, local server, and tests.",
+      "generator": "Visual Studio 17 2022",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "installDir": "${sourceDir}/out/install/${presetName}",
+      "cacheVariables": {
+        "MEDAL_BUILD_CLI": "ON",
+        "MEDAL_BUILD_SERVER": "ON",
+        "MEDAL_BUILD_TESTS": "ON",
+        "MEDAL_BUILD_EXAMPLES": "OFF",
+        "MEDAL_WARNINGS_AS_ERRORS": "OFF",
+        "MEDAL_STATIC_CRT": "OFF"
+      }
+    },
+    {
+      "name": "vs2022-x64-static",
+      "displayName": "Visual Studio 2022 - x64 - static CRT",
+      "description": "Visual Studio 2022 build using /MT or /MTd instead of the DLL runtime.",
+      "inherits": "vs2022-x64",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "installDir": "${sourceDir}/out/install/${presetName}",
+      "cacheVariables": {
+        "MEDAL_STATIC_CRT": "ON"
+      }
+    },
+    {
+      "name": "ninja-debug",
+      "displayName": "Ninja - Debug",
+      "description": "Portable single-configuration developer build.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "installDir": "${sourceDir}/out/install/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "MEDAL_BUILD_CLI": "ON",
+        "MEDAL_BUILD_SERVER": "ON",
+        "MEDAL_BUILD_TESTS": "ON",
+        "MEDAL_BUILD_EXAMPLES": "ON",
+        "MEDAL_WARNINGS_AS_ERRORS": "ON"
+      }
+    },
+    {
+      "name": "ninja-release",
+      "displayName": "Ninja - Release",
+      "inherits": "ninja-debug",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "installDir": "${sourceDir}/out/install/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "MEDAL_BUILD_EXAMPLES": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "vs2022-debug",
+      "displayName": "Build Visual Studio 2022 Debug",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Debug"
+    },
+    {
+      "name": "vs2022-release",
+      "displayName": "Build Visual Studio 2022 Release",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Release"
+    },
+    {
+      "name": "vs2022-static-debug",
+      "displayName": "Build Visual Studio 2022 static CRT Debug",
+      "configurePreset": "vs2022-x64-static",
+      "configuration": "Debug"
+    },
+    {
+      "name": "vs2022-static-release",
+      "displayName": "Build Visual Studio 2022 static CRT Release",
+      "configurePreset": "vs2022-x64-static",
+      "configuration": "Release"
+    },
+    {
+      "name": "ninja-debug",
+      "configurePreset": "ninja-debug"
+    },
+    {
+      "name": "ninja-release",
+      "configurePreset": "ninja-release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "vs2022-debug",
+      "displayName": "Test Visual Studio 2022 Debug",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "vs2022-release",
+      "displayName": "Test Visual Studio 2022 Release",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "vs2022-static-debug",
+      "displayName": "Test Visual Studio 2022 static CRT Debug",
+      "configurePreset": "vs2022-x64-static",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "vs2022-static-release",
+      "displayName": "Test Visual Studio 2022 static CRT Release",
+      "configurePreset": "vs2022-x64-static",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "ninja-debug",
+      "configurePreset": "ninja-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "ninja-release",
+      "configurePreset": "ninja-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "vs2022-release",
+      "displayName": "Configure, build, and test Visual Studio 2022 Release",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "vs2022-x64"
+        },
+        {
+          "type": "build",
+          "name": "vs2022-release"
+        },
+        {
+          "type": "test",
+          "name": "vs2022-release"
+        }
+      ]
+    },
+    {
+      "name": "ninja-debug",
+      "displayName": "Configure, build, and test Ninja Debug",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "ninja-debug"
+        },
+        {
+          "type": "build",
+          "name": "ninja-debug"
+        },
+        {
+          "type": "test",
+          "name": "ninja-debug"
+        }
+      ]
+    },
+    {
+      "name": "ninja-release",
+      "displayName": "Configure, build, and test Ninja Release",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "ninja-release"
+        },
+        {
+          "type": "build",
+          "name": "ninja-release"
+        },
+        {
+          "type": "test",
+          "name": "ninja-release"
+        }
+      ]
+    }
+  ]
+}

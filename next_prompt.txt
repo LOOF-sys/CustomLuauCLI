@@ -1,0 +1,80 @@
+i noticed with old versions, function references in instrumentation default to (function(...) end) because they dont have a setup to find the exact instructions, it seems like this issue is mostly fixed in the latest version, but still consider all of this an implement it if it is not already in place, heres how this should work to resolve this issue, when anything references a closure that has not been instrumented yet, the first reference to that closure's instruction will in the decompiler, be generated before that instruction, in the instruction instrumentation, ordering will not change because it is a live dump, but instructions will be annotated, that function reference will later be correlated to instructions which will appear inside the decompiled function, heres an example of what i mean
+```
+function generated_1(arg1, arg2) -- parameter count should be known
+	-- undefined (not yet executed)
+end
+local var123 = generated_1
+```
+```
+function generated_1(arg1, arg2)
+	print(arg1+arg2)
+	return
+end
+local var123 = generated_1
+var123()
+```
+in the being executed scripts assembly, the functions definition is clear and the prototype points to the first instruction, along with the length of it, all of those instructions should correlate to that generated function, so when executed, they are annotated as being associated with generated_1, all scope changing operations should persist in the symbolic execution environment, any if statement, closures, loops, anything that reduces scope to a select amount of variables, not accessible by the outer scope, should persist, these act as markers for code structure, they add depth to the output after symbolic execution prunes everything, to if statements that result in true, the if statement should still be included with its check, there is an obvious issue though, the IR Conversion would essentially strip all of that away, so the solution is simple, if this is to be executed with autonomous symbolic execution, you would simply format the LLVM IR in a similar way to how the decompiler would, a flattened control flow with instructions marked as under "generated_1" for example, would create an IR function that is generated_1
+```
+define i32 @generated_1(i32 %x) {
+	entry:
+	// converted lua bytecode
+}
+```
+for the decompiler, if a function is defined in a function, by a function block already being annotated to exist inside a function, references another closure for the first time while in a function, and that closure is not referenced anywhere else outside the scope (instructions not annotated to exist in this current function), the new functions body should be created inside the function its in, and if its executed inside the function, the instructions are annotated to that function, which its scope is already determined, so the original functions annotation is not needed for those instruction, if that function is referenced by an instruction of a lower scope, meaning closer to level 1, then the closure is assumed to exist on that level, and should be placed right before the function from which the instruction that first referenced it came from, deducing its real position.
+For LLVM IR, if the function exists inside another function, we will define the inner function as inner_generated_1, and functions inside that inner are inner_inner_generated_1, infinitely, so 
+```
+define i32 @inner_generated_1(i32 %x) {
+	entry:
+	// converted lua bytecode
+}
+define i32 @generated_1(i32 %x) {
+	entry:
+	// instruction references inner_generated_1
+	// instruction calls inner_generated_1
+}
+define i32 @main(i32 %x) {
+	entry:
+	// instruction calls generated_1
+}
+```
+in this example, that would translate to the lua code
+```
+function generated_1(var1)
+	function inner_generated_1(var1)
+		// operations
+	end
+	local x = inner_generated_1
+	x()
+end
+generated_1()
+```
+heres another good example
+```
+```
+define i32 @generated_2(i32 %x) {
+	entry:
+	// converted lua bytecode
+}
+define i32 @generated_1(i32 %x) {
+	entry:
+	// instruction references generated_2 before main, at first its assumed its an inner function, but after the main function calls it, its evaluated as existing on level 1 main
+	// instruction calls generated_2
+}
+define i32 @main(i32 %x) {
+	entry:
+	// instruction calls generated_1
+	// instruction calls generated_2
+}
+```
+```
+function generated_2(var1)
+	// operations
+end
+function generated_1(var1)
+	local x = generated_2
+	x()
+end
+generated_1()
+generated_2()
+```
+after the LLVM IR has finished, everything would still contain the original annotation because functions are clearly defined, their origins are clearly defined by first references, loops, if statements, definitions are defined because they are executed in general and do not need special annotation to exist, they just need to persist in the end output to be formatted in the decompiler later, after it is validated that all of this already exists whether in a different form or after being added, in the symbolic execution trace, start with the process of adding devirtualization/deobfuscation specific filtering, with low junk count without losing as much real code in the final output in the symbolic environment, while also extracting as much real code as possible, use the files in the `outputs` directory for reference, add more symbolic events if necessary which i doubt would be since lua C Closure calls are strong concrete triggers, any major ones should needs to be setup through [option], but it cannot be statically based, it can be pattern based but in a way that affects all obfuscation, to extract the real assembly used in the symbolized events, the goal is even in a normal script, if ran, and it contains a symbolic event that starts a trace, should depending on the depth set for branching, or whatever other new feature are added (which should be added into the [options] for --symbolize, return the best logical copy possible of the script, ideally runnable with no errors but doesn't have to be perfect if it cant be, in complex operations, obviously a higher depth would be required for register write tracing.
