@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <cctype>
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace
@@ -61,6 +64,27 @@ bool consumeValue(int argc, char** argv, int& index, std::string_view option, st
     }
 
     value = argv[index];
+    return true;
+}
+
+bool parseUnsigned(std::string_view option, const std::string& value,
+                   std::uint64_t& out, std::string& error)
+{
+    if (value.empty() ||
+        value.find_first_not_of("0123456789") != std::string::npos)
+    {
+        error = std::string(option) + " expects a non-negative integer";
+        return false;
+    }
+    try
+    {
+        out = std::stoull(value);
+    }
+    catch (const std::exception&)
+    {
+        error = std::string(option) + " value is out of range";
+        return false;
+    }
     return true;
 }
 
@@ -382,6 +406,31 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
             result.options.executor = true;
             result.options.roblox = true;
         }
+        else if (argument == "--online")
+        {
+            result.options.online = true;
+        }
+        else if (argument == "--unsafe")
+        {
+            result.options.unsafe = true;
+        }
+        else if (argument == "--debugger")
+        {
+            result.options.debugger = true;
+            // The callback script is optional: --debugger on its own just turns
+            // stepping on from the first instruction.
+            if (i + 1 < argc)
+            {
+                const std::string_view next = argv[i + 1];
+                if (!next.empty() && next.front() != '-')
+                    result.options.debuggerScript = std::string(argv[++i]);
+            }
+        }
+        else if (argument.starts_with("--debugger="))
+        {
+            result.options.debugger = true;
+            result.options.debuggerScript = std::string(argument.substr(std::strlen("--debugger=")));
+        }
         else if (argument.starts_with("--executor="))
         {
             result.ok = false;
@@ -416,6 +465,221 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         else if (argument == "--no-sandbox")
         {
             result.options.sandbox = false;
+        }
+        else if (argument == "--capture-dir")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.capture.directory = value;
+        }
+        else if (argument == "--capture-chunks")
+        {
+            result.options.capture.chunks = true;
+        }
+        else if (argument == "--capture-strings")
+        {
+            result.options.capture.strings = true;
+        }
+        else if (argument == "--capture-heap")
+        {
+            result.options.capture.heap = true;
+        }
+        else if (argument == "--capture-values")
+        {
+            result.options.capture.dumpValues = true;
+        }
+        else if (argument == "--capture-trace")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            std::uint64_t index = 0;
+            if (!parseUnsigned(argument, value, index, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.capture.traceUpvalue = static_cast<int>(index);
+        }
+        else if (argument == "--spoof-lines" || argument.starts_with("--spoof-lines="))
+        {
+            std::string value;
+            if (argument.starts_with("--spoof-lines="))
+            {
+                value = std::string(argument.substr(14));
+            }
+            else
+            {
+                value = "1";
+            }
+            std::uint64_t line = 1;
+            if (!parseUnsigned(argument, value, line, result.error) || line == 0)
+            {
+                result.ok = false;
+                if (result.error.empty())
+                    result.error = "--spoof-lines expects a positive line number";
+                return result;
+            }
+            result.options.capture.spoofLine = static_cast<int>(line);
+            // Spoofing lines while leaving newlines in the source is itself a
+            // tell, so line spoofing implies source flattening.
+            result.options.capture.spoofSource = true;
+        }
+        else if (argument == "--spoof-source")
+        {
+            result.options.capture.spoofSource = true;
+        }
+        else if (argument == "--log-globals")
+        {
+            result.options.capture.logGlobals = true;
+        }
+        else if (argument == "--capture-watch")
+        {
+            result.options.capture.watch = true;
+        }
+        else if (argument == "--capture-errors")
+        {
+            result.options.capture.errors = true;
+        }
+        else if (argument == "--capture-frames")
+        {
+            result.options.capture.frames = true;
+        }
+        else if (argument == "--capture-substitute")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.capture.substitutionMap = value;
+        }
+        else if (argument == "--capture-prelude")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.capture.preludePath = value;
+        }
+        else if (argument == "--capture-input")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.capture.inputs.emplace_back(value);
+        }
+        else if (argument == "--capture-epilogue")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.capture.epiloguePath = value;
+        }
+        else if (argument == "--capture-status")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.capture.statusPath = value;
+        }
+        else if (argument == "--capture-profile")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            if (!parseUnsigned(argument, value, result.options.capture.stackProfileMs,
+                               result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+        }
+        else if (argument == "--capture-string-limit")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            if (!parseUnsigned(argument, value, result.options.capture.stringLimit,
+                               result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+        }
+        else if (argument == "--run-seconds")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            try
+            {
+                result.options.capture.runSeconds = std::stod(value);
+            }
+            catch (const std::exception&)
+            {
+                result.ok = false;
+                result.error = "--run-seconds expects a number";
+                return result;
+            }
+        }
+        else if (argument == "--run-instructions")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            if (!parseUnsigned(argument, value, result.options.capture.runInstructions,
+                               result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+        }
+        else if (argument == "--stop-on-chunk")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            if (!parseUnsigned(argument, value, result.options.capture.stopOnChunk,
+                               result.error))
+            {
+                result.ok = false;
+                return result;
+            }
         }
         else if (argument == "-e" || argument == "--execute")
         {
@@ -562,7 +826,14 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         return result;
     }
 
-    if (result.options.symbolization.enabled || result.options.devirtualization.enabled)
+    // O0/-g2 keeps branches, constants and local lifetimes that O1 and O2 may
+    // legally erase, and keeps the names needed to recover locals. The executor
+    // environment is joined to that list because the introspection it exposes
+    // reads exactly what optimisation removes: at the default level
+    // `debug.getstack(1, 1)` could not see a local the compiler had folded away,
+    // so a script asking what is on its own stack got the wrong answer.
+    if (result.options.symbolization.enabled || result.options.devirtualization.enabled
+        || result.options.executor)
     {
         if (!result.options.optimizationLevelExplicit)
             result.options.optimizationLevel = 0;
@@ -595,9 +866,34 @@ void printUsage(const char* executableName)
         << "  --backtrace                  Also export instruction snapshots to control-flow.txt.\n"
         << "  --roblox <parent-path>       Enable the offline Roblox-style DataModel and create script under parent.\n"
         << "  --datamodel <file> <parent>  Mount an .rbxm/.rbxmx model under parent; repeatable.\n"
+        << "  --capture-dir <dir>          Directory for capture artefacts (default: the working directory).\n"
+        << "  --capture-chunks             Write every compiled chunk to chunk-NNN.lua and index them in chunks.json.\n"
+        << "  --capture-strings            Write every string the interpreter interns to strings.txt.\n"
+        << "  --capture-heap               Write every live table to heap.jsonl when the run ends.\n"
+        << "  --capture-frames             On a stop, serialise every live frame (registers, upvalues) to frames-N.json.\n"
+        << "  --capture-errors             Record errors raised inside protected calls to errors.txt, before they are swallowed.\n"
+        << "  --capture-watch              With --capture-profile, histogram the numeric upvalues and registers of the innermost frame.\n"
+        << "  --spoof-lines[=N]            Report line N (default 1) for every instruction: debug.info, linedefined, traceback and error prefixes.\n"
+        << "  --spoof-source               Flatten newlines/tabs in each chunk's source so short_src and getinfo.source hide formatting (implied by --spoof-lines).\n"
+        << "  --log-globals                Log every global the guest reads that resolves to nil, to globals.txt (via a transparent C __index).\n"
+        << "  --capture-trace <n>          Ring-buffer the innermost Lua closure's nth upvalue at every interrupt, to trace.txt.\n"
+        << "  --capture-values             Expose __cap_dump/__cap_note/__cap_strings to the script; records go to dump.jsonl.\n"
+        << "  --capture-substitute <map>   JSON of sha256 -> replacement file; a matching chunk compiles from the replacement.\n"
+        << "  --capture-prelude <file>     Run this Luau file in the script environment before the script.\n"
+        << "  --capture-epilogue <file>    Run this Luau file on the same thread after the script stops, however it stopped.\n"
+        << "  --capture-input <file>       Read a file from disk into the global __cap_input list; repeatable.\n"
+        << "  --capture-status <file>      Write a machine-readable outcome (ran_ok, error, counts) as JSON.\n"
+        << "  --capture-profile <ms>       Sample the Lua call stack this often and write profile.txt.\n"
+        << "  --capture-string-limit <n>   Stop the string sweep after n distinct strings (default 4000000).\n"
+        << "  --run-seconds <n>            Stop the run after n seconds with __deadline__.\n"
+        << "  --run-instructions <n>       Stop the run after n interrupts with __budget__.\n"
+        << "  --stop-on-chunk <bytes>      Stop as soon as a chunk this large is compiled, with __chunk_captured__.\n"
         << "  --executor                   Enable the offline executor sandbox; script is named 'script' with Parent=nil.\n"
         << "  -O0, -O1, -O2               Compiler optimization level (default: 1; symbolize: 0).\n"
         << "  -g0, -g1, -g2               Compiler debug-info level (default: 1; symbolize: 2).\n"
+        << "  --online                     Allow real network requests (HttpService, game:HttpGet, request).\n"
+        << "  --unsafe                     Enable executor debug routines that can corrupt the VM (debug.setproto).\n"
+        << "  --debugger [file]            Single-step from the first instruction; [file] is the stop callback script.\n"
         << "  --sandbox                    Enable the Luau sandbox.\n"
         << "  --no-sandbox                 Disable sandbox setup for trusted scripts only.\n"
         << "  --version                    Print application and Luau source versions.\n"

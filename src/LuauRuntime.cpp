@@ -148,6 +148,17 @@ LuauRuntime::LuauRuntime(RuntimeConfig config)
         lua_setglobal(state, "warn");
     }
 
+    if (config_.capture.enabled())
+    {
+        capture_ = std::make_unique<VmCapture>(config_.capture);
+        // install() writes globals, so it has to run while the global
+        // table is still writable.
+        capture_->install(state);
+        lua_callbacks(state)->interrupt = &LuauRuntime::interruptCallback;
+        if (config_.capture.errors)
+            lua_callbacks(state)->debugprotectederror = &LuauRuntime::protectedErrorCallback;
+    }
+
     if (config_.sandbox)
         luaL_sandbox(state);
 
@@ -217,6 +228,7 @@ LuauRuntime::~LuauRuntime()
         callbacks->interrupt = nullptr;
         callbacks->debugstep = nullptr;
         callbacks->userthread = nullptr;
+        callbacks->debugprotectederror = nullptr;
         callbacks->userdata = nullptr;
     }
 
@@ -239,7 +251,74 @@ std::string LuauRuntime::compile(std::string_view source) const
     options.typeInfoLevel = 1;
     options.coverageLevel = 0;
 
+    if (capture_)
+        return Luau::compile(std::string(capture_->onCompile(source)), options);
+
     return Luau::compile(std::string(source), options);
+}
+
+void LuauRuntime::runCaptureEpilogue(lua_State*)
+{
+    if (!capture_ || capture_->config().epiloguePath.empty() || captureEnvRef_ < 0)
+        return;
+
+    lua_State* global = globalState_.get();
+    lua_State* epilogue = lua_newthread(global);
+    lua_getref(global, captureEnvRef_);
+    lua_setfenv(global, -2);
+
+    // The run guards are what stopped the script; leaving them armed
+    // would stop the epilogue on its first interrupt too.
+    std::unique_ptr<VmCapture> parked;
+    parked.swap(capture_);
+    std::string error;
+    const bool ok = runCaptureChunk(epilogue, parked->config().epiloguePath,
+                                    "@capture-epilogue", error);
+    parked.swap(capture_);
+    lua_pop(global, 1);
+    if (!ok)
+        std::cerr << "warning: " << error << '\n';
+}
+
+bool LuauRuntime::runCaptureChunk(
+    lua_State* thread,
+    const std::filesystem::path& path,
+    const char* chunkName,
+    std::string& error)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+    {
+        error = std::string("cannot read ") + chunkName + ": " + path.string();
+        return false;
+    }
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    const std::string source = buffer.str();
+
+    // The prelude is host scaffolding, not part of the sample; routing it
+    // through the capture would file it as one of the chunks the sample
+    // compiled and could match it against a substitution.
+    std::unique_ptr<VmCapture> parked;
+    parked.swap(capture_);
+    const std::string bytecode = compile(source);
+    parked.swap(capture_);
+
+    if (luau_load(thread, chunkName, bytecode.data(), bytecode.size(), 0) != LUA_OK)
+    {
+        error = std::string(chunkName) + " failed to compile: ";
+        error += lua_tostring(thread, -1) ? lua_tostring(thread, -1) : "unknown error";
+        lua_pop(thread, 1);
+        return false;
+    }
+    if (lua_pcall(thread, 0, 0, 0) != LUA_OK)
+    {
+        error = std::string(chunkName) + " failed: ";
+        error += lua_tostring(thread, -1) ? lua_tostring(thread, -1) : "unknown error";
+        lua_pop(thread, 1);
+        return false;
+    }
+    return true;
 }
 
 void LuauRuntime::resetExecutionGuards()
@@ -267,6 +346,15 @@ void LuauRuntime::interruptCallback(lua_State* state, int gc)
         luaL_error(state, "execution cancelled by Escape");
     }
 
+    if (runtime->capture_)
+    {
+        if (const char* reason = runtime->capture_->poll(state))
+        {
+            runtime->captureStopReason_ = reason;
+            luaL_error(state, "%s", reason);
+        }
+    }
+
     if (runtime->config_.maxInterrupts == 0)
         return;
 
@@ -275,6 +363,13 @@ void LuauRuntime::interruptCallback(lua_State* state, int gc)
 
     if (runtime->remainingInterrupts_ == 0)
         luaL_error(state, "execution limit exceeded (--symbolize field 12: max interrupts)");
+}
+
+void LuauRuntime::protectedErrorCallback(lua_State* state)
+{
+    auto* runtime = static_cast<LuauRuntime*>(lua_callbacks(state)->userdata);
+    if (runtime && runtime->capture_)
+        runtime->capture_->onProtectedError(state);
 }
 
 void LuauRuntime::debugStepCallback(lua_State* state, lua_Debug* debug)
@@ -991,9 +1086,32 @@ ExecutionResult LuauRuntime::runBytecode(
     if (config_.sandbox)
         luaL_sandboxthread(thread);
 
+    if (capture_)
+    {
+        lua_pushthread(thread);
+        lua_getfenv(thread, -1);
+        lua_xmove(thread, global, 1);
+        captureEnvRef_ = lua_ref(global, -1);
+        lua_pop(global, 1);
+        lua_pop(thread, 1);
+    }
+
+    if (capture_ && !capture_->config().preludePath.empty())
+    {
+        std::string preludeError;
+        if (!runCaptureChunk(thread, capture_->config().preludePath,
+                             "@capture-prelude", preludeError))
+        {
+            lua_pop(global, 1);
+            return {false, LUA_ERRRUN, std::move(preludeError)};
+        }
+    }
+
     const std::string ownedChunkName(chunkName);
 
     const int loadStatus = luau_load(thread, ownedChunkName.c_str(), bytecode.data(), bytecode.size(), 0);
+    if (loadStatus == LUA_OK)
+        vmCaptureSpoofLines(thread, -1);
     if (loadStatus != LUA_OK)
     {
         ExecutionResult result = makeError(thread, LUA_ERRSYNTAX, false);
@@ -1013,6 +1131,7 @@ ExecutionResult LuauRuntime::runBytecode(
             lua_pop(global, 1);
             return {false, LUA_ERRRUN, std::move(environmentError)};
         }
+        vmCaptureInstallGlobalLog(thread);
     }
 
     lua_checkstack(thread, static_cast<int>(arguments.size()));
@@ -1044,11 +1163,57 @@ ExecutionResult LuauRuntime::runBytecode(
     }
 
     resetExecutionGuards();
-    const int status = lua_resume(thread, nullptr, static_cast<int>(arguments.size()));
+    if (capture_)
+        capture_->startRun();
+    int status = lua_resume(thread, nullptr, static_cast<int>(arguments.size()));
+
+    // A script that calls task.wait, task.delay, or signal:Wait() suspends its
+    // own thread instead of finishing here. That is not an error: the scheduler
+    // owns the thread now and will resume it on a later frame, so drive frames
+    // until every coroutine -- this one included -- has run itself out.
+    if (status == LUA_YIELD && robloxEnvironment_)
+    {
+        robloxEnvironment_->setPrimaryThread(thread);
+        robloxEnvironment_->runScheduledWork([this] {
+            return escapeCancelled_ || robloxEnvironment_->debuggerHardExit();
+        });
+
+        // fexit() tears the whole run down, so it is the run's outcome even
+        // though the thread that asked for it has already unwound.
+        if (robloxEnvironment_->debuggerHardExit())
+        {
+            lua_pop(global, 1);
+            return {false, LUA_ERRRUN, robloxEnvironment_->debuggerHardExitReason()};
+        }
+
+        if (escapeCancelled_)
+        {
+            ExecutionResult cancelledResult = makeError(thread, LUA_ERRRUN, false);
+            cancelledResult.cancelled = true;
+            lua_pop(global, 1);
+            return cancelledResult;
+        }
+
+        // The script's thread can fail after it was resumed by the scheduler
+        // rather than here. That is still the run failing, so it has to reach
+        // the exit status instead of being reported and forgotten.
+        if (robloxEnvironment_->scriptThreadFailed())
+        {
+            lua_pop(global, 1);
+            return {false, LUA_ERRRUN, robloxEnvironment_->scriptThreadError()};
+        }
+        status = LUA_OK;
+    }
+
     if (status != LUA_OK)
     {
         ExecutionResult result = makeError(thread, status, !escapeCancelled_);
         result.cancelled = escapeCancelled_;
+        if (capture_)
+        {
+            runCaptureEpilogue(thread);
+            capture_->finish(thread, false, result.error);
+        }
         if (symbolizer_ || pureSymbolizer_ || autonomousSymbolizer_)
         {
             if (symbolizer_)
@@ -1062,6 +1227,27 @@ ExecutionResult LuauRuntime::runBytecode(
         }
         lua_pop(global, 1);
         return result;
+    }
+
+    // The script returning does not end the session in Roblox: a task.delay
+    // scheduled on the last line, or a connection that has not fired yet, still
+    // gets its turn. Run that out before the host tears the state down.
+    if (robloxEnvironment_ && robloxEnvironment_->hasScheduledWork())
+    {
+        robloxEnvironment_->runScheduledWork([this] {
+            return escapeCancelled_ || robloxEnvironment_->debuggerHardExit();
+        });
+    }
+    if (robloxEnvironment_ && robloxEnvironment_->debuggerHardExit())
+    {
+        lua_pop(global, 1);
+        return {false, LUA_ERRRUN, robloxEnvironment_->debuggerHardExitReason()};
+    }
+
+    if (capture_)
+    {
+        runCaptureEpilogue(thread);
+        capture_->finish(thread, true, {});
     }
 
     if (printReturnedValues)

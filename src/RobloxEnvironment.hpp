@@ -13,6 +13,17 @@ struct lua_State;
 
 namespace roblox
 {
+// One frame rate shared by `setfpscap` and the per-frame signals, so
+// `RenderStepped:Wait()` reports a delta consistent with the cap that was set.
+void setEmulatedFrameRate(double fps);
+double emulatedFrameRate();
+
+// Stable identity of the Instance behind the value at `index`, or nullptr when
+// it is not an Instance. Two userdata can wrap the same Instance -- cloneref
+// makes one deliberately, and indexing a child can make a fresh one -- so
+// debugger watches key on this rather than on the userdata.
+[[nodiscard]] const void* instanceIdentity(lua_State* state, int index);
+
 struct EnvironmentMount
 {
     std::filesystem::path filePath;
@@ -23,6 +34,13 @@ struct EnvironmentConfig
 {
     bool enabled = false;
     bool executor = false;
+    // Gates the executor debug routines that can leave the VM in an invalid
+    // state. See --unsafe.
+    bool unsafe = false;
+    // Start single-stepping before the script runs; see --debugger.
+    bool debugger = false;
+    // Luau file run at every debugger stop.
+    std::string debuggerScript;
     bool renderer = true;
     std::string scriptParent = "game.Workspace";
     std::vector<EnvironmentMount> mounts;
@@ -51,6 +69,28 @@ public:
     void runRenderer();
     void pumpRenderer();
     void requestRendererClose();
+
+    // True while any coroutine is queued in the task scheduler -- a task.wait
+    // sleeper, a task.delay/defer thread, or a script parked in signal:Wait().
+    [[nodiscard]] bool hasScheduledWork() const;
+    // Run frames until the scheduler is empty or `cancelled` returns true. Each
+    // frame raises the per-frame RunService signals with the real delta and
+    // pumps the renderer when one is open.
+    void runScheduledWork(const std::function<bool()>& cancelled = {});
+    // Threads still parked when the host stops, e.g. a script waiting on an
+    // event that cannot arrive offline.
+    [[nodiscard]] std::size_t suspendedThreadCount() const;
+
+    // The running script's own thread, so an error raised after it resumed
+    // inside the scheduler still fails the run.
+    void setPrimaryThread(lua_State* thread);
+
+    // The debugger's fexit(): the whole run is being torn down. The scheduler
+    // stops draining and the host reports this reason.
+    [[nodiscard]] bool debuggerHardExit() const;
+    [[nodiscard]] std::string debuggerHardExitReason() const;
+    [[nodiscard]] bool scriptThreadFailed() const;
+    [[nodiscard]] std::string scriptThreadError() const;
 
     [[nodiscard]] DataModel& dataModel() noexcept;
     [[nodiscard]] const DataModel& dataModel() const noexcept;

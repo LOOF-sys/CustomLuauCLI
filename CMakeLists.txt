@@ -358,6 +358,10 @@ set(CUSTOM_LUAU_SOURCES
     src/LuauPureSymbolizer.hpp
     src/LlvmLuauOptimizer.cpp
     src/LlvmLuauOptimizer.hpp
+    src/Digest.cpp
+    src/Digest.hpp
+    src/HttpClient.cpp
+    src/HttpClient.hpp
     src/LlvmLuauBytecodeOptimizer.cpp
     src/LlvmLuauBytecodeOptimizer.hpp
     src/LuauRuntime.cpp
@@ -366,6 +370,8 @@ set(CUSTOM_LUAU_SOURCES
     src/LuauSymbolizer.hpp
     src/ReassemblyDecompiler.cpp
     src/ReassemblyDecompiler.hpp
+    src/RobloxDebugger.cpp
+    src/RobloxDebugger.hpp
     src/RobloxEnvironment.cpp
     src/RobloxEnvironment.hpp
     src/RobloxModel.cpp
@@ -374,7 +380,11 @@ set(CUSTOM_LUAU_SOURCES
     src/RobloxModelLoader.hpp
     src/RobloxRenderer.cpp
     src/RobloxRenderer.hpp
+    src/RobloxScheduler.cpp
+    src/RobloxScheduler.hpp
     src/SpillableRecordList.hpp
+    src/VmCapture.cpp
+    src/VmCapture.hpp
 )
 
 add_executable(custom-luau ${CUSTOM_LUAU_SOURCES})
@@ -399,6 +409,11 @@ if(WIN32)
         d3dcompiler
         user32
         gdi32
+        # timeBeginPeriod: without 1 ms timer resolution the scheduler's frame
+        # sleep quantises to ~15.6 ms, so a 240 fps cap would really tick at 70.
+        winmm
+        # Real HTTP for --online.
+        winhttp
     )
 endif()
 
@@ -715,6 +730,59 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/executor_unc_surface.lua"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/executor-unc-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/executor_unc_runtime.cmake"
+    )
+
+    # The smoke script covers core Luau, the DataModel, the scheduler, the
+    # services and the UNC surface. Plain mode runs the core sections only, so
+    # a break there is not misreported as an environment problem.
+    add_test(
+        NAME custom-luau-cli-smoke-plain
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cli_smoke.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-smoke-plain-test"
+            "-DMODE=plain"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_smoke_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-cli-smoke-executor
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cli_smoke.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-smoke-executor-test"
+            "-DMODE=executor"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_smoke_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-init-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DCALLBACK=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_init_callback.luau"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_init_target.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-init-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_init_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-fexit-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DCALLBACK=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_fexit_callback.luau"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_fexit_target.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-fexit-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_fexit_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DCALLBACK=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_callback.luau"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_target.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_runtime.cmake"
     )
 endif()
 

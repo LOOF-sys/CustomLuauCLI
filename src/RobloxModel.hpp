@@ -187,6 +187,10 @@ public:
     [[nodiscard]] std::shared_ptr<Instance> findService(std::string_view className) const;
     [[nodiscard]] std::shared_ptr<Instance> findPath(std::string_view path) const;
     [[nodiscard]] std::vector<std::shared_ptr<Instance>> allInstances() const;
+    // Instances that exist but hang off nothing. `allInstances` walks down
+    // from the root, so it can never see one; `getnilinstances` returned an
+    // empty array for every script that asked.
+    [[nodiscard]] std::vector<std::shared_ptr<Instance>> nilInstances() const;
 
     void setEventSink(EventSink sink);
     void emit(ModelEvent event) const;
@@ -204,6 +208,8 @@ private:
 
     std::uint64_t nextId_ = 1;
     std::shared_ptr<Instance> root_;
+    // Weak so tracking never keeps an instance alive; pruned on read.
+    mutable std::vector<std::weak_ptr<Instance>> created_;
     std::weak_ptr<Instance> workspace_;
     std::weak_ptr<Instance> localPlayer_;
     std::unordered_map<std::string, std::weak_ptr<Instance>> services_;

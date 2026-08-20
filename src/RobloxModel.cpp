@@ -168,6 +168,7 @@ const std::unordered_map<std::string, std::string>& inheritance()
         {"UserInputService", "Service"},
         {"ContextActionService", "Service"},
         {"HttpService", "Service"},
+        {"EncodingService", "Service"},
         {"CollectionService", "Service"},
         {"Debris", "Service"},
         {"MarketplaceService", "Service"},
@@ -325,6 +326,53 @@ void Instance::initializeDefaults()
         properties_["DisplayOrder"] = std::int64_t{0};
         properties_["IgnoreGuiInset"] = false;
         properties_["ResetOnSpawn"] = true;
+    }
+
+    // Layout and constraint objects carry read-only measurements that scripts
+    // read directly. Infinite Yield stops on `cmdListLayout.AbsoluteContentSize.Y`
+    // without them, because a missing property reads as nil and is then indexed.
+    if (className_ == "UIListLayout" || className_ == "UIGridLayout"
+        || className_ == "UIPageLayout" || className_ == "UITableLayout"
+        || className_ == "UIGridStyleLayout" || className_ == "UIFlexItem")
+    {
+        properties_["AbsoluteContentSize"] = Vector2{};
+        properties_["FillDirection"] = std::string{"Vertical"};
+        properties_["Padding"] = UDim{};
+        properties_["SortOrder"] = std::string{"LayoutOrder"};
+        properties_["HorizontalAlignment"] = std::string{"Left"};
+        properties_["VerticalAlignment"] = std::string{"Top"};
+    }
+
+    if (className_ == "UIScale")
+    {
+        properties_["Scale"] = 1.0;
+    }
+
+    if (className_ == "UIPadding")
+    {
+        properties_["PaddingTop"] = UDim{};
+        properties_["PaddingBottom"] = UDim{};
+        properties_["PaddingLeft"] = UDim{};
+        properties_["PaddingRight"] = UDim{};
+    }
+
+    if (className_ == "UISizeConstraint" || className_ == "UITextSizeConstraint"
+        || className_ == "UIAspectRatioConstraint")
+    {
+        properties_["MinSize"] = Vector2{};
+        properties_["MaxSize"] = Vector2{1e9, 1e9};
+        properties_["MinTextSize"] = std::int64_t{1};
+        properties_["MaxTextSize"] = std::int64_t{100};
+        properties_["AspectRatio"] = 1.0;
+    }
+
+    if (className_ == "ClickDetector")
+    {
+        // Defaults from the ClickDetector reference; both read as nil without
+        // them, and a script that compares MaxActivationDistance gets an error
+        // rather than a number.
+        properties_["MaxActivationDistance"] = 32.0;
+        properties_["CursorIcon"] = std::string{};
     }
 
     if (DataModel::isGuiObject(className_))
@@ -743,7 +791,9 @@ std::shared_ptr<Instance> DataModel::createInstance(std::string className)
 {
     if (className.empty())
         className = "Folder";
-    return std::shared_ptr<Instance>(new Instance(this, nextId_++, std::move(className)));
+    std::shared_ptr<Instance> instance(new Instance(this, nextId_++, std::move(className)));
+    created_.push_back(instance);
+    return instance;
 }
 
 std::shared_ptr<Instance> DataModel::getService(std::string_view className)
@@ -814,6 +864,24 @@ std::vector<std::shared_ptr<Instance>> DataModel::allInstances() const
 {
     std::vector<std::shared_ptr<Instance>> result{root_};
     appendDescendants(root_, result);
+    return result;
+}
+
+std::vector<std::shared_ptr<Instance>> DataModel::nilInstances() const
+{
+    std::vector<std::shared_ptr<Instance>> result;
+    std::vector<std::weak_ptr<Instance>> live;
+    live.reserve(created_.size());
+    for (const std::weak_ptr<Instance>& weak : created_)
+    {
+        std::shared_ptr<Instance> instance = weak.lock();
+        if (!instance)
+            continue;                       // gone; drop it from the list
+        live.push_back(weak);
+        if (instance != root_ && !instance->parent())
+            result.push_back(std::move(instance));
+    }
+    created_.swap(live);
     return result;
 }
 
@@ -892,6 +960,7 @@ void DataModel::createDefaultServices()
         "Workspace", "Players", "ReplicatedStorage", "ReplicatedFirst", "ServerStorage",
         "ServerScriptService", "StarterGui", "StarterPlayer", "Lighting", "SoundService",
         "TweenService", "RunService", "UserInputService", "ContextActionService", "HttpService",
+        "EncodingService",
         "CollectionService", "Debris", "MarketplaceService", "Teams", "TextService", "GuiService",
         "CoreGui", "Stats", "TestService", "InsertService", "LocalizationService", "TeleportService",
         "PathfindingService", "PhysicsService", "ProximityPromptService", "MaterialService",
@@ -935,6 +1004,31 @@ void DataModel::createDefaultServices()
     rootPart->setProperty("Transparency", 1.0);
     rootPart->setParent(character, error);
     character->setProperty("PrimaryPart", InstanceRef{rootPart});
+
+    // Every real character carries an `Animate` LocalScript, and five UNC tests
+    // reach for it by name -- getsenv, getscriptclosure, getscriptbytecode,
+    // getscripthash and loadstring all failed with "attempt to index nil with
+    // 'Source'" because the character had no scripts at all. The body is a
+    // plausible stand-in rather than Roblox's real one: what those functions
+    // need is a script whose Source compiles.
+    std::shared_ptr<Instance> animate = createInstance("LocalScript");
+    animate->setName("Animate");
+    animate->setProperty("Source", std::string(R"LUA(
+local Figure = script.Parent
+local Humanoid = Figure:WaitForChild('Humanoid')
+local pose = 'Standing'
+local function onRunning(speed)
+    if speed > 0.01 then pose = 'Running' else pose = 'Standing' end
+end
+local function onDied() pose = 'Dead' end
+Humanoid.Died:Connect(onDied)
+Humanoid.Running:Connect(onRunning)
+)LUA"));
+    animate->setParent(character, error);
+
+    std::shared_ptr<Instance> head = createInstance("Part");
+    head->setName("Head");
+    head->setParent(character, error);
 }
 
 std::string valueToString(const Value& value)

@@ -1,4 +1,5 @@
 #include "CommandLine.hpp"
+#include "HttpClient.hpp"
 #include "LuauDisassembler.hpp"
 #include "LuauRuntime.hpp"
 #include "lua.h"
@@ -448,8 +449,12 @@ int main(int argc, char** argv)
             }
         }
 
+        runtimeConfig.capture = options.capture;
         runtimeConfig.roblox.enabled = options.roblox;
         runtimeConfig.roblox.executor = options.executor;
+        runtimeConfig.roblox.unsafe = options.unsafe;
+        runtimeConfig.roblox.debugger = options.debugger;
+        runtimeConfig.roblox.debuggerScript = options.debuggerScript;
         // Executor mode is a headless compatibility sandbox for analysis; it
         // must not open the interactive Roblox renderer after a script ends.
         runtimeConfig.roblox.renderer = options.roblox && !options.executor;
@@ -466,6 +471,12 @@ int main(int argc, char** argv)
             std::cerr << "warning: symbolization/reassembly is executing with sandboxing disabled; only use trusted input\n";
         if (options.executor)
             std::cerr << "note: --executor is an offline compatibility environment; it does not attach to or inject into Roblox\n";
+
+        // Network access stays off unless --online is given, so an untrusted or
+        // obfuscated script cannot fetch a remote payload just by being run.
+        http::setOnlineEnabled(options.online);
+        if (options.online)
+            std::cerr << "warning: --online allows real network requests, sent as \"" << http::kDefaultUserAgent << "\"\n";
 
         LuauRuntime runtime(std::move(runtimeConfig));
         for (const std::string& warning : runtime.robloxWarnings())

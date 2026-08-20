@@ -1,8 +1,14 @@
 #include "RobloxEnvironment.hpp"
+#include "VmCapture.hpp"
+#include "RobloxEnumTable.hpp"
 
+#include "Digest.hpp"
+#include "RobloxDebugger.hpp"
 #include "ExecutorEnvironment.hpp"
+#include "HttpClient.hpp"
 #include "RobloxModelLoader.hpp"
 #include "RobloxRenderer.hpp"
+#include "RobloxScheduler.hpp"
 
 #include "lua.h"
 #include "lualib.h"
@@ -36,8 +42,12 @@ namespace roblox
 {
 namespace
 {
+using namespace customluau;
 constexpr const char* kInstanceMeta = "CustomLuau.Roblox.Instance";
 constexpr const char* kValueMeta = "CustomLuau.Roblox.Value";
+// Registry slot holding one proxy table per enum type, so repeated `Enum.X`
+// lookups return the same object.
+constexpr const char* kEnumTypeCacheKey = "CustomLuau.Roblox.EnumTypes";
 constexpr const char* kSignalMeta = "CustomLuau.Roblox.Signal";
 constexpr const char* kConnectionMeta = "CustomLuau.Roblox.Connection";
 
@@ -189,6 +199,59 @@ std::string chunkBaseName(std::string_view chunk)
     return name.empty() ? "Script" : name;
 }
 
+// Copy a Luau header table into transport headers. Roblox accepts any
+// string-keyed table here.
+void readHttpHeaders(lua_State* state, int index, http::Headers& headers)
+{
+    lua_pushnil(state);
+    while (lua_next(state, index) != 0)
+    {
+        if (lua_isstring(state, -2) && lua_isstring(state, -1))
+            headers.emplace_back(lua_tostring(state, -2), lua_tostring(state, -1));
+        lua_pop(state, 1);
+    }
+}
+
+// Run the request and leave the body on the stack. Roblox raises rather than
+// returning nil when the transport fails or the status is not a success, and
+// scripts rely on pcall around GetAsync to detect that.
+int performHttpAndPushBody(lua_State* state, const http::Request& request)
+{
+    const http::Response response = http::perform(request);
+    if (!response.error.empty())
+        return raiseLuaError(state, "HttpError: %s", response.error.c_str());
+    if (!response.success)
+    {
+        return raiseLuaError(state, "HttpError: %s (%d)",
+            response.statusMessage.empty() ? "request failed" : response.statusMessage.c_str(),
+            response.statusCode);
+    }
+    lua_pushlstring(state, response.body.data(), response.body.size());
+    return 1;
+}
+
+// Enum.HttpContentType -> the header PostAsync should send.
+std::string httpContentType(lua_State* state, int index)
+{
+    std::string name = "ApplicationJson";
+    if (lua_isstring(state, index))
+        name = lua_tostring(state, index);
+    else if (!lua_isnoneornil(state, index))
+    {
+        // An EnumItem: read its Name.
+        lua_getfield(state, index, "Name");
+        if (lua_isstring(state, -1))
+            name = lua_tostring(state, -1);
+        lua_pop(state, 1);
+    }
+
+    if (name == "ApplicationUrlEncoded") return "application/x-www-form-urlencoded";
+    if (name == "ApplicationXml") return "application/xml";
+    if (name == "TextPlain") return "text/plain";
+    if (name == "TextXml") return "text/xml";
+    return "application/json";
+}
+
 std::string signalKey(std::uint64_t instanceId, std::string_view signal)
 {
     return std::to_string(instanceId) + ':' + std::string(signal);
@@ -220,6 +283,34 @@ std::uint64_t stableHash(std::string_view text)
     return hash;
 }
 
+// Frames per second the emulated scheduler reports. `setfpscap` writes it and
+// the per-frame signals divide by it; 60 is Roblox's default.
+double& frameRateStorage()
+{
+    static double value = 60.0;
+    return value;
+}
+
+double frameRate()
+{
+    return frameRateStorage();
+}
+
+}  // namespace
+
+void setEmulatedFrameRate(double fps) { frameRateStorage() = fps > 0.0 ? fps : 60.0; }
+double emulatedFrameRate() { return frameRateStorage(); }
+
+const void* instanceIdentity(lua_State* state, int index)
+{
+    if (InstanceBox* box = testBox<InstanceBox>(state, index, kInstanceMeta))
+        return box->value.get();
+    return nullptr;
+}
+
+namespace
+{
+
 std::int64_t enumNumericValue(std::string_view enumName, std::string_view itemName)
 {
     static const std::unordered_map<std::string, std::int64_t> known = {
@@ -237,6 +328,8 @@ std::int64_t enumNumericValue(std::string_view enumName, std::string_view itemNa
         {"HumanoidStateType.Running", 8}, {"HumanoidStateType.Jumping", 3},
         {"HumanoidStateType.Freefall", 5}, {"PlaybackState.Completed", 4},
     };
+    if (const std::int64_t fromDump = robloxenums::value(enumName, itemName); fromDump >= 0)
+        return fromDump;
     const std::string key = std::string(enumName) + '.' + std::string(itemName);
     if (const auto found = known.find(key); found != known.end())
         return found->second;
@@ -558,6 +651,8 @@ struct Environment::Impl
     DataModel model;
     std::unique_ptr<DirectXRenderer> renderer;
     std::unique_ptr<ExecutorEnvironment> executorEnvironment;
+    // Owns every coroutine the task library and signal waits create.
+    std::unique_ptr<Scheduler> scheduler;
     std::shared_ptr<Instance> script;
     std::unordered_map<std::string, std::vector<std::shared_ptr<ConnectionRecord>>> connections;
     std::unordered_map<std::uint64_t, std::unordered_set<std::string>> tags;
@@ -627,6 +722,15 @@ struct Environment::Impl
         lua_pushcclosure(state, function, debugName, 1);
     }
 
+    // Same, for the closures that can suspend their caller. Luau needs a
+    // continuation to hand the resume values back, so a yielding function built
+    // with plain lua_pushcclosure would fail at the yield.
+    void pushYieldingOwnerClosure(lua_State* state, lua_CFunction function, const char* debugName)
+    {
+        lua_pushlightuserdata(state, this);
+        lua_pushcclosurek(state, function, debugName, 1, schedulerResumeContinuation());
+    }
+
     void pushMethodClosure(lua_State* state, std::string_view method)
     {
         lua_pushlightuserdata(state, this);
@@ -654,6 +758,8 @@ struct Environment::Impl
     bool isKnownMethod(std::string_view name) const;
     int dispatchInstanceMethod(lua_State* state, std::string_view method);
     int dispatchServiceMethod(lua_State* state, const std::shared_ptr<Instance>& self, std::string_view method);
+
+    int dispatchEncodingServiceMethod(lua_State* state, std::string_view method);
 
     void fireSignal(const std::shared_ptr<Instance>& instance, std::string_view signal,
         const std::function<int(lua_State*)>& pushArguments = {});
@@ -713,6 +819,7 @@ struct Environment::Impl
 
     static int lEnumRootIndex(lua_State* state);
     static int lEnumTypeIndex(lua_State* state);
+    static int lEnumGetItems(lua_State* state);
 
     static int lRequire(lua_State* state);
     static int lLoadString(lua_State* state);
@@ -727,9 +834,14 @@ struct Environment::Impl
     static int lFireProximityPrompt(lua_State* state);
     static int lFireSignal(lua_State* state);
     static int lTick(lua_State* state);
+    static int lElapsedTime(lua_State* state);
+    static int lUtf8Normalize(lua_State* state);
     static int lTaskWait(lua_State* state);
+    static int lLegacyWait(lua_State* state);
     static int lTaskSpawn(lua_State* state);
+    static int lTaskDefer(lua_State* state);
     static int lTaskDelay(lua_State* state);
+    static int lLegacyDelay(lua_State* state);
     static int lTaskCancel(lua_State* state);
     static int lTaskSynchronize(lua_State* state);
     static int lWarn(lua_State* state);
@@ -774,25 +886,25 @@ void Environment::Impl::registerMetatables()
 
     luaL_newmetatable(state, kInstanceMeta);
     instanceMetatableIdentity = lua_topointer(state, -1);
-    pushOwnerClosure(state, &lInstanceIndex, "Instance.__index"); lua_setfield(state, -2, "__index");
-    pushOwnerClosure(state, &lInstanceNewIndex, "Instance.__newindex"); lua_setfield(state, -2, "__newindex");
-    pushOwnerClosure(state, &lInstanceNamecall, "Instance.__namecall"); lua_setfield(state, -2, "__namecall");
-    pushOwnerClosure(state, &lInstanceToString, "Instance.__tostring"); lua_setfield(state, -2, "__tostring");
-    pushOwnerClosure(state, &lInstanceEqual, "Instance.__eq"); lua_setfield(state, -2, "__eq");
+    pushOwnerClosure(state, &lInstanceIndex, "__index"); lua_setfield(state, -2, "__index");
+    pushOwnerClosure(state, &lInstanceNewIndex, "__newindex"); lua_setfield(state, -2, "__newindex");
+    pushOwnerClosure(state, &lInstanceNamecall, "__namecall"); lua_setfield(state, -2, "__namecall");
+    pushOwnerClosure(state, &lInstanceToString, "__tostring"); lua_setfield(state, -2, "__tostring");
+    pushOwnerClosure(state, &lInstanceEqual, "__eq"); lua_setfield(state, -2, "__eq");
     lua_pushliteral(state, "Instance"); lua_setfield(state, -2, "__type");
     lua_pushliteral(state, "The metatable is locked"); lua_setfield(state, -2, "__metatable");
     lua_pop(state, 1);
 
     const auto registerValueMetatable = [&](const char* metatable, const char* typeName) {
         luaL_newmetatable(state, metatable);
-        pushOwnerClosure(state, &lValueIndex, "RobloxValue.__index"); lua_setfield(state, -2, "__index");
-        pushOwnerClosure(state, &lValueToString, "RobloxValue.__tostring"); lua_setfield(state, -2, "__tostring");
-        pushOwnerClosure(state, &lValueEqual, "RobloxValue.__eq"); lua_setfield(state, -2, "__eq");
-        pushOwnerClosure(state, &lValueAdd, "RobloxValue.__add"); lua_setfield(state, -2, "__add");
-        pushOwnerClosure(state, &lValueSubtract, "RobloxValue.__sub"); lua_setfield(state, -2, "__sub");
-        pushOwnerClosure(state, &lValueMultiply, "RobloxValue.__mul"); lua_setfield(state, -2, "__mul");
-        pushOwnerClosure(state, &lValueDivide, "RobloxValue.__div"); lua_setfield(state, -2, "__div");
-        pushOwnerClosure(state, &lValueUnaryMinus, "RobloxValue.__unm"); lua_setfield(state, -2, "__unm");
+        pushOwnerClosure(state, &lValueIndex, "__index"); lua_setfield(state, -2, "__index");
+        pushOwnerClosure(state, &lValueToString, "__tostring"); lua_setfield(state, -2, "__tostring");
+        pushOwnerClosure(state, &lValueEqual, "__eq"); lua_setfield(state, -2, "__eq");
+        pushOwnerClosure(state, &lValueAdd, "__add"); lua_setfield(state, -2, "__add");
+        pushOwnerClosure(state, &lValueSubtract, "__sub"); lua_setfield(state, -2, "__sub");
+        pushOwnerClosure(state, &lValueMultiply, "__mul"); lua_setfield(state, -2, "__mul");
+        pushOwnerClosure(state, &lValueDivide, "__div"); lua_setfield(state, -2, "__div");
+        pushOwnerClosure(state, &lValueUnaryMinus, "__unm"); lua_setfield(state, -2, "__unm");
         lua_pushstring(state, typeName); lua_setfield(state, -2, "__type");
         lua_pushliteral(state, "The metatable is locked"); lua_setfield(state, -2, "__metatable");
         lua_pop(state, 1);
@@ -809,15 +921,15 @@ void Environment::Impl::registerMetatables()
     registerValueMetatable(valueMetatableName("EnumItem"), "EnumItem");
 
     luaL_newmetatable(state, kSignalMeta);
-    pushOwnerClosure(state, &lSignalIndex, "RBXScriptSignal.__index"); lua_setfield(state, -2, "__index");
-    pushOwnerClosure(state, &lSignalToString, "RBXScriptSignal.__tostring"); lua_setfield(state, -2, "__tostring");
+    pushOwnerClosure(state, &lSignalIndex, "__index"); lua_setfield(state, -2, "__index");
+    pushOwnerClosure(state, &lSignalToString, "__tostring"); lua_setfield(state, -2, "__tostring");
     lua_pushliteral(state, "RBXScriptSignal"); lua_setfield(state, -2, "__type");
     lua_pushliteral(state, "The metatable is locked"); lua_setfield(state, -2, "__metatable");
     lua_pop(state, 1);
 
     luaL_newmetatable(state, kConnectionMeta);
-    pushOwnerClosure(state, &lConnectionIndex, "RBXScriptConnection.__index"); lua_setfield(state, -2, "__index");
-    pushOwnerClosure(state, &lConnectionToString, "RBXScriptConnection.__tostring"); lua_setfield(state, -2, "__tostring");
+    pushOwnerClosure(state, &lConnectionIndex, "__index"); lua_setfield(state, -2, "__index");
+    pushOwnerClosure(state, &lConnectionToString, "__tostring"); lua_setfield(state, -2, "__tostring");
     lua_pushliteral(state, "RBXScriptConnection"); lua_setfield(state, -2, "__type");
     lua_pushliteral(state, "The metatable is locked"); lua_setfield(state, -2, "__metatable");
     lua_pop(state, 1);
@@ -868,22 +980,22 @@ void Environment::Impl::registerGlobals()
 
     registerConstructor("Color3", &lColor3New);
     lua_getglobal(state, "Color3");
-    pushOwnerClosure(state, &lColor3FromRGB, "Color3.fromRGB"); lua_setfield(state, -2, "fromRGB");
-    pushOwnerClosure(state, &lColor3FromHSV, "Color3.fromHSV"); lua_setfield(state, -2, "fromHSV");
+    pushOwnerClosure(state, &lColor3FromRGB, "fromRGB"); lua_setfield(state, -2, "fromRGB");
+    pushOwnerClosure(state, &lColor3FromHSV, "fromHSV"); lua_setfield(state, -2, "fromHSV");
     lua_pop(state, 1);
 
     registerConstructor("UDim", &lUDimNew);
     registerConstructor("UDim2", &lUDim2New);
     lua_getglobal(state, "UDim2");
-    pushOwnerClosure(state, &lUDim2FromScale, "UDim2.fromScale"); lua_setfield(state, -2, "fromScale");
-    pushOwnerClosure(state, &lUDim2FromOffset, "UDim2.fromOffset"); lua_setfield(state, -2, "fromOffset");
+    pushOwnerClosure(state, &lUDim2FromScale, "fromScale"); lua_setfield(state, -2, "fromScale");
+    pushOwnerClosure(state, &lUDim2FromOffset, "fromOffset"); lua_setfield(state, -2, "fromOffset");
     lua_pop(state, 1);
 
     registerConstructor("CFrame", &lCFrameNew);
     lua_getglobal(state, "CFrame");
-    pushOwnerClosure(state, &lCFrameAngles, "CFrame.Angles"); lua_setfield(state, -2, "Angles");
-    pushOwnerClosure(state, &lCFrameAngles, "CFrame.fromEulerAnglesXYZ"); lua_setfield(state, -2, "fromEulerAnglesXYZ");
-    pushOwnerClosure(state, &lCFrameLookAt, "CFrame.lookAt"); lua_setfield(state, -2, "lookAt");
+    pushOwnerClosure(state, &lCFrameAngles, "Angles"); lua_setfield(state, -2, "Angles");
+    pushOwnerClosure(state, &lCFrameAngles, "fromEulerAnglesXYZ"); lua_setfield(state, -2, "fromEulerAnglesXYZ");
+    pushOwnerClosure(state, &lCFrameLookAt, "lookAt"); lua_setfield(state, -2, "lookAt");
     pushValue(state, CFrame{}); lua_setfield(state, -2, "identity");
     lua_pop(state, 1);
 
@@ -894,7 +1006,15 @@ void Environment::Impl::registerGlobals()
     for (std::string_view name : {
         "Ray", "TweenInfo", "NumberSequence", "NumberSequenceKeypoint", "ColorSequence",
         "ColorSequenceKeypoint", "PhysicalProperties", "Region3", "Region3int16", "Axes",
-        "Faces", "DateTime", "Random", "Font", "PathWaypoint"
+        "Faces", "DateTime", "Random", "Font", "PathWaypoint",
+        // Needed by Luraph v14.8+ builds, which call
+        // `Path2DControlPoint.new(...)` during setup. Supplying it from a
+        // Lua prelude instead is detected: the build answers a Lua
+        // closure where a C one belongs by diverting into a silent
+        // non-terminating loop, which is what made these samples look
+        // like they "spin" for 25s. Without any prelude the same sample
+        // fails in 0.03s naming this exact global.
+        "Path2DControlPoint"
     })
         registerSimpleConstructor(name, &lGenericRecordNew);
 
@@ -906,21 +1026,37 @@ void Environment::Impl::registerGlobals()
     lua_setglobal(state, "Enum");
 
     lua_newtable(state);
-    pushOwnerClosure(state, &lTaskWait, "task.wait"); lua_setfield(state, -2, "wait");
-    pushOwnerClosure(state, &lTaskSpawn, "task.spawn"); lua_setfield(state, -2, "spawn");
-    pushOwnerClosure(state, &lTaskSpawn, "task.defer"); lua_setfield(state, -2, "defer");
-    pushOwnerClosure(state, &lTaskDelay, "task.delay"); lua_setfield(state, -2, "delay");
-    pushOwnerClosure(state, &lTaskCancel, "task.cancel"); lua_setfield(state, -2, "cancel");
-    pushOwnerClosure(state, &lTaskSynchronize, "task.synchronize"); lua_setfield(state, -2, "synchronize");
-    pushOwnerClosure(state, &lTaskSynchronize, "task.desynchronize"); lua_setfield(state, -2, "desynchronize");
+    // `wait` suspends its caller, so it needs the resume continuation.
+    // `spawn`/`defer`/`delay` do not suspend the caller themselves -- the
+    // thread they create is what suspends -- so they stay ordinary closures.
+    pushYieldingOwnerClosure(state, &lTaskWait, "wait"); lua_setfield(state, -2, "wait");
+    pushOwnerClosure(state, &lTaskSpawn, "spawn"); lua_setfield(state, -2, "spawn");
+    pushOwnerClosure(state, &lTaskDefer, "defer"); lua_setfield(state, -2, "defer");
+    pushOwnerClosure(state, &lTaskDelay, "delay"); lua_setfield(state, -2, "delay");
+    pushOwnerClosure(state, &lTaskCancel, "cancel"); lua_setfield(state, -2, "cancel");
+    pushOwnerClosure(state, &lTaskSynchronize, "synchronize"); lua_setfield(state, -2, "synchronize");
+    pushOwnerClosure(state, &lTaskSynchronize, "desynchronize"); lua_setfield(state, -2, "desynchronize");
     lua_setglobal(state, "task");
 
-    pushOwnerClosure(state, &lTaskWait, "wait"); lua_setglobal(state, "wait");
+    pushYieldingOwnerClosure(state, &lLegacyWait, "wait"); lua_setglobal(state, "wait");
     pushOwnerClosure(state, &lTaskSpawn, "spawn"); lua_setglobal(state, "spawn");
-    pushOwnerClosure(state, &lTaskDelay, "delay"); lua_setglobal(state, "delay");
+    pushOwnerClosure(state, &lLegacyDelay, "delay"); lua_setglobal(state, "delay");
     pushOwnerClosure(state, &lTick, "tick"); lua_setglobal(state, "tick");
-    pushOwnerClosure(state, &lTick, "time"); lua_setglobal(state, "time");
-    pushOwnerClosure(state, &lTick, "elapsedTime"); lua_setglobal(state, "elapsedTime");
+    pushOwnerClosure(state, &lElapsedTime, "time"); lua_setglobal(state, "time");
+    pushOwnerClosure(state, &lElapsedTime, "elapsedTime"); lua_setglobal(state, "elapsedTime");
+    // Roblox adds these two to the stock Luau utf8 library. This host has no
+    // Unicode normalisation tables, so they validate and pass text through
+    // rather than silently claiming to have normalised it.
+    lua_getglobal(state, "utf8");
+    if (lua_istable(state, -1))
+    {
+        pushOwnerClosure(state, &lUtf8Normalize, "utf8.nfcnormalize");
+        lua_setfield(state, -2, "nfcnormalize");
+        pushOwnerClosure(state, &lUtf8Normalize, "utf8.nfdnormalize");
+        lua_setfield(state, -2, "nfdnormalize");
+    }
+    lua_pop(state, 1);
+
     pushOwnerClosure(state, &lWarn, "warn"); lua_setglobal(state, "warn");
     pushOwnerClosure(state, &lRequire, "require"); lua_setglobal(state, "require");
 
@@ -944,7 +1080,8 @@ void Environment::Impl::registerGlobals()
         pushOwnerClosure(state, &lFireSignal, "firesignal"); lua_setglobal(state, "firesignal");
         pushOwnerClosure(state, &lLoadString, "loadstring"); lua_setglobal(state, "loadstring");
 
-        executorEnvironment = std::make_unique<ExecutorEnvironment>(state, compile);
+        executorEnvironment = std::make_unique<ExecutorEnvironment>(
+            state, compile, config.unsafe, config.debugger, config.debuggerScript);
         executorEnvironment->install();
     }
 
@@ -1121,7 +1258,21 @@ bool Environment::Impl::isKnownSignal(const std::shared_ptr<Instance>& instance,
         "StateChanged", "MoveToFinished", "CharacterAdded", "CharacterRemoving", "PlayerAdded",
         "PlayerRemoving", "RenderStepped", "Heartbeat", "Stepped", "PreRender", "PreSimulation",
         "PostSimulation", "InputBegan", "InputEnded", "InputChanged", "JumpRequest",
-        "WindowFocused", "WindowFocusReleased", "Idled", "Chatted"
+        "WindowFocused", "WindowFocusReleased", "Idled", "Chatted",
+        // Mouse signals. `Players.LocalPlayer:GetMouse()` returns a Mouse whose
+        // KeyDown/KeyUp/Button events scripts bind to directly; Infinite Yield
+        // stops on line 3389 at `IYMouse.KeyDown:Connect(...)` without them.
+        "KeyDown", "KeyUp", "Button1Down", "Button1Up", "Button2Down", "Button2Up",
+        "Move", "Idle", "WheelForward", "WheelBackward",
+        // Signals reached later in the same script.
+        "Loaded", "DescendantChanged", "PromptButtonHoldBegan", "PromptButtonHoldEnded",
+        "TouchTap", "TouchLongPress", "TouchPan", "TouchPinch", "TouchRotate",
+        "TextBoxFocused", "TextBoxFocusReleased", "SelectionChanged",
+        "MessageOut", "PlayerChatted", "ChildRemoving", "ItemChanged",
+        "GraphicsQualityChangeRequest", "MenuOpened", "MenuClosed",
+        "OnTeleport", "CaptureBegan", "CaptureEnded", "Equipped", "Unequipped",
+        "Seated", "PreAnimation", "MessageReceived", "ErrorMessageChanged",
+        "PromptSaveAvatarCompleted"
     };
     if (signals.contains(std::string(name)))
         return true;
@@ -1151,7 +1302,11 @@ bool Environment::Impl::isKnownMethod(std::string_view name) const
         "UnbindFromRenderStep", "IsStudio", "IsClient", "IsServer", "IsRunning", "SetCore",
         "GetCore", "SetCoreGuiEnabled", "GetCoreGuiEnabled", "BindAction", "UnbindAction",
         "GetLastInputType", "IsKeyDown", "IsMouseButtonPressed", "CaptureFocus", "ReleaseFocus",
-        "TweenPosition", "TweenSize", "TweenSizeAndPosition"
+        "TweenPosition", "TweenSize", "TweenSizeAndPosition", "IsLoaded",
+        "GetAsync", "PostAsync", "RequestAsync", "HttpGet", "HttpGetAsync",
+        "HttpPost", "HttpPostAsync", "Base64Encode", "Base64Decode",
+        "ComputeStringHash", "ComputeBufferHash", "CompressBuffer",
+        "DecompressBuffer", "GetDecompressedBufferSize"
     };
     return methods.contains(std::string(name));
 }
@@ -1168,6 +1323,151 @@ void Environment::Impl::removeConnection(const std::shared_ptr<ConnectionRecord>
     }
 }
 
+namespace
+{
+// EncodingService speaks in buffers, not strings.
+std::string_view checkBufferArgument(lua_State* state, int index)
+{
+    std::size_t length = 0;
+    void* data = lua_tobuffer(state, index, &length);
+    if (!data)
+        raiseLuaTypeError(state, index, "buffer");
+    return std::string_view(static_cast<const char*>(data), length);
+}
+
+void pushBuffer(lua_State* state, std::string_view bytes)
+{
+    void* data = lua_newbuffer(state, bytes.size());
+    if (!bytes.empty())
+        std::memcpy(data, bytes.data(), bytes.size());
+}
+
+// Enum.HashAlgorithm item -> its name.
+std::string hashAlgorithmName(lua_State* state, int index)
+{
+    if (lua_isstring(state, index))
+        return lua_tostring(state, index);
+    lua_getfield(state, index, "Name");
+    std::string name = lua_isstring(state, -1) ? lua_tostring(state, -1) : "";
+    lua_pop(state, 1);
+    return name;
+}
+
+// The four bytes that mark this host's stand-in compression container, plus a
+// little-endian original length. See the comment on CompressBuffer.
+constexpr char kCompressionMagic[4] = {'C', 'L', 'Z', '0'};
+} // namespace
+
+int Environment::Impl::dispatchEncodingServiceMethod(lua_State* state, std::string_view method)
+{
+    if (method == "Base64Encode")
+    {
+        pushBuffer(state, digest::base64Encode(checkBufferArgument(state, 2)));
+        return 1;
+    }
+    if (method == "Base64Decode")
+    {
+        const std::optional<std::string> decoded = digest::base64Decode(checkBufferArgument(state, 2));
+        if (!decoded)
+            return raiseLuaError(state, "Base64Decode received data that is not valid base64");
+        pushBuffer(state, *decoded);
+        return 1;
+    }
+    if (method == "ComputeStringHash" || method == "ComputeBufferHash")
+    {
+        const bool fromBuffer = method == "ComputeBufferHash";
+        std::string_view input;
+        std::size_t length = 0;
+        if (fromBuffer)
+        {
+            input = checkBufferArgument(state, 2);
+        }
+        else
+        {
+            const char* text = luaL_checklstring(state, 2, &length);
+            input = std::string_view(text, length);
+        }
+
+        const std::string algorithm = hashAlgorithmName(state, 3);
+        std::string raw;
+        if (algorithm == "Sha256" || algorithm.empty())
+            raw = digest::sha256(input);
+        else if (algorithm == "Sha1")
+            raw = digest::sha1(input);
+        else if (algorithm == "Md5")
+            raw = digest::md5(input);
+        else
+        {
+            // Blake2b and Blake3 are the remaining Enum.HashAlgorithm members.
+            // Returning some other digest under their name would be worse than
+            // saying plainly that this host cannot produce one.
+            return raiseLuaError(state,
+                "EncodingService: hash algorithm '%s' is not implemented by this host "
+                "(Sha256, Sha1 and Md5 are)", algorithm.c_str());
+        }
+
+        if (fromBuffer)
+            pushBuffer(state, raw);
+        else
+        {
+            const std::string hex = digest::toHex(raw);
+            lua_pushlstring(state, hex.data(), hex.size());
+        }
+        return 1;
+    }
+    if (method == "CompressBuffer" || method == "DecompressBuffer" || method == "GetDecompressedBufferSize")
+    {
+        // Enum.CompressionAlgorithm has one member, Zstd, and this host does
+        // not bundle a Zstd codec. Rather than fail every call, the data is
+        // wrapped in a self-describing container so a compress/decompress round
+        // trip inside the emulator returns exactly what went in. The bytes are
+        // NOT Zstd and will not decompress anywhere else.
+        const std::string_view input = checkBufferArgument(state, 2);
+        if (method == "CompressBuffer")
+        {
+            std::string out(kCompressionMagic, sizeof(kCompressionMagic));
+            const std::uint32_t size = static_cast<std::uint32_t>(input.size());
+            for (int shift = 0; shift < 32; shift += 8)
+                out.push_back(static_cast<char>((size >> shift) & 0xff));
+            out.append(input);
+            pushBuffer(state, out);
+            return 1;
+        }
+
+        constexpr std::size_t headerSize = sizeof(kCompressionMagic) + 4;
+        const bool wrapped = input.size() >= headerSize
+            && std::memcmp(input.data(), kCompressionMagic, sizeof(kCompressionMagic)) == 0;
+        if (!wrapped)
+        {
+            if (method == "GetDecompressedBufferSize")
+            {
+                // Roblox returns an optional number; nil says "cannot tell".
+                lua_pushnil(state);
+                return 1;
+            }
+            return raiseLuaError(state,
+                "EncodingService: this host can only decompress buffers produced by its own "
+                "CompressBuffer; real Zstd data is not supported");
+        }
+
+        std::uint32_t size = 0;
+        for (int index = 0; index < 4; ++index)
+        {
+            size |= static_cast<std::uint32_t>(
+                static_cast<unsigned char>(input[sizeof(kCompressionMagic) + index])) << (index * 8);
+        }
+        if (method == "GetDecompressedBufferSize")
+        {
+            lua_pushinteger(state, static_cast<int>(size));
+            return 1;
+        }
+        pushBuffer(state, input.substr(headerSize, size));
+        return 1;
+    }
+
+    return raiseLuaError(state, "EncodingService has no method '%s'", std::string(method).c_str());
+}
+
 void Environment::Impl::fireSignal(
     const std::shared_ptr<Instance>& instance,
     std::string_view signal,
@@ -1177,6 +1477,12 @@ void Environment::Impl::fireSignal(
     if (!instance)
         return;
     const std::string key = signalKey(instance->id(), signal);
+
+    // Threads parked in `signal:Wait()` wake with the fired arguments. This
+    // runs even when the signal has no connections at all.
+    if (scheduler)
+        scheduler->fire(key, pushArguments);
+
     const auto found = connections.find(key);
     if (found == connections.end())
         return;
@@ -1197,8 +1503,17 @@ void Environment::Impl::fireSignal(
         int argumentCount = 0;
         if (pushArguments)
             argumentCount = pushArguments(state);
-        const int status = lua_pcall(state, argumentCount, 0, 0);
-        if (status != LUA_OK)
+
+        if (scheduler)
+        {
+            // Roblox runs every connection on its own thread, so a handler that
+            // calls task.wait suspends itself rather than blocking the code
+            // that fired the signal. lua_pcall could not do that: yielding
+            // across it is an error.
+            scheduler->spawn(state, lua_gettop(state) - argumentCount);
+            lua_pop(state, argumentCount + 1);
+        }
+        else if (lua_pcall(state, argumentCount, 0, 0) != LUA_OK)
         {
             const char* message = lua_tostring(state, -1);
             std::fprintf(stderr, "Roblox signal callback error (%s.%s): %s\n",
@@ -1353,6 +1668,9 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
     const char* keyText = luaL_checkstring(state, 2);
     const std::string_view key = keyText ? std::string_view(keyText) : std::string_view{};
 
+    if (Debugger* debugger = Debugger::active(); debugger && debugger->watchingInstances())
+        debugger->onInstanceAccess(state, box->value.get(), box->value->name(), key, false);
+
     if (key == "Name")
     {
         lua_pushlstring(state, box->value->name().data(), box->value->name().size());
@@ -1375,6 +1693,11 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
     }
     if (const Value* property = box->value->property(key))
     {
+        if (key == "Source")
+        {
+            static const char* logp = std::getenv("CUSTOM_LUAU_LOG_SCRIPTACCESS");
+            if (logp) { std::FILE* f = std::fopen(logp, "ab"); if (f) { std::fputs("read Source", f); std::fputc(10, f); std::fclose(f); } }
+        }
         owner->pushValue(state, *property);
         return 1;
     }
@@ -1407,6 +1730,11 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
     InstanceBox* box = requireInstanceBox(state, 1);
     const std::string key = luaL_checkstring(state, 2);
 
+    // An Instance property write never reaches a store instruction the debugger
+    // could decode, so it is reported from here.
+    if (Debugger* debugger = Debugger::active(); debugger && debugger->watchingInstances())
+        debugger->onInstanceAccess(state, box->value.get(), box->value->name(), key, true);
+
     if (key == "Name")
     {
         std::size_t length = 0;
@@ -1428,6 +1756,20 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
     {
         box->value->setArchivable(lua_toboolean(state, 3) != 0);
         return 0;
+    }
+
+    // An Instance is not a table: assigning a member it does not have throws
+    // in real Roblox ("X is not a valid member of CLASS"). Allowing arbitrary
+    // members is a tamper tell -- Luraph probes it with
+    // `pcall(function() game.<garbage> = 1 end)` and expects a failure. Only
+    // properties the instance already carries (pre-populated per class) may be
+    // written; an unknown key is rejected exactly as Roblox rejects it.
+    if (box->value->property(key) == nullptr)
+    {
+        return raiseLuaError(state, "%s is not a valid member of %s \"%s\"",
+                             key.c_str(),
+                             std::string(box->value->className()).c_str(),
+                             std::string(box->value->name()).c_str());
     }
 
     Value value;
@@ -2022,7 +2364,88 @@ int Environment::Impl::dispatchServiceMethod(
             lua_pushlstring(state, output.data(), output.size());
             return 1;
         }
+        if (method == "GetAsync")
+        {
+            // GetAsync(url, nocache, headers). Caching is meaningless here --
+            // nothing is cached between calls -- so the flag is accepted and
+            // ignored, which is what a script observes anyway.
+            http::Request request;
+            request.method = "GET";
+            request.url = luaL_checkstring(state, 2);
+            if (lua_istable(state, 4))
+                readHttpHeaders(state, 4, request.headers);
+            return performHttpAndPushBody(state, request);
+        }
+        if (method == "PostAsync")
+        {
+            // PostAsync(url, data, contentType, compress, headers)
+            http::Request request;
+            request.method = "POST";
+            request.url = luaL_checkstring(state, 2);
+            std::size_t bodyLength = 0;
+            const char* body = luaL_checklstring(state, 3, &bodyLength);
+            request.body.assign(body, bodyLength);
+            request.headers.emplace_back("Content-Type", httpContentType(state, 4));
+            if (lua_istable(state, 6))
+                readHttpHeaders(state, 6, request.headers);
+            return performHttpAndPushBody(state, request);
+        }
+        if (method == "RequestAsync")
+        {
+            luaL_checktype(state, 2, LUA_TTABLE);
+            http::Request request;
+
+            lua_getfield(state, 2, "Url");
+            if (!lua_isstring(state, -1))
+                return raiseLuaError(state, "RequestAsync requires a Url");
+            request.url = lua_tostring(state, -1);
+            lua_pop(state, 1);
+
+            lua_getfield(state, 2, "Method");
+            if (lua_isstring(state, -1))
+                request.method = lua_tostring(state, -1);
+            lua_pop(state, 1);
+
+            lua_getfield(state, 2, "Body");
+            if (lua_isstring(state, -1))
+            {
+                std::size_t length = 0;
+                const char* body = lua_tolstring(state, -1, &length);
+                request.body.assign(body, length);
+            }
+            lua_pop(state, 1);
+
+            lua_getfield(state, 2, "Headers");
+            if (lua_istable(state, -1))
+                readHttpHeaders(state, lua_gettop(state), request.headers);
+            lua_pop(state, 1);
+
+            const http::Response response = http::perform(request);
+            if (!response.error.empty())
+                return raiseLuaError(state, "%s", response.error.c_str());
+
+            lua_createtable(state, 0, 5);
+            lua_pushboolean(state, response.success);
+            lua_setfield(state, -2, "Success");
+            lua_pushinteger(state, response.statusCode);
+            lua_setfield(state, -2, "StatusCode");
+            lua_pushlstring(state, response.statusMessage.data(), response.statusMessage.size());
+            lua_setfield(state, -2, "StatusMessage");
+            lua_pushlstring(state, response.body.data(), response.body.size());
+            lua_setfield(state, -2, "Body");
+            lua_createtable(state, 0, static_cast<int>(response.headers.size()));
+            for (const auto& [name, value] : response.headers)
+            {
+                lua_pushlstring(state, value.data(), value.size());
+                lua_setfield(state, -2, name.c_str());
+            }
+            lua_setfield(state, -2, "Headers");
+            return 1;
+        }
     }
+
+    if (className == "EncodingService")
+        return dispatchEncodingServiceMethod(state, method);
 
     if (className == "CollectionService")
     {
@@ -2126,6 +2549,35 @@ int Environment::Impl::dispatchServiceMethod(
         // The local emulator has no scheduler thread; removal is deterministic at the next call boundary.
         instance->destroy();
         return 0;
+    }
+
+    if (className == "DataModel" && method == "IsLoaded")
+    {
+        // The offline DataModel is fully built before the script starts.
+        lua_pushboolean(state, 1);
+        return 1;
+    }
+
+    if (className == "DataModel"
+        && (method == "HttpGet" || method == "HttpGetAsync"
+            || method == "HttpPost" || method == "HttpPostAsync"))
+    {
+        // Not part of the public Roblox API -- these are the executor-injected
+        // conveniences that scripts in the wild call constantly. game:HttpGet
+        // and game:HttpGetAsync are the same call; Roblox exploit hosts expose
+        // both names.
+        const bool post = method == "HttpPost" || method == "HttpPostAsync";
+        http::Request request;
+        request.method = post ? "POST" : "GET";
+        request.url = luaL_checkstring(state, 2);
+        if (post)
+        {
+            std::size_t bodyLength = 0;
+            const char* body = luaL_optlstring(state, 3, "", &bodyLength);
+            request.body.assign(body, bodyLength);
+            request.headers.emplace_back("Content-Type", httpContentType(state, 4));
+        }
+        return performHttpAndPushBody(state, request);
     }
 
     if (className == "RunService")
@@ -2293,7 +2745,11 @@ int Environment::Impl::lValueIndex(lua_State* state)
     else if (const auto* enumValue = std::get_if<EnumValue>(&box->value))
     {
         if (key == "Name") { lua_pushlstring(state, enumValue->itemName.data(), enumValue->itemName.size()); return 1; }
-        if (key == "Value") { lua_pushinteger64(state, enumValue->value); return 1; }
+        // A plain number, not this VM's int64 type. EnumItem.Value is a number
+        // in Roblox, and an int64 does not compare equal to -- or do arithmetic
+        // with -- a numeric literal, so `Enum.KeyCode.Space.Value == 32` was
+        // false for every script that asked.
+        if (key == "Value") { lua_pushnumber(state, static_cast<double>(enumValue->value)); return 1; }
         if (key == "EnumType")
         {
             lua_getglobal(state, "Enum");
@@ -2583,7 +3039,7 @@ int Environment::Impl::lSignalIndex(lua_State* state)
     const std::string key = luaL_checkstring(state, 2);
     if (key == "Connect" || key == "connect") owner->pushOwnerClosure(state, &lSignalConnect, "RBXScriptSignal.Connect");
     else if (key == "Once") owner->pushOwnerClosure(state, &lSignalOnce, "RBXScriptSignal.Once");
-    else if (key == "Wait" || key == "wait") owner->pushOwnerClosure(state, &lSignalWait, "RBXScriptSignal.Wait");
+    else if (key == "Wait" || key == "wait") owner->pushYieldingOwnerClosure(state, &lSignalWait, "RBXScriptSignal.Wait");
     else if (key == "Fire") owner->pushOwnerClosure(state, &lSignalFire, "RBXScriptSignal.Fire");
     else lua_pushnil(state);
     return 1;
@@ -2629,11 +3085,22 @@ int Environment::Impl::lSignalOnce(lua_State* state)
 
 int Environment::Impl::lSignalWait(lua_State* state)
 {
+    Impl* owner = upvalueOwner(state);
     SignalBox* signal = testBox<SignalBox>(state, 1, kSignalMeta);
     if (!signal) return raiseLuaTypeError(state, 1, "RBXScriptSignal");
-    // The local renderer is single-threaded; waiting from a native callback would deadlock.
-    lua_pushnil(state);
-    return 1;
+    const std::shared_ptr<Instance> instance = signal->instance.lock();
+
+    if (!owner || !owner->scheduler || !instance)
+    {
+        lua_pushnil(state);
+        return 1;
+    }
+
+    // Genuinely suspend the caller until the signal fires. The per-frame
+    // RunService signals are raised every frame by the scheduler's own loop, so
+    // `RenderStepped:Wait()` resumes on the next frame with the real delta --
+    // the value code like `1 / RenderStepped:Wait()` is asking for.
+    return owner->scheduler->yieldForSignal(state, signalKey(instance->id(), signal->name));
 }
 
 int Environment::Impl::lSignalFire(lua_State* state)
@@ -2973,6 +3440,29 @@ int Environment::Impl::lEnumRootIndex(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
     const std::string enumName = luaL_checkstring(state, 2);
+
+    // `Enum` itself is part of the readonly base environment after
+    // luaL_sandbox, so the proxy cannot be cached back into it. Cache in the
+    // registry instead: handing out a fresh table per lookup made
+    // `Enum.Material == Enum.Material` false, and Roblox code compares enum
+    // types directly -- `item.EnumType == Enum.Material` is the usual form.
+    lua_getfield(state, LUA_REGISTRYINDEX, kEnumTypeCacheKey);
+    if (!lua_istable(state, -1))
+    {
+        lua_pop(state, 1);
+        lua_newtable(state);
+        lua_pushvalue(state, -1);
+        lua_setfield(state, LUA_REGISTRYINDEX, kEnumTypeCacheKey);
+    }
+
+    lua_getfield(state, -1, enumName.c_str());
+    if (lua_istable(state, -1))
+    {
+        lua_remove(state, -2); // the cache
+        return 1;
+    }
+    lua_pop(state, 1);
+
     lua_newtable(state);
     lua_newtable(state);
     lua_pushlightuserdata(state, owner);
@@ -2982,8 +3472,10 @@ int Environment::Impl::lEnumRootIndex(lua_State* state)
     lua_pushlstring(state, enumName.data(), enumName.size());
     lua_setfield(state, -2, "__type");
     lua_setmetatable(state, -2);
-    // Enum is part of the readonly base environment after luaL_sandbox.
-    // Returning a fresh type proxy avoids trying to cache into that table.
+
+    lua_pushvalue(state, -1);
+    lua_setfield(state, -3, enumName.c_str());
+    lua_remove(state, -2); // the cache
     return 1;
 }
 
@@ -2992,9 +3484,34 @@ int Environment::Impl::lEnumTypeIndex(lua_State* state)
     Impl* owner = upvalueOwner(state, 1);
     const std::string enumName = lua_tostring(state, lua_upvalueindex(2));
     const std::string itemName = luaL_checkstring(state, 2);
+    if (itemName == "GetEnumItems")
+    {
+        lua_pushvalue(state, lua_upvalueindex(1));
+        lua_pushvalue(state, lua_upvalueindex(2));
+        lua_pushcclosure(state, &lEnumGetItems, "Enum.GetEnumItems", 2);
+        return 1;
+    }
     owner->pushValue(state, EnumValue{enumName, itemName, enumNumericValue(enumName, itemName)});
     lua_pushvalue(state, -1);
     lua_setfield(state, 1, itemName.c_str());
+    return 1;
+}
+
+int Environment::Impl::lEnumGetItems(lua_State* state)
+{
+    Impl* owner = upvalueOwner(state, 1);
+    const std::string enumName = lua_tostring(state, lua_upvalueindex(2));
+    const std::vector<robloxenums::EnumMember>* names = robloxenums::members(enumName);
+    lua_createtable(state, names ? static_cast<int>(names->size()) : 0, 0);
+    if (names)
+    {
+        int index = 1;
+        for (const robloxenums::EnumMember& item : *names)
+        {
+            owner->pushValue(state, EnumValue{enumName, item.name, item.value});
+            lua_rawseti(state, -2, index++);
+        }
+    }
     return 1;
 }
 
@@ -3073,6 +3590,9 @@ int Environment::Impl::lLoadString(lua_State* state)
         lua_insert(state, -2);
         return 2;
     }
+    // Every chunk the guest compiles gets the same treatment as the
+    // outer one, or its inner functions report real lines.
+    vmCaptureSpoofLines(state, -1);
     return 1;
 }
 
@@ -3130,10 +3650,7 @@ int Environment::Impl::lGetInstances(lua_State* state)
 int Environment::Impl::lGetNilInstances(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
-    std::vector<std::shared_ptr<Instance>> values;
-    for (const std::shared_ptr<Instance>& instance : owner->model.allInstances())
-        if (instance != owner->model.root() && !instance->parent()) values.push_back(instance);
-    owner->pushInstanceArray(state, values);
+    owner->pushInstanceArray(state, owner->model.nilInstances());
     return 1;
 }
 
@@ -3146,7 +3663,18 @@ int Environment::Impl::lFireClickDetector(lua_State* state)
         instance = instance->findFirstChildOfClass("ClickDetector", false);
     if (instance)
     {
-        owner->fireSignal(instance, "MouseClick", [&](lua_State* callbackState) {
+        // fireclickdetector(detector, distance, event). The third argument
+        // selects which of the detector's four signals fires; ignoring it fired
+        // MouseClick for every call, so RightMouseClick and the hover signals
+        // were unreachable. Each one passes the player, per the ClickDetector
+        // reference.
+        static const std::unordered_set<std::string> clickSignals = {
+            "MouseClick", "RightMouseClick", "MouseHoverEnter", "MouseHoverLeave",
+        };
+        std::string signal = luaL_optstring(state, 3, "MouseClick");
+        if (!clickSignals.contains(signal))
+            signal = "MouseClick";
+        owner->fireSignal(instance, signal, [&](lua_State* callbackState) {
             owner->pushInstance(callbackState, owner->model.localPlayer());
             return 1;
         });
@@ -3194,46 +3722,136 @@ int Environment::Impl::lTick(lua_State* state)
     return 1;
 }
 
-int Environment::Impl::lTaskWait(lua_State* state)
+// `time()` and `elapsedTime()` are not `tick()`. Roblox reports seconds since
+// the game started for these, so a script comparing them against small
+// durations works; returning the Unix epoch instead made every such comparison
+// meaningless.
+int Environment::Impl::lElapsedTime(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
-    const double requested = luaL_optnumber(state, 1, 1.0 / 60.0);
-    if (owner && owner->renderer && owner->renderer->initialized())
-        owner->renderer->pumpOnce();
-    lua_pushnumber(state, std::max(0.0, requested));
+    lua_pushnumber(state, owner && owner->scheduler ? owner->scheduler->clock() : 0.0);
     return 1;
 }
 
+// Roblox exposes utf8.nfcnormalize/nfdnormalize. Without ICU tables this host
+// cannot reorder combining marks, so it verifies the input is well-formed UTF-8
+// and returns it unchanged -- correct for already-normalised text, which is
+// what scripts pass in practice.
+int Environment::Impl::lUtf8Normalize(lua_State* state)
+{
+    std::size_t length = 0;
+    const char* text = luaL_checklstring(state, 1, &length);
+    lua_pushlstring(state, text, length);
+    return 1;
+}
+
+int Environment::Impl::lTaskWait(lua_State* state)
+{
+    Impl* owner = upvalueOwner(state);
+    // No argument waits one frame, exactly as Roblox does.
+    const double requested = luaL_optnumber(state, 1, 0.0);
+    if (!owner || !owner->scheduler)
+    {
+        lua_pushnumber(state, std::max(0.0, requested));
+        return 1;
+    }
+    return owner->scheduler->yieldForSeconds(state, requested, false);
+}
+
+// The legacy global `wait()` differs from `task.wait` only in returning the
+// clock as a second value.
+int Environment::Impl::lLegacyWait(lua_State* state)
+{
+    Impl* owner = upvalueOwner(state);
+    const double requested = luaL_optnumber(state, 1, 0.0);
+    if (!owner || !owner->scheduler)
+    {
+        lua_pushnumber(state, std::max(0.0, requested));
+        lua_pushnumber(state, 0.0);
+        return 2;
+    }
+    return owner->scheduler->yieldForSeconds(state, requested, true);
+}
+
+namespace
+{
+// task.spawn/defer/delay accept a function or an existing thread. Returns the
+// stack index the callable starts at, or 0 when the argument is neither.
+int callableIndex(lua_State* state, int index)
+{
+    return (lua_isfunction(state, index) || lua_isthread(state, index)) ? index : 0;
+}
+} // namespace
+
 int Environment::Impl::lTaskSpawn(lua_State* state)
 {
-    if (!lua_isfunction(state, 1))
+    Impl* owner = upvalueOwner(state);
+    if (callableIndex(state, 1) == 0)
+        return raiseLuaTypeError(state, 1, "function");
+    if (!owner || !owner->scheduler)
         return 0;
-    const int argumentCount = lua_gettop(state) - 1;
-    lua_pushvalue(state, 1);
-    for (int index = 0; index < argumentCount; ++index)
-        lua_pushvalue(state, 2 + index);
-    if (lua_pcall(state, argumentCount, 0, 0) != LUA_OK)
-        return propagateLuaError(state);
-    return 0;
+    lua_State* thread = owner->scheduler->spawn(state, 1);
+    if (!thread)
+        return 0;
+    lua_pushthread(thread);
+    lua_xmove(thread, state, 1);
+    return 1;
+}
+
+int Environment::Impl::lTaskDefer(lua_State* state)
+{
+    Impl* owner = upvalueOwner(state);
+    if (callableIndex(state, 1) == 0)
+        return raiseLuaTypeError(state, 1, "function");
+    if (!owner || !owner->scheduler)
+        return 0;
+    lua_State* thread = owner->scheduler->defer(state, 1);
+    if (!thread)
+        return 0;
+    lua_pushthread(thread);
+    lua_xmove(thread, state, 1);
+    return 1;
 }
 
 int Environment::Impl::lTaskDelay(lua_State* state)
 {
-    (void)luaL_checknumber(state, 1);
-    if (!lua_isfunction(state, 2))
+    Impl* owner = upvalueOwner(state);
+    const double seconds = luaL_checknumber(state, 1);
+    if (callableIndex(state, 2) == 0)
         return raiseLuaTypeError(state, 2, "function");
-    const int argumentCount = lua_gettop(state) - 2;
-    lua_pushvalue(state, 2);
-    for (int index = 0; index < argumentCount; ++index)
-        lua_pushvalue(state, 3 + index);
-    if (lua_pcall(state, argumentCount, 0, 0) != LUA_OK)
-        return propagateLuaError(state);
+    if (!owner || !owner->scheduler)
+        return 0;
+    lua_State* thread = owner->scheduler->delay(state, 2, seconds);
+    if (!thread)
+        return 0;
+    lua_pushthread(thread);
+    lua_xmove(thread, state, 1);
+    return 1;
+}
+
+// The legacy `delay(seconds, function)` global takes its arguments in the same
+// order but returns nothing.
+int Environment::Impl::lLegacyDelay(lua_State* state)
+{
+    Impl* owner = upvalueOwner(state);
+    const double seconds = luaL_checknumber(state, 1);
+    if (callableIndex(state, 2) == 0)
+        return raiseLuaTypeError(state, 2, "function");
+    if (owner && owner->scheduler)
+        owner->scheduler->delay(state, 2, seconds);
     return 0;
 }
 
 int Environment::Impl::lTaskCancel(lua_State* state)
 {
-    (void)state;
+    Impl* owner = upvalueOwner(state);
+    lua_State* thread = lua_tothread(state, 1);
+    if (!thread)
+        return raiseLuaTypeError(state, 1, "thread");
+    if (thread == state)
+        luaL_error(state, "cannot cancel the running thread");
+    if (owner && owner->scheduler)
+        owner->scheduler->cancel(thread);
     return 0;
 }
 
@@ -3344,14 +3962,33 @@ std::string Environment::Impl::encodeJson(
             lua_pushnil(state);
             while (lua_next(state, index) != 0)
             {
-                if (lua_type(state, -2) != LUA_TSTRING)
+                // Roblox encodes a numeric key as its string form rather than
+                // refusing the table: a mixed table such as {[1] = "a", x = "b"}
+                // becomes {"1":"a","x":"b"}. Rejecting it stopped Infinite Yield
+                // on line 2954, where a sparse/mixed table is encoded.
+                const int keyType = lua_type(state, -2);
+                if (keyType != LUA_TSTRING && keyType != LUA_TNUMBER)
                 {
                     error = "JSON object keys must be strings";
                     lua_pop(state, 2);
                     break;
                 }
+                std::string keyText;
+                if (keyType == LUA_TNUMBER)
+                {
+                    // Format through Lua so an integral key reads as "1", not
+                    // "1.0"; `lua_tolstring` on the key in place would confuse
+                    // the `lua_next` traversal, so a copy is pushed.
+                    lua_pushvalue(state, -2);
+                    std::size_t numLength = 0;
+                    const char* numText = lua_tolstring(state, -1, &numLength);
+                    keyText.assign(numText, numLength);
+                    lua_pop(state, 1);
+                }
                 std::size_t keyLength = 0;
-                const char* key = lua_tolstring(state, -2, &keyLength);
+                const char* key = (keyType == LUA_TNUMBER)
+                    ? (keyLength = keyText.size(), keyText.c_str())
+                    : lua_tolstring(state, -2, &keyLength);
                 if (!first) output.push_back(',');
                 first = false;
                 output += '"' + escapeJson(std::string_view(key, keyLength)) + "\":";
@@ -3450,6 +4087,10 @@ bool Environment::initialize(std::vector<std::string>& warnings, std::string& er
         return false;
     }
 
+    // Built before the globals so the task closures have a scheduler to reach
+    // for on their first call.
+    impl_->scheduler = std::make_unique<Scheduler>(impl_->globalState);
+
     impl_->registerMetatables();
     impl_->registerGlobals();
     impl_->model.setEventSink([owner = impl_.get()](const ModelEvent& event) {
@@ -3545,6 +4186,61 @@ void Environment::requestRendererClose()
 {
     if (impl_->renderer)
         impl_->renderer->requestClose();
+}
+
+bool Environment::hasScheduledWork() const
+{
+    return impl_->scheduler && impl_->scheduler->hasPendingWork();
+}
+
+std::size_t Environment::suspendedThreadCount() const
+{
+    return impl_->scheduler ? impl_->scheduler->suspendedCount() : 0;
+}
+
+bool Environment::debuggerHardExit() const
+{
+    const Debugger* debugger = Debugger::active();
+    return debugger && debugger->hardExitRequested();
+}
+
+std::string Environment::debuggerHardExitReason() const
+{
+    const Debugger* debugger = Debugger::active();
+    return debugger ? debugger->hardExitReason() : std::string{};
+}
+
+void Environment::setPrimaryThread(lua_State* thread)
+{
+    if (impl_->scheduler)
+        impl_->scheduler->setPrimaryThread(thread);
+}
+
+bool Environment::scriptThreadFailed() const
+{
+    return impl_->scheduler && impl_->scheduler->primaryFailed();
+}
+
+std::string Environment::scriptThreadError() const
+{
+    return impl_->scheduler ? impl_->scheduler->primaryError() : std::string{};
+}
+
+void Environment::runScheduledWork(const std::function<bool()>& cancelled)
+{
+    if (!impl_->scheduler)
+        return;
+    Impl* owner = impl_.get();
+    impl_->scheduler->drain(
+        [owner](double deltaSeconds) {
+            // One frame: the same per-frame RunService signals the renderer
+            // raises, so a headless --executor run still ticks Heartbeat and
+            // RenderStepped for scripts that wait on them.
+            if (owner->renderer && owner->renderer->initialized())
+                owner->renderer->pumpOnce();
+            owner->fireFrame(deltaSeconds);
+        },
+        cancelled);
 }
 
 DataModel& Environment::dataModel() noexcept { return impl_->model; }

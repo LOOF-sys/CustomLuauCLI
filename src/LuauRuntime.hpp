@@ -3,6 +3,7 @@
 #include "LuauPureSymbolizer.hpp"
 #include "LuauSymbolizer.hpp"
 #include "RobloxEnvironment.hpp"
+#include "VmCapture.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -49,6 +50,7 @@ struct RuntimeConfig
     SymbolizerConfig symbolizer;
     PureSymbolizerConfig pureSymbolizer;
     roblox::EnvironmentConfig roblox;
+    CaptureConfig capture;
 };
 
 struct ExecutionResult
@@ -103,6 +105,7 @@ private:
 
     static void interruptCallback(lua_State* state, int gc);
     static void debugStepCallback(lua_State* state, lua_Debug* debug);
+    static void protectedErrorCallback(lua_State* state);
     static void userThreadCallback(lua_State* parent, lua_State* thread);
     static int quietOutput(lua_State* state);
 
@@ -115,6 +118,12 @@ private:
         bool printReturnedValues
     );
     void resetExecutionGuards();
+    void runCaptureEpilogue(lua_State* thread);
+    [[nodiscard]] bool runCaptureChunk(
+        lua_State* thread,
+        const std::filesystem::path& path,
+        const char* chunkName,
+        std::string& error);
     void printResults(lua_State* thread);
     [[nodiscard]] ExecutionResult makeError(lua_State* thread, int status, bool includeTrace) const;
     void startLiveDecompiler();
@@ -133,6 +142,7 @@ private:
     std::unique_ptr<LuauSymbolizer> autonomousSymbolizer_;
     std::unique_ptr<LuauPureSymbolizer> pureSymbolizer_;
     std::unique_ptr<roblox::Environment> robloxEnvironment_;
+    std::unique_ptr<VmCapture> capture_;
     std::vector<std::string> robloxWarnings_;
     std::vector<std::string> decompilerDiagnostics_;
     std::string decompileError_;
@@ -142,6 +152,10 @@ private:
     std::int64_t remainingInterrupts_ = 0;
     std::uint32_t escapePollCounter_ = 0;
     bool escapeCancelled_ = false;
+    std::string captureStopReason_;
+    // The sample thread's globals table, taken while the thread is
+    // still healthy so the epilogue can run against it afterwards.
+    int captureEnvRef_ = -1;
     bool secondaryLimitReached_ = false;
     std::uint64_t nextSymbolicProgress_ = 0;
     std::jthread liveDecompilerThread_;

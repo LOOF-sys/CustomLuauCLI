@@ -1,0 +1,786 @@
+--!nolint
+-- Custom Luau CLI smoke test.
+--
+-- One file, three modes. Sections are gated on the globals the mode installs,
+-- so the same script is a valid run for each of:
+--
+--   custom-luau.exe tests/fixtures/cli_smoke.luau                    -- core only
+--   custom-luau.exe --roblox Workspace tests/fixtures/cli_smoke.luau -- core + DataModel
+--   custom-luau.exe --executor tests/fixtures/cli_smoke.luau         -- core + DataModel + UNC
+--
+-- Every check runs under pcall, so one broken area reports itself instead of
+-- hiding the rest of the surface. A non-zero exit means at least one failed.
+
+local passed, failed = 0, 0
+local failures = {}
+local section = "?"
+
+local function check(name, fn)
+    local ok, err = pcall(fn)
+    if ok then
+        passed += 1
+    else
+        failed += 1
+        local line = string.format("%s / %s: %s", section, name, tostring(err))
+        table.insert(failures, line)
+        print("  FAIL  " .. line)
+    end
+end
+
+local function expect(actual, wanted, what)
+    if actual ~= wanted then
+        error(string.format("%s: expected %s, got %s", what or "value",
+            tostring(wanted), tostring(actual)), 0)
+    end
+end
+
+local function expectType(value, wanted, what)
+    local got = typeof and typeof(value) or type(value)
+    if got ~= wanted then
+        error(string.format("%s: expected type %s, got %s (%s)", what or "value",
+            wanted, got, tostring(value)), 0)
+    end
+end
+
+local function expectNear(actual, wanted, tolerance, what)
+    if type(actual) ~= "number" or math.abs(actual - wanted) > tolerance then
+        error(string.format("%s: expected ~%s (+/-%s), got %s", what or "value",
+            tostring(wanted), tostring(tolerance), tostring(actual)), 0)
+    end
+end
+
+local function banner(name)
+    section = name
+    print("[" .. name .. "]")
+end
+
+-- ---------------------------------------------------------------- core Luau
+
+banner("core")
+
+check("arithmetic", function()
+    expect(2 + 3, 5, "add")
+    expect(7 // 2, 3, "floor div")
+    expect(7 % 3, 1, "mod")
+    expect(2 ^ 10, 1024, "pow")
+    expect(-7 // 2, -4, "floor div rounds down")
+end)
+
+check("strings", function()
+    expect(("abc"):upper(), "ABC", "upper")
+    expect(string.format("%d-%s-%.2f", 5, "x", 1.5), "5-x-1.50", "format")
+    expect(string.rep("ab", 3), "ababab", "rep")
+    expect(#("a,b,c"):split(","), 3, "split length")
+    expect(("hello"):sub(2, 3), "el", "sub")
+    expect(string.byte("A"), 65, "byte")
+end)
+
+check("string interpolation", function()
+    local who = "world"
+    local n = 3
+    expect(`hi {who} x{n}`, "hi world x3", "interpolated")
+end)
+
+check("tables", function()
+    local t = {3, 1, 2}
+    table.sort(t)
+    expect(table.concat(t, ","), "1,2,3", "sort")
+    expect(#t, 3, "length")
+    table.insert(t, 4)
+    expect(t[4], 4, "insert")
+    expect(table.remove(t), 4, "remove returns value")
+    local packed = table.pack(1, nil, 3)
+    expect(packed.n, 3, "table.pack keeps n")
+    expect(select("#", table.unpack({1, 2, 3})), 3, "unpack count")
+    expect(table.find({"a", "b"}, "b"), 2, "table.find")
+end)
+
+check("metatables", function()
+    local V = {}
+    V.__index = V
+    V.__add = function(a, b) return setmetatable({x = a.x + b.x}, V) end
+    V.__tostring = function(self) return "V(" .. self.x .. ")" end
+    local a = setmetatable({x = 1}, V)
+    local b = setmetatable({x = 2}, V)
+    expect((a + b).x, 3, "__add")
+    expect(tostring(a), "V(1)", "__tostring")
+end)
+
+check("closures and upvalues", function()
+    local function counter()
+        local n = 0
+        return function()
+            n += 1
+            return n
+        end
+    end
+    local c = counter()
+    c(); c()
+    expect(c(), 3, "captured upvalue advances")
+end)
+
+check("varargs", function()
+    local function sum(...)
+        local total = 0
+        for _, v in { ... } do
+            total += v
+        end
+        return total, select("#", ...)
+    end
+    local total, count = sum(1, 2, 3, 4)
+    expect(total, 10, "sum")
+    expect(count, 4, "arg count")
+end)
+
+check("generalized iteration", function()
+    local seen = 0
+    for _, v in { 10, 20, 30 } do
+        seen += v
+    end
+    expect(seen, 60, "array iteration without ipairs")
+end)
+
+check("continue statement", function()
+    local kept = {}
+    for i = 1, 6 do
+        if i % 2 == 0 then
+            continue
+        end
+        table.insert(kept, i)
+    end
+    expect(table.concat(kept, ","), "1,3,5", "odd values kept")
+end)
+
+check("coroutines", function()
+    local co = coroutine.create(function(a)
+        local b = coroutine.yield(a * 2)
+        return a + b
+    end)
+    local _, first = coroutine.resume(co, 5)
+    expect(first, 10, "first yield")
+    local _, second = coroutine.resume(co, 1)
+    expect(second, 6, "return value")
+    expect(coroutine.status(co), "dead", "finished")
+end)
+
+check("pcall and error objects", function()
+    local ok, err = pcall(function() error("boom", 0) end)
+    expect(ok, false, "pcall reports failure")
+    expect(err, "boom", "error message")
+    local ok2, err2 = pcall(function() error({ code = 42 }) end)
+    expect(ok2, false, "table error caught")
+    expect(err2.code, 42, "table error preserved")
+end)
+
+check("math library", function()
+    expect(math.floor(3.7), 3, "floor")
+    expect(math.max(1, 9, 5), 9, "max")
+    expect(math.clamp(15, 0, 10), 10, "clamp")
+    expect(math.sign(-3), -1, "sign")
+    expectNear(math.round(2.5), 3, 0.0001, "round")
+end)
+
+check("bit32", function()
+    expect(bit32.band(0xF0, 0x3C), 0x30, "band")
+    expect(bit32.bor(0x1, 0x2), 0x3, "bor")
+    expect(bit32.lshift(1, 4), 16, "lshift")
+    expect(bit32.extract(0xF0, 4, 4), 0xF, "extract")
+end)
+
+check("utf8", function()
+    expect(utf8.len("h\u{00e9}llo"), 5, "len counts codepoints")
+    expect(utf8.char(72, 105), "Hi", "char")
+end)
+
+check("typeof", function()
+    expectType("s", "string", "string")
+    expectType(1, "number", "number")
+    expectType({}, "table", "table")
+    expectType(print, "function", "function")
+end)
+
+check("type annotations compile", function()
+    local function add(a: number, b: number): number
+        return a + b
+    end
+    type Point = { x: number, y: number }
+    local p: Point = { x = 1, y = 2 }
+    expect(add(p.x, p.y), 3, "annotated function runs")
+end)
+
+check("os and time", function()
+    expectType(os.time(), "number", "os.time")
+    expectType(os.clock(), "number", "os.clock")
+    expectType(os.date("%Y"), "string", "os.date")
+end)
+
+check("host bindings", function()
+    if host == nil then
+        error("host table is absent", 0)
+    end
+    expectType(host.version(), "string", "host.version")
+    expect(host.add(2, 3), 5, "host.add")
+end)
+
+-- ------------------------------------------------------------- Roblox layer
+
+if Instance ~= nil then
+    banner("roblox")
+
+    check("Instance.new and properties", function()
+        local part = Instance.new("Part")
+        part.Name = "SmokePart"
+        part.Anchored = true
+        expect(part.Name, "SmokePart", "Name")
+        expect(part.Anchored, true, "Anchored")
+        expect(part.ClassName, "Part", "ClassName")
+    end)
+
+    check("hierarchy", function()
+        local folder = Instance.new("Folder")
+        folder.Name = "SmokeFolder"
+        folder.Parent = workspace
+        local child = Instance.new("Part")
+        child.Name = "Child"
+        child.Parent = folder
+
+        expect(folder.Parent, workspace, "Parent assignment")
+        expect(folder:FindFirstChild("Child"), child, "FindFirstChild")
+        expect(#folder:GetChildren(), 1, "GetChildren")
+        expect(child:IsA("Part"), true, "IsA exact class")
+        expect(child:IsA("Instance"), true, "IsA base class")
+        expect(child:GetFullName():find("SmokeFolder") ~= nil, true, "GetFullName")
+
+        child:Destroy()
+        expect(folder:FindFirstChild("Child"), nil, "Destroy unparents")
+    end)
+
+    check("services", function()
+        local players = game:GetService("Players")
+        expect(players.ClassName, "Players", "Players service")
+        expect(game:GetService("Players"), players, "service is a singleton")
+        expectType(game:GetService("ReplicatedStorage"), "Instance", "ReplicatedStorage")
+        expect(workspace.ClassName, "Workspace", "workspace global")
+    end)
+
+    check("Vector3", function()
+        local a = Vector3.new(1, 2, 3)
+        local b = Vector3.new(4, 5, 6)
+        expect((a + b).X, 5, "add X")
+        expect((b - a).Z, 3, "sub Z")
+        expect((a * 2).Y, 4, "scalar multiply")
+        expectNear(Vector3.new(3, 4, 0).Magnitude, 5, 0.0001, "magnitude")
+        expectNear(a:Dot(b), 32, 0.0001, "dot product")
+    end)
+
+    check("CFrame", function()
+        local cf = CFrame.new(1, 2, 3)
+        expect(cf.Position.X, 1, "position X")
+        local moved = cf * CFrame.new(0, 1, 0)
+        expect(moved.Position.Y, 3, "composed translation")
+    end)
+
+    check("Color3 and UDim2", function()
+        local c = Color3.fromRGB(255, 0, 128)
+        expectNear(c.R, 1, 0.0001, "R channel")
+        expectNear(c.G, 0, 0.0001, "G channel")
+        local u = UDim2.new(0.5, 10, 0.25, 4)
+        expectNear(u.X.Scale, 0.5, 0.0001, "X scale")
+        expect(u.Y.Offset, 4, "Y offset")
+        expect(UDim2.fromOffset(20, 30).X.Offset, 20, "fromOffset")
+    end)
+
+    check("Enum table values", function()
+        expect(Enum.KeyCode.Space.Value, 32, "KeyCode.Space")
+        expect(Enum.Material.Plastic.Value, 256, "Material.Plastic")
+        expect(Enum.EasingStyle.Linear.Value, 0, "EasingStyle.Linear")
+        expect(Enum.AccessoryType.Hat.Value, 1, "AccessoryType.Hat")
+        expect(Enum.KeyCode.Space.Name, "Space", "EnumItem.Name")
+    end)
+
+    check("Enum identity and metadata", function()
+        expect(Enum.Material.Plastic, Enum.Material.Plastic, "repeated index is equal")
+        expect(Enum.Material.Plastic == Enum.Material.Wood, false, "distinct items differ")
+        expect(tostring(Enum.KeyCode.Space):find("Space") ~= nil, true, "tostring names the item")
+        local items = Enum.Material:GetEnumItems()
+        expectType(items, "table", "GetEnumItems")
+        if #items < 2 then
+            error("GetEnumItems returned " .. #items .. " items", 0)
+        end
+        expect(items[1].EnumType, Enum.Material, "EnumType round trip")
+    end)
+
+    check("signals", function()
+        local bindable = Instance.new("BindableEvent")
+        local got = nil
+        local connection = bindable.Event:Connect(function(value)
+            got = value
+        end)
+        bindable:Fire("payload")
+        expect(got, "payload", "handler received the argument")
+        expectType(connection.Connected, "boolean", "Connected flag")
+        connection:Disconnect()
+        got = nil
+        bindable:Fire("second")
+        expect(got, nil, "disconnected handler is silent")
+    end)
+
+    check("task library", function()
+        expectType(task.spawn, "function", "task.spawn")
+        local ran = false
+        task.spawn(function() ran = true end)
+        expect(ran, true, "task.spawn ran the thread")
+        expectType(tick(), "number", "tick")
+    end)
+
+    -- The scheduler: task.wait must really suspend, and threads must interleave
+    -- the way Roblox interleaves them.
+    check("task.wait suspends for real time", function()
+        local before = time()
+        local elapsed = task.wait(0.15)
+        local observed = time() - before
+        expectNear(elapsed, 0.15, 0.05, "returned elapsed")
+        expectNear(observed, 0.15, 0.05, "clock actually advanced")
+    end)
+
+    check("time() is run time, not the epoch", function()
+        -- tick() is the Unix epoch; time()/elapsedTime() count from startup.
+        local now = time()
+        if now < 0 or now > 3600 then
+            error("time() returned " .. tostring(now) .. ", which is not a run time", 0)
+        end
+        if tick() < 1000000000 then
+            error("tick() should be epoch seconds, got " .. tostring(tick()), 0)
+        end
+        expectNear(elapsedTime(), now, 1.0, "elapsedTime tracks time")
+    end)
+
+    check("threads interleave by deadline", function()
+        local order = {}
+        task.delay(0.12, function() table.insert(order, "c") end)
+        task.delay(0.04, function() table.insert(order, "a") end)
+        task.delay(0.08, function() table.insert(order, "b") end)
+        task.wait(0.2)
+        expect(table.concat(order, ""), "abc", "resumed in deadline order")
+    end)
+
+    check("task.spawn runs immediately, defer at end of cycle", function()
+        local order = {}
+        task.defer(function() table.insert(order, "deferred") end)
+        task.spawn(function() table.insert(order, "spawned") end)
+        table.insert(order, "caller")
+        -- The spawned thread ran before control returned; the deferred one has
+        -- not run yet at this point.
+        expect(table.concat(order, ","), "spawned,caller", "spawn is synchronous, defer is not")
+        task.wait(0.05)
+        expect(table.concat(order, ","), "spawned,caller,deferred", "defer ran later")
+    end)
+
+    check("task.cancel stops a scheduled thread", function()
+        local fired = false
+        local thread = task.delay(0.05, function() fired = true end)
+        expectType(thread, "thread", "task.delay returns a thread")
+        task.cancel(thread)
+        task.wait(0.12)
+        expect(fired, false, "cancelled thread never ran")
+    end)
+
+    check("signal:Wait yields and returns fired arguments", function()
+        local bindable = Instance.new("BindableEvent")
+        local got = nil
+        task.spawn(function()
+            local a, b = bindable.Event:Wait()
+            got = tostring(a) .. "/" .. tostring(b)
+        end)
+        expect(got, nil, "waiter is suspended before the fire")
+        bindable:Fire("first", 2)
+        expect(got, "first/2", "waiter resumed with the arguments")
+    end)
+
+    check("a yielding handler does not block the firer", function()
+        local bindable = Instance.new("BindableEvent")
+        local stage = "none"
+        bindable.Event:Connect(function()
+            stage = "entered"
+            task.wait(0.05)
+            stage = "finished"
+        end)
+        bindable:Fire()
+        expect(stage, "entered", "Fire returned while the handler was waiting")
+        task.wait(0.12)
+        expect(stage, "finished", "handler resumed on its own thread")
+    end)
+
+    check("per-frame signals tick", function()
+        local runService = game:GetService("RunService")
+        local delta = runService.Heartbeat:Wait()
+        expectType(delta, "number", "Heartbeat delta")
+        if delta <= 0 then
+            error("frame delta was " .. tostring(delta), 0)
+        end
+    end)
+end
+
+-- ----------------------------------------------------------- executor layer
+
+if getgenv ~= nil then
+    banner("executor")
+
+    check("identity", function()
+        expectType(identifyexecutor(), "string", "identifyexecutor")
+        expectType(getgenv(), "table", "getgenv")
+        getgenv().__smoke_marker = 7
+        expect(__smoke_marker, 7, "getgenv writes reach the global scope")
+    end)
+
+    check("getnilinstances", function()
+        local orphan = Instance.new("Part")
+        orphan.Name = "OrphanedSmokePart"
+        -- Deliberately never parented.
+        local nils = getnilinstances()
+        expectType(nils, "table", "getnilinstances returns a table")
+        local found = false
+        for _, instance in nils do
+            if instance == orphan then
+                found = true
+                break
+            end
+        end
+        expect(found, true, "the parentless instance is listed")
+    end)
+
+    check("setfpscap and frame delta", function()
+        setfpscap(240)
+        local delta = game:GetService("RunService").RenderStepped:Wait()
+        expectType(delta, "number", "RenderStepped:Wait delta")
+        expectNear(1 / delta, 240, 0.5, "delta matches the cap")
+        setfpscap(60)
+        expectNear(1 / game:GetService("RunService").RenderStepped:Wait(), 60, 0.5,
+            "delta follows a new cap")
+    end)
+
+    check("closure predicates", function()
+        local function lua() return 1 end
+        expect(islclosure(lua), true, "islclosure")
+        expect(iscclosure(print), true, "iscclosure on a native function")
+        local wrapped = newcclosure(lua)
+        expect(iscclosure(wrapped), true, "newcclosure yields a C closure")
+        expect(wrapped(), 1, "wrapped closure still runs")
+        expect(isexecutorclosure(lua), true, "isexecutorclosure on our own function")
+    end)
+
+    check("clonefunction", function()
+        local function original() return "same" end
+        local copy = clonefunction(original)
+        expect(copy(), "same", "clone behaves identically")
+    end)
+
+    check("hookfunction", function()
+        local function target() return "before" end
+        local old = hookfunction(target, function() return "after" end)
+        expect(target(), "after", "hook took effect")
+        expect(old(), "before", "original remains callable")
+    end)
+
+    check("debug introspection", function()
+        local function sample(a, b)
+            local localValue = 99
+            expect(debug.getstack(1, 1) ~= nil, true, "getstack sees a live slot")
+            return a + b + localValue - 99
+        end
+        expect(sample(1, 2), 3, "sample runs")
+        local info = debug.getinfo(sample)
+        expectType(info, "table", "debug.getinfo")
+        expect(info.numparams, 2, "declared parameter count")
+    end)
+
+    check("debug.getlocal", function()
+        local function target()
+            local alpha = 11
+            local beta = "two"
+            local name, value = debug.getlocal(1, 1)
+            expect(name, "alpha", "first local name")
+            expect(value, 11, "first local value")
+            local secondName, secondValue = debug.getlocal(1, 2)
+            expect(secondName, "beta", "second local name")
+            expect(secondValue, "two", "second local value")
+            return alpha, beta
+        end
+        target()
+    end)
+
+    check("debug.getlocals", function()
+        local function target()
+            local one = 1
+            local two = 2
+            local locals = debug.getlocals(1)
+            expectType(locals, "table", "getlocals")
+            if #locals < 2 then
+                error("expected at least 2 locals, got " .. #locals, 0)
+            end
+            expect(locals[1].name, "one", "first record name")
+            expect(locals[1].value, 1, "first record value")
+            expect(locals[1].index, 1, "first record index")
+            expect(locals[2].name, "two", "second record name")
+            return one + two
+        end
+        target()
+    end)
+
+    check("debug.getregistry", function()
+        expectType(debug.getregistry(), "table", "registry table")
+    end)
+
+    check("debug.gethook and sethook", function()
+        local hook, mask, count = debug.gethook()
+        expect(hook, nil, "no hook by default")
+        expect(mask, "", "empty mask by default")
+        expect(count, 0, "zero count by default")
+
+        local fired = 0
+        local function myHook() fired += 1 end
+        debug.sethook(myHook, "l")
+        local installed, installedMask = debug.gethook()
+        expect(installed, myHook, "gethook returns the installed function")
+        expect(installedMask, "l", "gethook returns the mask")
+
+        -- The hook engages at the next entry into the interpreter, so the work
+        -- being traced has to cross a call boundary.
+        pcall(function()
+            for index = 1, 50 do
+                local _ = index * 2
+            end
+        end)
+        debug.sethook()
+        expect(debug.gethook(), nil, "hook cleared")
+        if fired == 0 then
+            error("line hook never fired across a pcall boundary", 0)
+        end
+    end)
+
+    check("debug.setproto is gated behind --unsafe", function()
+        local function parent()
+            local function child() return "original" end
+            return child()
+        end
+        expectType(debug.setproto, "function", "setproto is present")
+        expect(parent(), "original", "baseline")
+
+        local replaced = function() return "replaced" end
+        local ok, err = pcall(function() debug.setproto(parent, 1, replaced) end)
+
+        if ok then
+            -- Running with --unsafe: the swap must work and be reversible.
+            expect(parent(), "replaced", "prototype was replaced")
+            expectType(debug.getproto(parent, 1), "function", "getproto still reads it")
+        else
+            expect(tostring(err):find("unsafe") ~= nil, true,
+                "refusal should name --unsafe, got: " .. tostring(err))
+            expect(parent(), "original", "refused swap changed nothing")
+        end
+    end)
+
+    check("base64 round trip", function()
+        local encoded = crypt.base64encode("smoke test")
+        expectType(encoded, "string", "encoded value")
+        expect(crypt.base64decode(encoded), "smoke test", "decoded value")
+        expect(base64_decode(base64_encode("abc")), "abc", "alias round trip")
+    end)
+
+    check("hashing and bytes", function()
+        local hash = crypt.hash("smoke", "sha256")
+        expectType(hash, "string", "hash string")
+        expect(hash, crypt.hash("smoke", "sha256"), "hash is deterministic")
+        expect(hash == crypt.hash("smoke2", "sha256"), false, "different input differs")
+        expectType(crypt.generatebytes(8), "string", "generatebytes")
+    end)
+
+    check("lz4 round trip", function()
+        local raw = string.rep("compress me ", 32)
+        local packed = lz4compress(raw)
+        expectType(packed, "string", "compressed value")
+        expect(lz4decompress(packed, #raw), raw, "decompressed value")
+    end)
+
+    check("virtual filesystem", function()
+        local path = "smoke_test_file.txt"
+        if isfile(path) then
+            delfile(path)
+        end
+        writefile(path, "line one")
+        expect(isfile(path), true, "isfile after write")
+        expect(readfile(path), "line one", "readfile")
+        appendfile(path, "|line two")
+        expect(readfile(path), "line one|line two", "appendfile")
+        expectType(listfiles("."), "table", "listfiles")
+        delfile(path)
+        expect(isfile(path), false, "delfile removed it")
+
+        makefolder("smoke_folder")
+        expect(isfolder("smoke_folder"), true, "makefolder")
+        delfolder("smoke_folder")
+        expect(isfolder("smoke_folder"), false, "delfolder")
+    end)
+
+    check("metatable access", function()
+        local t = setmetatable({}, { __index = function() return "meta" end })
+        local mt = getrawmetatable(t)
+        expectType(mt, "table", "getrawmetatable")
+        expect(t.anything, "meta", "__index still fires")
+        setreadonly(mt, true)
+        expect(isreadonly(mt), true, "isreadonly after setreadonly")
+        setreadonly(mt, false)
+        expect(isreadonly(mt), false, "writable again")
+    end)
+
+    check("instance references", function()
+        local part = Instance.new("Part")
+        part.Parent = workspace
+        local reference = cloneref(part)
+        expect(compareinstances(part, reference), true, "cloneref compares equal")
+        expectType(getinstances(), "table", "getinstances")
+    end)
+
+    check("script access", function()
+        expectType(getscriptbytecode(script), "string", "getscriptbytecode")
+        expectType(getscripthash(script), "string", "getscripthash")
+        expect(checkcaller(), true, "checkcaller inside our own thread")
+    end)
+
+    check("setfpscap paces the frame signals", function()
+        local runService = game:GetService("RunService")
+        setfpscap(120)
+        runService.RenderStepped:Wait()
+        local total = 0
+        for _ = 1, 10 do
+            total += runService.RenderStepped:Wait()
+        end
+        expectNear(1 / (total / 10), 120, 15, "measured frame rate follows the cap")
+        setfpscap(60)
+    end)
+
+    check("loadstring", function()
+        local chunk = loadstring("return 6 * 7")
+        expectType(chunk, "function", "compiled chunk")
+        expect(chunk(), 42, "chunk result")
+        local bad = loadstring("this is not luau")
+        expect(bad, nil, "syntax error returns nil")
+    end)
+end
+
+-- ------------------------------------------- Roblox libraries and services
+
+if Instance ~= nil then
+    banner("libraries")
+
+    check("buffer", function()
+        local b = buffer.create(8)
+        buffer.writeu32(b, 0, 0x12345678)
+        expect(buffer.readu32(b, 0), 0x12345678, "u32 round trip")
+        expect(buffer.len(b), 8, "len")
+        expect(buffer.tostring(buffer.fromstring("hi")), "hi", "string round trip")
+        buffer.writef64(b, 0, 1.5)
+        expect(buffer.readf64(b, 0), 1.5, "f64 round trip")
+    end)
+
+    check("vector", function()
+        local v = vector.create(3, 4, 0)
+        expectNear(vector.magnitude(v), 5, 0.0001, "magnitude")
+        expectNear(vector.dot(vector.create(1, 2, 3), vector.create(4, 5, 6)), 32, 0.0001, "dot")
+        expectType(vector.normalize(v), "vector", "normalize")
+    end)
+
+    check("table extensions", function()
+        local t = table.create(3, 7)
+        expect(#t, 3, "table.create length")
+        expect(t[1], 7, "table.create fill")
+        local clone = table.clone({a = 1})
+        expect(clone.a, 1, "table.clone")
+        table.freeze(clone)
+        expect(table.isfrozen(clone), true, "table.freeze")
+    end)
+
+    check("utf8 with Roblox additions", function()
+        expect(utf8.len("h\u{00e9}llo"), 5, "len")
+        expectType(utf8.nfcnormalize, "function", "nfcnormalize present")
+        expectType(utf8.nfdnormalize, "function", "nfdnormalize present")
+        expect(utf8.nfcnormalize("abc"), "abc", "nfcnormalize passes text through")
+    end)
+
+    banner("services")
+
+    check("HttpService encoding helpers", function()
+        local http = game:GetService("HttpService")
+        local encoded = http:JSONEncode({a = 1})
+        expectType(encoded, "string", "JSONEncode")
+        expect(http:JSONDecode(encoded).a, 1, "JSONDecode")
+        expect(http:UrlEncode("a b"), "a%20b", "UrlEncode")
+        expectType(http:GenerateGUID(false), "string", "GenerateGUID")
+    end)
+
+    check("HttpService request methods exist", function()
+        local http = game:GetService("HttpService")
+        -- Offline these answer from the emulator; with --online they go out to
+        -- the network as "Roblox/WinInet".
+        expectType(http:GetAsync("https://example.com"), "string", "GetAsync")
+        local response = http:RequestAsync({Url = "https://example.com", Method = "GET"})
+        expectType(response, "table", "RequestAsync")
+        expectType(response.StatusCode, "number", "StatusCode")
+        expectType(response.Success, "boolean", "Success")
+        expectType(response.Headers, "table", "Headers")
+    end)
+
+    check("game:HttpGet", function()
+        expectType(game:HttpGet("https://example.com"), "string", "HttpGet")
+        expectType(game:HttpGetAsync("https://example.com"), "string", "HttpGetAsync")
+    end)
+
+    check("EncodingService base64", function()
+        local service = game:GetService("EncodingService")
+        expect(service.ClassName, "EncodingService", "ClassName")
+        local encoded = service:Base64Encode(buffer.fromstring("hello world"))
+        expectType(encoded, "buffer", "Base64Encode returns a buffer")
+        expect(buffer.tostring(encoded), "aGVsbG8gd29ybGQ=", "encoded value")
+        expect(buffer.tostring(service:Base64Decode(encoded)), "hello world", "decoded value")
+    end)
+
+    check("EncodingService hashes are real digests", function()
+        local service = game:GetService("EncodingService")
+        -- Published digests of "abc".
+        expect(service:ComputeStringHash("abc", Enum.HashAlgorithm.Sha256),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256")
+        expect(service:ComputeStringHash("abc", Enum.HashAlgorithm.Sha1),
+            "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1")
+        expect(service:ComputeStringHash("abc", Enum.HashAlgorithm.Md5),
+            "900150983cd24fb0d6963f7d28e17f72", "md5")
+        expectType(service:ComputeBufferHash(buffer.fromstring("abc"), Enum.HashAlgorithm.Sha256),
+            "buffer", "ComputeBufferHash returns a buffer")
+    end)
+
+    check("EncodingService compression round trip", function()
+        local service = game:GetService("EncodingService")
+        local original = string.rep("data", 40)
+        local packed = service:CompressBuffer(
+            buffer.fromstring(original), Enum.CompressionAlgorithm.Zstd, 3)
+        expectType(packed, "buffer", "CompressBuffer")
+        expect(service:GetDecompressedBufferSize(packed, Enum.CompressionAlgorithm.Zstd),
+            #original, "GetDecompressedBufferSize")
+        expect(buffer.tostring(service:DecompressBuffer(packed, Enum.CompressionAlgorithm.Zstd)),
+            original, "DecompressBuffer")
+    end)
+end
+
+-- ------------------------------------------------------------------ summary
+
+print("")
+print(string.format("passed %d, failed %d", passed, failed))
+
+if failed > 0 then
+    print("failures:")
+    for _, line in failures do
+        print("  " .. line)
+    end
+    error(string.format("%d smoke check(s) failed", failed), 0)
+end
+
+print("custom-luau-smoke-ok")

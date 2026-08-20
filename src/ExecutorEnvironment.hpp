@@ -17,7 +17,14 @@ class ExecutorEnvironment
 public:
     using CompileCallback = std::function<std::string(std::string_view)>;
 
-    ExecutorEnvironment(lua_State* globalState, CompileCallback compile);
+    // `unsafe` enables the debug routines that can leave the VM in an invalid
+    // state if misused; see --unsafe.
+    ExecutorEnvironment(
+        lua_State* globalState,
+        CompileCallback compile,
+        bool unsafe = false,
+        bool stepFromStart = false,
+        std::string debuggerScript = {});
     ~ExecutorEnvironment();
 
     ExecutorEnvironment(const ExecutorEnvironment&) = delete;

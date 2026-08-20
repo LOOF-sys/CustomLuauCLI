@@ -34,6 +34,106 @@ The Release executable is written to `out\build\vs2022-x64\Release\custom-luau.e
 
 Use `--sandbox` for untrusted scripts. Reserve `--no-sandbox` for trusted input.
 
+## Networking
+
+HTTP is offline by default. `HttpService:GetAsync`, `HttpService:PostAsync`,
+`HttpService:RequestAsync`, `game:HttpGet`, `game:HttpGetAsync`, and the
+executor's `request` all answer from the emulator and touch no network, because
+the scripts this host is built to run routinely fetch a remote payload the
+moment they are allowed to.
+
+`--online` sends those calls for real. Requests go out as `Roblox/WinInet`,
+matching the User-Agent Roblox itself uses, unless the script sets its own
+header.
+
+```powershell
+.\custom-luau.exe --executor --online .\script.luau
+```
+
+## Executor debug routines
+
+`--executor` adds these to the UNC debug surface:
+
+| Call | Result |
+|---|---|
+| `debug.getlocal(level, index)` | `name, value` for a named local, Lua 5.1 style. Unlike `debug.getstack`, which reads raw register slots, this answers only for locals that kept a debug name. |
+| `debug.getlocals(level)` | Every named local at `level` as `{index = , name = , value = }` records. Records rather than a `name -> value` map because locals shadow each other and a map would drop the shadowed bindings. |
+| `debug.gethook()` | `hook, mask, count`. |
+| `debug.sethook(hook, mask, count)` | Masks `l` (line), `c` (call), `r` (return), plus an instruction `count`. No arguments clears it. |
+| `debug.getregistry()` | The Luau registry table. |
+| `debug.setproto(func, index, replacement)` | **`--unsafe` only.** See below. |
+
+Full reference, including the `sethook` caveat: [docs/DEBUGGER.md](docs/DEBUGGER.md#the-debug-library-additions).
+
+`debug.sethook` is emulated on the Luau VM's single-step callback, which has one
+consequence worth knowing: `luau_execute` picks its stepping dispatch loop when
+it is entered, so a hook starts firing at the next entry into the interpreter —
+a `pcall`, a coroutine resume, or a scheduler resume — not on the next
+instruction of the frame that called `sethook`. Any previously installed
+single-step callback is chained, so setting a hook does not blind the symbolizer.
+
+### The debugger
+
+`--executor` also carries a breakpoint and watchpoint engine. Every stop runs a
+Luau callback script that reads *and writes* the interrupted program through a
+global called `context`, and chooses what happens next with `resume`, `step`,
+`exit` (unwind this thread) or `fexit` (tear down the whole run):
+
+```powershell
+.\custom-luau.exe --executor --debugger callback.luau target.luau
+```
+
+It supports execution breakpoints, line-by-line stepping, and read/write
+watchpoints on tables, locals, globals, buffers, and Instances — each scoped by
+name and stack level, and each per-thread. Breakpoints are armed from Lua
+through the `xdebug` global, including from a setup call the callback receives on
+the debugged thread's first instruction, so the command line only has to name
+the script. The callback runs at full privilege and sees true line numbers even
+under `--spoof-lines`. See [docs/DEBUGGER.md](docs/DEBUGGER.md) for the API and
+the full `context` reference.
+
+### `--unsafe` and `debug.setproto`
+
+`debug.setproto(func, index, replacement)` rewrites one entry of a function's
+child-prototype table — the table `debug.getproto` and `debug.getprotos` read —
+and returns the prototype it displaced, so the swap can be undone:
+
+```lua
+local previous = debug.setproto(parent, 1, replacement)
+-- parent's first inner function is now `replacement`
+debug.setproto(parent, 1, previous)  -- and back
+```
+
+This is gated behind `--unsafe` because the parent's `CLOSURE` instructions
+capture upvalues positionally for the prototype that was there at compile time.
+A replacement with a different upvalue count is refused outright, since that
+would have the VM read upvalues that do not exist; every other way of getting it
+wrong is the caller's responsibility.
+
+```powershell
+.\custom-luau.exe --executor --unsafe .\script.luau
+```
+
+## Task scheduler
+
+`--roblox` and `--executor` run scripts on a cooperative scheduler modelled on
+Roblox's. `task.wait`, `task.delay`, and `signal:Wait()` genuinely suspend the
+calling coroutine and resume it on a later frame, `task.spawn` runs its thread
+immediately and returns when that thread yields, `task.defer` runs at the end of
+the resumption cycle, and `task.cancel` drops a scheduled thread. Every signal
+connection runs on its own thread, so a handler that waits does not block the
+code that fired the signal.
+
+Waiting costs real time, as it does in Roblox: `task.wait(1)` takes a second.
+Per-frame `RunService` signals are paced by `setfpscap`. `time()` and
+`elapsedTime()` report seconds since the session started; `tick()` remains Unix
+epoch seconds.
+
+Threads are coroutines on one OS thread, which is how Roblox runs scripts.
+Parallel Luau actors are not emulated, so `task.synchronize` and
+`task.desynchronize` remain no-ops — this host has the single execution domain
+those calls guarantee on arrival.
+
 ## Pure symbolization
 
 The old symbolic-provenance implementation has been replaced. Public `--symbolize` now selects the compact, disk-backed instruction tracer:
