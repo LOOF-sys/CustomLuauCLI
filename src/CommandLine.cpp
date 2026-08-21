@@ -67,6 +67,44 @@ bool consumeValue(int argc, char** argv, int& index, std::string_view option, st
     return true;
 }
 
+// The compiler knobs accept both "--name value" and "--name=value", matching
+// how the neighbouring -O/-g levels are spelled.
+bool compilerOptionValue(int argc, char** argv, int& index, std::string_view argument,
+                         std::string_view name, std::string& value, std::string& error)
+{
+    if (argument == name)
+        return consumeValue(argc, argv, index, name, value, error);
+
+    value = std::string(argument.substr(name.size() + 1));
+    return true;
+}
+
+bool parseBoundedLevel(const std::string& value, int low, int high, int& output)
+{
+    if (value.size() != 1 || value[0] < '0' + low || value[0] > '0' + high)
+        return false;
+
+    output = value[0] - '0';
+    return true;
+}
+
+// Names arrive comma separated so a list fits in one argument, and the flag
+// repeats so a long list can be split across several.
+void appendNames(std::string_view value, std::vector<std::string>& output)
+{
+    std::size_t start = 0;
+    while (start <= value.size())
+    {
+        const std::size_t end = value.find(',', start);
+        const std::string_view name = value.substr(start, end == std::string_view::npos ? end : end - start);
+        if (!name.empty())
+            output.emplace_back(name);
+        if (end == std::string_view::npos)
+            break;
+        start = end + 1;
+    }
+}
+
 bool parseUnsigned(std::string_view option, const std::string& value,
                    std::uint64_t& out, std::string& error)
 {
@@ -492,6 +530,126 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         {
             result.options.capture.dumpValues = true;
         }
+        else if (argument == "--env-log")
+        {
+            result.options.capture.envLog = true;
+            // The limit is optional: --env-log on its own logs everything.
+            if (i + 1 < argc)
+            {
+                const std::string_view next = argv[i + 1];
+                if (!next.empty() && next.find_first_not_of("0123456789") == std::string_view::npos)
+                {
+                    std::uint64_t limit = 0;
+                    if (!parseUnsigned(argument, std::string(argv[++i]), limit, result.error))
+                    {
+                        result.ok = false;
+                        return result;
+                    }
+                    result.options.capture.envLogMax = limit;
+                }
+            }
+            // Optional trailing "globals <true|false>": also record every
+            // global read that resolved to nil.
+            if (i + 2 < argc && std::string_view(argv[i + 1]) == "globals")
+            {
+                const std::string_view flag = argv[i + 2];
+                if (flag != "true" && flag != "false")
+                {
+                    result.ok = false;
+                    result.error = "--env-log globals expects true or false";
+                    return result;
+                }
+                result.options.capture.envLogGlobals = flag == "true";
+                i += 2;
+            }
+            else if (i + 1 < argc)
+            {
+                const std::string_view flag = argv[i + 1];
+                // "all" turns on every kind of environment logging at once.
+                if (flag == "all")
+                {
+                    result.options.capture.envLogGlobals = true;
+                    result.options.capture.envLogTables = true;
+                    ++i;
+                }
+                else if (flag == "true" || flag == "false")
+                {
+                    result.options.capture.envLogGlobals = flag == "true";
+                    ++i;
+                }
+            }
+            // Third positional: log every read of a member of an environment
+            // table. Accepts a bare boolean or "tables <bool>".
+            if (i + 2 < argc && std::string_view(argv[i + 1]) == "tables")
+            {
+                const std::string_view flag = argv[i + 2];
+                if (flag != "true" && flag != "false")
+                {
+                    result.ok = false;
+                    result.error = "--env-log tables expects true or false";
+                    return result;
+                }
+                result.options.capture.envLogTables = flag == "true";
+                i += 2;
+            }
+            else if (i + 1 < argc)
+            {
+                const std::string_view flag = argv[i + 1];
+                if (flag == "true" || flag == "false")
+                {
+                    result.options.capture.envLogTables = flag == "true";
+                    ++i;
+                }
+            }
+        }
+        else if (argument.starts_with("--env-log="))
+        {
+            result.options.capture.envLog = true;
+            std::uint64_t limit = 0;
+            if (!parseUnsigned(argument, std::string(argument.substr(std::strlen("--env-log="))),
+                               limit, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.capture.envLogMax = limit;
+        }
+        else if (argument == "--capture-sample")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            std::uint64_t interval = 0;
+            if (!parseUnsigned(argument, value, interval, result.error) || interval == 0)
+            {
+                result.ok = false;
+                if (result.error.empty())
+                    result.error = "--capture-sample requires a positive interrupt count";
+                return result;
+            }
+            result.options.capture.sampleInterval = interval;
+        }
+        else if (argument == "--capture-sample-frames")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            std::uint64_t frames = 0;
+            if (!parseUnsigned(argument, value, frames, result.error) || frames == 0)
+            {
+                result.ok = false;
+                if (result.error.empty())
+                    result.error = "--capture-sample-frames requires a positive frame count";
+                return result;
+            }
+            result.options.capture.sampleFrames = static_cast<int>(frames);
+        }
         else if (argument == "--capture-trace")
         {
             std::string value;
@@ -699,25 +857,130 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
 
             result.options.executeCode = argv[i];
         }
+        else if (argument == "--coverage" || argument.starts_with("--coverage="))
+        {
+            std::string value;
+            if (!compilerOptionValue(argc, argv, i, argument, "--coverage", value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            if (!parseBoundedLevel(value, 0, 2, result.options.compile.coverageLevel))
+            {
+                result.ok = false;
+                result.error = "coverage level must be 0, 1, or 2";
+                return result;
+            }
+        }
+        else if (argument == "--type-info" || argument.starts_with("--type-info="))
+        {
+            std::string value;
+            if (!compilerOptionValue(argc, argv, i, argument, "--type-info", value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            if (!parseBoundedLevel(value, 0, 1, result.options.compile.typeInfoLevel))
+            {
+                result.ok = false;
+                result.error = "type info level must be 0 or 1";
+                return result;
+            }
+        }
+        else if (argument == "--vector-precision" || argument.starts_with("--vector-precision="))
+        {
+            std::string value;
+            if (!compilerOptionValue(argc, argv, i, argument, "--vector-precision", value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            if (!parseBoundedLevel(value, 0, 1, result.options.compile.vectorPrecision))
+            {
+                result.ok = false;
+                result.error = "vector precision must be 0 (float) or 1 (double)";
+                return result;
+            }
+        }
+        else if (argument == "--vector-lib" || argument.starts_with("--vector-lib="))
+        {
+            std::string value;
+            if (!compilerOptionValue(argc, argv, i, argument, "--vector-lib", value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.compile.vectorLib = value;
+        }
+        else if (argument == "--vector-ctor" || argument.starts_with("--vector-ctor="))
+        {
+            std::string value;
+            if (!compilerOptionValue(argc, argv, i, argument, "--vector-ctor", value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.compile.vectorCtor = value;
+        }
+        else if (argument == "--vector-type" || argument.starts_with("--vector-type="))
+        {
+            std::string value;
+            if (!compilerOptionValue(argc, argv, i, argument, "--vector-type", value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.compile.vectorType = value;
+        }
+        else if (argument == "--mutable-globals" || argument.starts_with("--mutable-globals="))
+        {
+            std::string value;
+            if (!compilerOptionValue(argc, argv, i, argument, "--mutable-globals", value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            appendNames(value, result.options.compile.mutableGlobals);
+        }
+        else if (argument == "--userdata-types" || argument.starts_with("--userdata-types="))
+        {
+            std::string value;
+            if (!compilerOptionValue(argc, argv, i, argument, "--userdata-types", value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            appendNames(value, result.options.compile.userdataTypes);
+        }
+        else if (argument == "--disable-builtins" || argument.starts_with("--disable-builtins="))
+        {
+            std::string value;
+            if (!compilerOptionValue(argc, argv, i, argument, "--disable-builtins", value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            appendNames(value, result.options.compile.disabledBuiltins);
+        }
         else if (argument.starts_with("-O"))
         {
-            if (!parseLevel(argument, 'O', result.options.optimizationLevel))
+            if (!parseLevel(argument, 'O', result.options.compile.optimizationLevel))
             {
                 result.ok = false;
                 result.error = "optimization level must be -O0, -O1, or -O2";
                 return result;
             }
-            result.options.optimizationLevelExplicit = true;
+            result.options.compile.optimizationLevelExplicit = true;
         }
         else if (argument.starts_with("-g"))
         {
-            if (!parseLevel(argument, 'g', result.options.debugLevel))
+            if (!parseLevel(argument, 'g', result.options.compile.debugLevel))
             {
                 result.ok = false;
                 result.error = "debug level must be -g0, -g1, or -g2";
                 return result;
             }
-            result.options.debugLevelExplicit = true;
+            result.options.compile.debugLevelExplicit = true;
         }
         else if (!argument.empty() && argument.front() == '-')
         {
@@ -835,10 +1098,10 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
     if (result.options.symbolization.enabled || result.options.devirtualization.enabled
         || result.options.executor)
     {
-        if (!result.options.optimizationLevelExplicit)
-            result.options.optimizationLevel = 0;
-        if (!result.options.debugLevelExplicit)
-            result.options.debugLevel = 2;
+        if (!result.options.compile.optimizationLevelExplicit)
+            result.options.compile.optimizationLevel = 0;
+        if (!result.options.compile.debugLevelExplicit)
+            result.options.compile.debugLevel = 2;
     }
 
     return result;
@@ -876,6 +1139,12 @@ void printUsage(const char* executableName)
         << "  --spoof-lines[=N]            Report line N (default 1) for every instruction: debug.info, linedefined, traceback and error prefixes.\n"
         << "  --spoof-source               Flatten newlines/tabs in each chunk's source so short_src and getinfo.source hide formatting (implied by --spoof-lines).\n"
         << "  --log-globals                Log every global the guest reads that resolves to nil, to globals.txt (via a transparent C __index).\n"
+        << "  --env-log [max] [g] [t]      Trace every C-function call and protected-call error to log.txt (omitted/0 = unlimited).\n"
+        << "                               Arg 2: true|false logs globals that resolved to nil, or \"all\" for every kind.\n"
+        << "                               Arg 3: true|false logs every read of an environment table member (xdebug excluded).\n"
+        << "                               The debugger environment is excluded from all env logging.\n"
+        << "  --capture-sample <n>         Every n interrupts, append pc/depth/registers/locals to samples.jsonl.\n"
+        << "  --capture-sample-frames <n>  Frames recorded per sample, innermost first (default 1).\n"
         << "  --capture-trace <n>          Ring-buffer the innermost Lua closure's nth upvalue at every interrupt, to trace.txt.\n"
         << "  --capture-values             Expose __cap_dump/__cap_note/__cap_strings to the script; records go to dump.jsonl.\n"
         << "  --capture-substitute <map>   JSON of sha256 -> replacement file; a matching chunk compiles from the replacement.\n"
@@ -891,6 +1160,15 @@ void printUsage(const char* executableName)
         << "  --executor                   Enable the offline executor sandbox; script is named 'script' with Parent=nil.\n"
         << "  -O0, -O1, -O2               Compiler optimization level (default: 1; symbolize: 0).\n"
         << "  -g0, -g1, -g2               Compiler debug-info level (default: 1; symbolize: 2).\n"
+        << "  --coverage <0|1|2>          Code coverage instrumentation (default: 0; 1 statement, 2 statement+expression).\n"
+        << "  --type-info <0|1>           Emit bytecode type information (default: 1).\n"
+        << "  --vector-lib <name>         Extra vector library the compiler may constant-fold, e.g. Vector3.\n"
+        << "  --vector-ctor <name>        Constructor within --vector-lib, e.g. new. Folds calls into native vectors.\n"
+        << "  --vector-type <name>        Type name treated as a vector in type tables, e.g. Vector3.\n"
+        << "  --vector-precision <0|1>    Vector component width: 0 float (default), 1 double.\n"
+        << "  --mutable-globals <a,b,..>  Globals that may be reassigned; disables the import optimization for them. Repeatable.\n"
+        << "  --userdata-types <a,b,..>   Userdata type names recorded in the type information. Repeatable.\n"
+        << "  --disable-builtins <a,b,..> Library functions kept as real calls instead of fastcalls (\"name\" or \"lib.name\"). Repeatable.\n"
         << "  --online                     Allow real network requests (HttpService, game:HttpGet, request).\n"
         << "  --unsafe                     Enable executor debug routines that can corrupt the VM (debug.setproto).\n"
         << "  --debugger [file]            Single-step from the first instruction; [file] is the stop callback script.\n"

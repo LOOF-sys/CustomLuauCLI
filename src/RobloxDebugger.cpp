@@ -22,6 +22,31 @@
 
 namespace roblox
 {
+
+// Non-zero while a debugger callback is running. The environment log excludes
+// the debugger: its calls, table reads and missing globals are the debugger
+// inspecting the program, not the program touching its environment.
+namespace
+{
+int gDebuggerCallbackDepth = 0;
+}
+
+bool debuggerInCallback() noexcept
+{
+    return gDebuggerCallbackDepth > 0;
+}
+
+// Make the debugger stop at the next line. Used by --env-log's break flag, so
+// a logged event hands control to the callback right after it happens.
+
+void debuggerBreakNow(lua_State* state, const char* label) noexcept
+{
+    // Enabling stepping alone produces no stop: a stop needs a watch or a
+    // pending one-shot. This asks for the same thing the callback's own
+    // step() asks for -- stop at the next line.
+    if (Debugger* active = Debugger::active())
+        active->breakAtNextLine(state, label);
+}
 namespace
 {
 Debugger* gActive = nullptr;
@@ -129,6 +154,10 @@ struct Session
     bool inCallback = false;
     bool steppingEnabled = false;
     bool stepOnce = false;
+    // Set when the stop was raised by an environment-log channel rather
+    // than by plain stepping, so a callback can tell them apart and knows
+    // which member triggered it.
+    std::string envAccessName;
     bool exitRequested = false;
     std::string exitMessage;
 
@@ -568,6 +597,8 @@ void pushLocals(lua_State* state, int level)
         lua_setfield(state, -2, "name");
         lua_pushvalue(state, -2);
         lua_setfield(state, -2, "__value");
+        lua_pushboolean(state, 1);
+        lua_setfield(state, -2, "live");
         pushRecordMetatable(state, kLocalRecordMeta, &lLocalRecordNewIndex);
         lua_setmetatable(state, -2);
         lua_remove(state, -2);
@@ -585,17 +616,81 @@ int stoppedRelativeLevel(lua_State* state, int requested)
     return current - stoppedDepth + requested;
 }
 
+// A function may be given instead of a level -- the innermost live frame running
+// it. Returns a level counted from this C function, ready for lua_getlocal, or
+// -1 when the function is not on the stack.
+int contextFrameLevel(lua_State* state, int index)
+{
+    if (!lua_isfunction(state, index))
+        return stoppedRelativeLevel(state, static_cast<int>(luaL_optinteger(state, index, 0)));
+
+    const void* target = lua_topointer(state, index);
+    for (int level = 0; state->ci - level >= state->base_ci; ++level)
+    {
+        CallInfo* ci = state->ci - level;
+        if (ttisfunction(ci->func) && static_cast<const void*>(clvalue(ci->func)) == target)
+            return level;
+    }
+    return -1;
+}
+
+// A function that is not running has no frame, but its prototype still carries
+// the names it declares. Same answer debug.getlocals gives, so the two agree.
+void pushDeclaredLocals(lua_State* state, int functionIndex)
+{
+    Proto* proto = nullptr;
+    if (lua_isfunction(state, functionIndex) && !lua_iscfunction(state, functionIndex))
+    {
+        const Closure* closure = static_cast<const Closure*>(lua_topointer(state, functionIndex));
+        if (closure && !closure->isC)
+            proto = closure->l.p;
+    }
+
+    lua_createtable(state, proto ? proto->sizelocvars : 0, 0);
+    if (!proto)
+        return;
+    int written = 0;
+    for (int index = 0; index < proto->sizelocvars; ++index)
+    {
+        const LocVar& variable = proto->locvars[index];
+        if (!variable.varname)
+            continue;
+        lua_createtable(state, 0, 4);
+        lua_pushinteger(state, ++written);
+        lua_setfield(state, -2, "index");
+        lua_pushlstring(state, getstr(variable.varname), variable.varname->len);
+        lua_setfield(state, -2, "name");
+        // No `value`: there is no frame to read one from.
+        lua_pushboolean(state, 0);
+        lua_setfield(state, -2, "live");
+        lua_pushinteger(state, variable.reg);
+        lua_setfield(state, -2, "register");
+        lua_rawseti(state, -2, written);
+    }
+}
+
 int lContextGetLocals(lua_State* state)
 {
-    pushLocals(state, stoppedRelativeLevel(state, luaL_optinteger(state, 1, 0)));
+    const int level = contextFrameLevel(state, 1);
+    if (level < 0)
+    {
+        pushDeclaredLocals(state, 1);
+        return 1;
+    }
+    pushLocals(state, level);
     return 1;
 }
 
 int lContextSetLocal(lua_State* state)
 {
-    const int level = stoppedRelativeLevel(state, luaL_checkinteger(state, 1));
+    const int level = contextFrameLevel(state, 1);
     const int index = luaL_checkinteger(state, 2);
     luaL_checkany(state, 3);
+    if (level < 0)
+    {
+        lua_pushboolean(state, 0);
+        return 1;
+    }
     lua_pushvalue(state, 3);
     const char* name = lua_setlocal(state, level, index);
     lua_pushboolean(state, name != nullptr);
@@ -768,10 +863,125 @@ void Debugger::Impl::ensureCallbackEnv(lua_State* state, Session& session)
         return;
 
     lua_newtable(state);
+
+    // The debugger gets its own environment rather than a view onto the
+    // debugged script's. Chaining __index straight to the live globals would
+    // mean a script that replaced `print`, or cleared a library, changed what
+    // the debugger sees -- and a build that suspects it is being watched can do
+    // exactly that. What is captured here is a snapshot of the environment as
+    // it stood when this session started.
+    //
+    // The snapshot is shallow: the tables it names are the same objects, so a
+    // script mutating `string` in place is still visible. Copying deeply would
+    // break identity comparisons against everything else in the host.
     lua_newtable(state);
+    const int base = lua_gettop(state);
+
+    // A sandboxed thread's own globals table holds only a few keys -- script,
+    // shared, _G -- and reaches everything else, xdebug included, through its
+    // metatable's __index. Copying raw pairs out of LUA_GLOBALSINDEX would
+    // therefore snapshot almost nothing, so the __index chain is flattened
+    // here: furthest table copied first, so nearer ones shadow it the way a
+    // lookup would.
+    std::vector<int> chain;
     lua_pushvalue(state, LUA_GLOBALSINDEX);
+    for (int guard = 0; guard < 8 && lua_istable(state, -1); ++guard)
+    {
+        chain.push_back(lua_gettop(state));
+        if (lua_getmetatable(state, -1) == 0)
+            break;
+        lua_getfield(state, -1, "__index");
+        lua_remove(state, -2); // the metatable
+        if (!lua_istable(state, -1))
+        {
+            lua_pop(state, 1);
+            break;
+        }
+    }
+
+    for (auto entry = chain.rbegin(); entry != chain.rend(); ++entry)
+    {
+        lua_pushnil(state);
+        while (lua_next(state, *entry) != 0)
+        {
+            lua_pushvalue(state, -2);
+            lua_pushvalue(state, -2);
+            lua_rawset(state, base);
+            lua_pop(state, 1);
+        }
+    }
+    lua_settop(state, base);
+
+    // Under --roblox --debugger the guest environment deliberately excludes the
+    // executor surface, but the debugger's own environment is a separate table
+    // and nothing it holds reaches the guest -- so the full surface is merged in
+    // here, giving a callback the same tools in both modes.
+    lua_getfield(state, LUA_REGISTRYINDEX, "__customluau_executor_genv");
+    if (lua_istable(state, -1))
+    {
+        const int executorHalf = lua_gettop(state);
+        lua_pushnil(state);
+        while (lua_next(state, executorHalf) != 0)
+        {
+            lua_pushvalue(state, -2);
+            lua_pushvalue(state, -2);
+            lua_rawset(state, base);
+            lua_pop(state, 1);
+
+    // Members the executor took back out of shared tables (debug.getproto and
+    // friends). The snapshot gets its own copy of each such table with them
+    // restored, so a callback has the full surface while the guest's table stays
+    // clean.
+    lua_getfield(state, LUA_REGISTRYINDEX, "__customluau_executor_members");
+    if (lua_istable(state, -1))
+    {
+        const int members = lua_gettop(state);
+        lua_pushnil(state);
+        while (lua_next(state, members) != 0)
+        {
+            const int bucket = lua_gettop(state);
+            lua_newtable(state);
+            const int merged = lua_gettop(state);
+            lua_pushvalue(state, -3); // the table's name
+            lua_rawget(state, base);
+            if (lua_istable(state, -1))
+            {
+                const int original = lua_gettop(state);
+                lua_pushnil(state);
+                while (lua_next(state, original) != 0)
+                {
+                    lua_pushvalue(state, -2);
+                    lua_pushvalue(state, -2);
+                    lua_rawset(state, merged);
+                    lua_pop(state, 1);
+                }
+            }
+            lua_pop(state, 1);
+            lua_pushnil(state);
+            while (lua_next(state, bucket) != 0)
+            {
+                lua_pushvalue(state, -2);
+                lua_pushvalue(state, -2);
+                lua_rawset(state, merged);
+                lua_pop(state, 1);
+            }
+            lua_pushvalue(state, -3); // name
+            lua_pushvalue(state, merged);
+            lua_rawset(state, base);
+            lua_settop(state, bucket);
+            lua_pop(state, 1);
+        }
+    }
+    lua_pop(state, 1);
+        }
+    }
+    lua_pop(state, 1);
+
+    lua_newtable(state);
+    lua_pushvalue(state, base);
     lua_setfield(state, -2, "__index");
-    lua_setmetatable(state, -2);
+    lua_setmetatable(state, -3);
+    lua_pop(state, 1); // the base table; the metatable holds it now
 
     // Control flow, defined only here alongside `context` and `report`.
     lua_pushcfunction(state, &lResume, "resume");
@@ -864,6 +1074,7 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
 
     ++watch.hits;
     session.inCallback = true;
+    ++gDebuggerCallbackDepth;
     elevated = true;
 
     const int restore = lua_gettop(state);
@@ -1000,6 +1211,7 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     lua_settop(state, restore);
     elevated = false;
     session.inCallback = false;
+    --gDebuggerCallbackDepth;
 
     if (session.exitRequested)
     {
@@ -1087,6 +1299,24 @@ pendingDone:;
         return false;
     }();
 
+    // A stop raised by an environment-log channel fires on the next
+    // instruction, not the next line change. Waiting for a line change is
+    // right for step(), which means "the next source line", but wrong here:
+    // the access already happened, and an obfuscated chunk is routinely a
+    // single line for its whole body -- the line never changes, so the stop
+    // could never be delivered on exactly the targets this exists for.
+    if (session.stepOnce && !session.envAccessName.empty())
+    {
+        session.stepOnce = false;
+        session.stepOnceWatch.kind = Kind::Step;
+        session.stepOnceWatch.name = session.envAccessName;
+        session.envAccessName.clear();
+        session.lastLine = trueLine(proto, pc);
+        session.lastProto = proto;
+        fire(state, session, session.stepOnceWatch, "envlog", {});
+        return;
+    }
+
     // --- line stepping and execution breakpoints -------------------------
     if (anyLine || session.stepOnce)
     {
@@ -1104,8 +1334,17 @@ pendingDone:;
             {
                 session.stepOnce = false;
                 session.stepOnceWatch.kind = Kind::Step;
-                session.stepOnceWatch.name = "step";
-                fire(state, session, session.stepOnceWatch, "step", {});
+                if (!session.envAccessName.empty())
+                {
+                    session.stepOnceWatch.name = session.envAccessName;
+                    session.envAccessName.clear();
+                    fire(state, session, session.stepOnceWatch, "envlog", {});
+                }
+                else
+                {
+                    session.stepOnceWatch.name = "step";
+                    fire(state, session, session.stepOnceWatch, "step", {});
+                }
             }
 
             for (Watch& watch : session.watches)
@@ -1779,6 +2018,91 @@ int lClear(lua_State* state)
     return 0;
 }
 
+// xdebug.envlog(channel, on, mode)
+//   channel 1 = C-function calls, 2 = globals that resolved to nil,
+//           3 = reads of environment table members
+//   on      true/false, or "all" to apply to every channel at once
+//   mode    "file"   write to log.txt only
+//           "debug"  interrupt the debugger only, nothing written
+//           "xdebug" both
+// Omitting the mode means "debug".
+int lEnvLog(lua_State* state)
+{
+    const int channel = static_cast<int>(luaL_checkinteger(state, 1));
+    if (channel < 1 || channel > 3)
+        luaL_error(state, "xdebug.envlog: channel must be 1, 2 or 3");
+
+    bool enabled = false;
+    bool everyChannel = false;
+    if (lua_isboolean(state, 2))
+    {
+        enabled = lua_toboolean(state, 2) != 0;
+    }
+    else
+    {
+        const char* text = luaL_checkstring(state, 2);
+        if (std::strcmp(text, "all") == 0)
+        {
+            enabled = true;
+            everyChannel = true;
+        }
+        else
+        {
+            luaL_error(state, "xdebug.envlog: expected a boolean or 'all'");
+        }
+    }
+
+    // Omitting the mode means "debug": interrupt the debugger, write
+    // nothing.
+    bool toFile = false;
+    bool brk = true;
+    if (!lua_isnoneornil(state, 3))
+    {
+        const char* mode = luaL_checkstring(state, 3);
+        if (std::strcmp(mode, "file") == 0)
+        {
+            toFile = true;
+            brk = false;
+        }
+        else if (std::strcmp(mode, "debug") == 0)
+        {
+            toFile = false;
+            brk = true;
+        }
+        else if (std::strcmp(mode, "xdebug") == 0)
+        {
+            toFile = true;
+            brk = true;
+        }
+        else
+        {
+            luaL_error(state, "xdebug.envlog: mode must be 'file', 'debug' or 'xdebug'");
+        }
+    }
+
+    bool applied = false;
+    if (everyChannel)
+    {
+        for (int each = 1; each <= 3; ++each)
+            applied = vmCaptureConfigureEnvLog(state, each, true, 0, brk, toFile) || applied;
+    }
+    else
+    {
+        applied = vmCaptureConfigureEnvLog(state, channel, enabled, 0, brk, toFile);
+    }
+    // The capture accepting the configuration does not mean a stop can actually
+    // be raised: a break-requesting mode needs a live debugger. Reporting only
+    // "configured" made an arm that could never stop look successful.
+    lua_pushboolean(state, applied ? 1 : 0);
+    Debugger* activeDebugger = Debugger::active();
+    if (applied && brk && (!activeDebugger || !activeDebugger->hasCallback()))
+    {
+        lua_pushliteral(state, "configured, but no debugger callback is set to break into");
+        return 2;
+    }
+    return 1;
+}
+
 int lList(lua_State* state)
 {
     Session* session = sessionOf(state, false);
@@ -1802,6 +2126,160 @@ int lList(lua_State* state)
         lua_setfield(state, -2, "access");
         lua_rawseti(state, -2, ++written);
     }
+    return 1;
+}
+
+// xdebug.getfenv() -- the environment the debugged script runs in, not the
+// debugger's own. The callback executes on the same thread with its own
+// environment swapped in, so the script's is reached through the thread rather
+// than through getfenv(), which would answer for the callback.
+// Walk the environment chain of `thread`, pushing each table onto `state`.
+// Returns how many were pushed, innermost first.
+int pushEnvironmentChain(lua_State* state, lua_State* thread)
+{
+    lua_pushthread(thread);
+    lua_xmove(thread, state, 1);
+    lua_getfenv(state, -1);
+    lua_remove(state, -2);
+
+    int count = 0;
+    for (int depth = 0; depth < 8 && lua_istable(state, -1); ++depth)
+    {
+        ++count;
+        if (!lua_getmetatable(state, -1))
+            break;
+        lua_getfield(state, -1, "__index");
+        lua_remove(state, -2);
+        if (!lua_istable(state, -1))
+        {
+            lua_pop(state, 1);
+            break;
+        }
+    }
+    return count;
+}
+
+int lFullEnvNext(lua_State* state)
+{
+    luaL_checktype(state, 1, LUA_TTABLE);
+    lua_settop(state, 2);
+    if (lua_next(state, 1))
+        return 2;
+    lua_pushnil(state);
+    return 1;
+}
+
+// __index: read straight through the real chain.
+int lFullEnvIndex(lua_State* state)
+{
+    lua_pushvalue(state, lua_upvalueindex(1)); // the thread's own env table
+    lua_pushvalue(state, 2);
+    lua_gettable(state, -2);
+    return 1;
+}
+
+// __newindex: write to the table that actually owns the name, so assigning nil
+// removes it instead of doing nothing. A name nobody owns becomes a new global
+// on the thread's own environment.
+int lFullEnvNewIndex(lua_State* state)
+{
+    lua_State* thread = lua_tothread(state, lua_upvalueindex(2));
+    if (!thread)
+        return 0;
+
+    const int chain = pushEnvironmentChain(state, thread);
+    const int first = lua_gettop(state) - chain + 1;
+    for (int level = first; level <= first + chain - 1; ++level)
+    {
+        lua_pushvalue(state, 2);
+        lua_rawget(state, level);
+        const bool owns = !lua_isnil(state, -1);
+        lua_pop(state, 1);
+        if (!owns)
+            continue;
+        const bool readonly = lua_getreadonly(state, level) != 0;
+        if (readonly)
+            lua_setreadonly(state, level, false);
+        lua_pushvalue(state, 2);
+        lua_pushvalue(state, 3);
+        lua_rawset(state, level);
+        if (readonly)
+            lua_setreadonly(state, level, true);
+        lua_settop(state, first - 1);
+        return 0;
+    }
+
+    // Nobody owns it: define it on the thread's own environment.
+    lua_pushvalue(state, 2);
+    lua_pushvalue(state, 3);
+    lua_rawset(state, first);
+    lua_settop(state, first - 1);
+    return 0;
+}
+
+// __iter: hand back a flattened snapshot of every name the chain can reach, so
+// `for key, value in xdebug.getfenv()` lists the whole environment. Luau's
+// pairs() consults neither __iter nor __pairs, so a live view cannot be walked
+// with pairs -- see the note in docs/DEBUGGER.md.
+int lFullEnvIter(lua_State* state)
+{
+    lua_State* thread = lua_tothread(state, lua_upvalueindex(2));
+    if (!thread)
+    {
+        lua_pushnil(state);
+        return 1;
+    }
+
+    const int chain = pushEnvironmentChain(state, thread);
+    const int first = lua_gettop(state) - chain + 1;
+
+    lua_newtable(state);
+    const int flat = lua_gettop(state);
+    for (int level = first + chain - 1; level >= first; --level)
+    {
+        lua_pushnil(state);
+        while (lua_next(state, level) != 0)
+        {
+            lua_pushvalue(state, -2);
+            lua_pushvalue(state, -2);
+            lua_rawset(state, flat);
+            lua_pop(state, 1);
+        }
+    }
+
+    lua_pushcfunction(state, &lFullEnvNext, "next");
+    lua_pushvalue(state, flat);
+    lua_pushnil(state);
+    return 3;
+}
+
+int lScriptEnv(lua_State* state)
+{
+    // A full-access reference to the debugged environment: reads resolve
+    // through the real chain, writes reach the table that owns the name (so
+    // assigning nil removes it), and generalized iteration lists everything.
+    lua_pushthread(state);
+    lua_getfenv(state, -1);
+    const int scriptEnv = lua_gettop(state);
+
+    lua_newtable(state); // the proxy itself stays empty so __newindex always fires
+    lua_newtable(state);
+    lua_pushvalue(state, scriptEnv);
+    lua_pushthread(state);
+    lua_pushcclosure(state, &lFullEnvIndex, "__index", 2);
+    lua_setfield(state, -2, "__index");
+    lua_pushvalue(state, scriptEnv);
+    lua_pushthread(state);
+    lua_pushcclosure(state, &lFullEnvNewIndex, "__newindex", 2);
+    lua_setfield(state, -2, "__newindex");
+    lua_pushvalue(state, scriptEnv);
+    lua_pushthread(state);
+    lua_pushcclosure(state, &lFullEnvIter, "__iter", 2);
+    lua_setfield(state, -2, "__iter");
+    lua_setmetatable(state, -2);
+
+    lua_replace(state, scriptEnv);
+    lua_settop(state, scriptEnv);
     return 1;
 }
 
@@ -1852,6 +2330,28 @@ const std::string& Debugger::hardExitReason() const
 void Debugger::setInitialCallbackPath(std::string path)
 {
     impl_->initialCallbackPath = std::move(path);
+}
+
+void Debugger::breakAtNextLine(lua_State* state, const char* label)
+{
+    // Sessions are per thread, so this has to arm the thread that is
+    // actually running -- arming the global state's session stops nothing.
+    lua_State* target = state ? state : impl_->globalState;
+    Session& session = impl_->sessionFor(target);
+    session.stepOnce = true;
+    if (label && label[0])
+        session.envAccessName = label;
+    impl_->enableStepping(target, session);
+}
+
+bool Debugger::hasCallback() const
+{
+    if (!impl_->initialCallbackPath.empty())
+        return true;
+    for (const auto& entry : impl_->sessions)
+        if (entry.second.callbackRef != LUA_NOREF)
+            return true;
+    return false;
 }
 
 void Debugger::enableSteppingNow()
@@ -1933,7 +2433,7 @@ void Debugger::onBufferAccess(
 void Debugger::install()
 {
     lua_State* state = impl_->globalState;
-    lua_createtable(state, 0, 11);
+    lua_createtable(state, 0, 20);
 
     const auto set = [&](const char* name, lua_CFunction function) {
         lua_pushcfunction(state, function, name);
@@ -1949,7 +2449,18 @@ void Debugger::install()
     set("clear", &lClear);
     set("list", &lList);
     set("enable", &lEnable);
+    set("getfenv", &lScriptEnv);
+    set("envlog", &lEnvLog);
 
     lua_setglobal(state, "xdebug");
 }
+// Forwarded unconditionally by the capture's own step hook. Which of the two
+// installs debugstep first depends on flags and thread creation order, so the
+// capture calls this rather than chaining to whatever it happened to replace.
+void debuggerForwardDebugStep(lua_State* state, lua_Debug* ar)
+{
+    if (Debugger::active())
+        Debugger::Impl::onDebugStep(state, ar);
+}
+
 } // namespace roblox

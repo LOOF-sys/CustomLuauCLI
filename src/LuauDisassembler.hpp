@@ -1,12 +1,13 @@
 #pragma once
 
+#include "CompileSettings.hpp"
+
 #include <string>
 #include <string_view>
 
 struct DisassemblyConfig
 {
-    int optimizationLevel = 1;
-    int debugLevel = 1;
+    CompileSettings compile;
     bool includeSourceAnnotations = false;
 };
 

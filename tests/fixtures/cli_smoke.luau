@@ -426,6 +426,59 @@ end
 if getgenv ~= nil then
     banner("executor")
 
+    check("getfenv lists only what the script owns", function()
+        local env = getfenv()
+        expectType(env, "table", "getfenv()")
+
+        local visible = {}
+        for key in pairs(env) do
+            visible[key] = true
+        end
+        expect(visible._G, true, "_G is visible")
+        expect(visible.script, true, "script is visible")
+        expect(visible.shared, true, "shared is visible")
+        -- The host's own surface is reachable but not listed, so iterating the
+        -- environment shows the script's world rather than the whole host.
+        expect(visible.print, nil, "print must not be visible")
+        expect(visible.game, nil, "game must not be visible")
+        expect(visible.workspace, nil, "workspace must not be visible")
+
+        expectType(env.print, "function", "print still resolves through __index")
+        expectType(env.game, "Instance", "game still resolves through __index")
+
+        -- A script's own assignment is its own, so it is visible.
+        env.smokeEnvKey = 123
+        local nowVisible = false
+        for key in pairs(env) do
+            if key == "smokeEnvKey" then nowVisible = true end
+        end
+        expect(nowVisible, true, "an assigned key becomes visible")
+        expect(smokeEnvKey, 123, "and is reachable as a global")
+    end)
+
+    check("_G is a plain table, not the environment", function()
+        expectType(_G, "table", "_G")
+        -- Roblox's _G is a share point between scripts, not the globals table.
+        expect(_G.print, nil, "_G must not resolve host globals")
+        expect(_G.game, nil, "_G must not resolve game")
+
+        local before = 0
+        for _ in pairs(_G) do before += 1 end
+        _G.smokeShared = "value"
+        local after = 0
+        for _ in pairs(_G) do after += 1 end
+        expect(after, before + 1, "_G iterates as a normal table")
+        expect(_G.smokeShared, "value", "and holds what was written")
+    end)
+
+    check("shared is its own table", function()
+        expectType(shared, "table", "shared")
+        expect(shared.print, nil, "shared must not resolve host globals")
+        expect(shared == _G, false, "shared and _G are distinct")
+        shared.smokeToken = "t"
+        expect(shared.smokeToken, "t", "shared holds what was written")
+    end)
+
     check("identity", function()
         expectType(identifyexecutor(), "string", "identifyexecutor")
         expectType(getgenv(), "table", "getgenv")
@@ -509,22 +562,151 @@ if getgenv ~= nil then
         target()
     end)
 
-    check("debug.getlocals", function()
+    check("debug.getlocals returns the values themselves", function()
         local function target()
             local one = 1
-            local two = 2
+            local two = "second"
             local locals = debug.getlocals(1)
             expectType(locals, "table", "getlocals")
-            if #locals < 2 then
-                error("expected at least 2 locals, got " .. #locals, 0)
-            end
-            expect(locals[1].name, "one", "first record name")
-            expect(locals[1].value, 1, "first record value")
-            expect(locals[1].index, 1, "first record index")
-            expect(locals[2].name, "two", "second record name")
-            return one + two
+            expect(locals.n, 2, "n reports the count")
+            -- Positional, like every other plural getter, so a frame's locals
+            -- can drive a call without being unpicked first.
+            expect(locals[1], 1, "first value")
+            expect(locals[2], "second", "second value")
+            -- And reachable by name without counting slots.
+            expect(locals.one, 1, "by name")
+            expect(locals.two, "second", "by name")
+            return one, two
         end
         target()
+    end)
+
+    check("getlocals survives a nil local", function()
+        local function target()
+            local present = "a"
+            local absent = nil
+            local after = "b"
+            local locals = debug.getlocals(1)
+            -- A nil in the middle leaves a hole `#` cannot see past, which is
+            -- why the count is reported rather than inferred.
+            expect(locals.n, 3, "n counts past the nil")
+            expect(locals[1], "a", "before the hole")
+            expect(locals[3], "b", "after the hole")
+            return present, absent, after
+        end
+        target()
+    end)
+
+    check("level arguments also accept a function", function()
+        -- Every debug call that takes a level accepts the function running at
+        -- that level instead, resolved to its innermost live frame.
+        local function target()
+            local alpha = 11
+            local beta = "two"
+
+            -- Both in one statement: a local declared between the two calls
+            -- would be in scope for the second and not the first.
+            local byLevel, byFunction = debug.getlocals(1), debug.getlocals(target)
+            expect(byFunction.n, byLevel.n, "getlocals(function) frame count")
+            expect(byFunction[1], 11, "getlocals(function) first value")
+            expect(byFunction[2], "two", "getlocals(function) second value")
+            expect(byFunction.alpha, 11, "getlocals(function) by name")
+
+            local name, value = debug.getlocal(target, 1)
+            expect(name, "alpha", "getlocal(function) name")
+            expect(value, 11, "getlocal(function) value")
+
+            expectType(debug.getstack(target), "table", "getstack(function)")
+            expect(#debug.getstack(target), #debug.getstack(1), "getstack frame agrees")
+
+            debug.setstack(target, 1, 77)
+            expect(alpha, 77, "setstack(function) wrote the frame")
+            return beta
+        end
+        target()
+    end)
+
+    check("a function that has returned reports its declared locals", function()
+        -- The common case: the function is not on the stack any more, so its
+        -- values are gone, but the names it declares are still in its prototype.
+        local function finished()
+            local hi = "123"
+            return hi
+        end
+        finished()
+
+        -- No frame means no values, so the table is empty rather than full of
+        -- nils; the declared names stay readable one at a time.
+        local declared = debug.getlocals(finished)
+        expectType(declared, "table", "getlocals on a returned function")
+        expect(declared.n, 0, "no values without a frame")
+
+        local name, value = debug.getlocal(finished, 1)
+        expect(name, "hi", "getlocal name on a returned function")
+        expect(value, nil, "getlocal value on a returned function")
+        expect(debug.getlocal(finished, 99), nil, "out-of-range declared local")
+    end)
+
+    check("debug.setlocal", function()
+        local function target()
+            local alpha = 1
+            local beta = "before"
+
+            -- By level, from inside the frame being written.
+            expect(debug.setlocal(1, 1, 99), "alpha", "setlocal returns the name")
+            expect(alpha, 99, "setlocal wrote by level")
+
+            -- By function reference, same frame.
+            expect(debug.setlocal(target, 2, "after"), "beta", "setlocal by function")
+            expect(beta, "after", "setlocal wrote by function")
+
+            -- No such local: nil, not an error.
+            expect(debug.setlocal(1, 99, 0), nil, "out-of-range index returns nil")
+            return alpha, beta
+        end
+        target()
+    end)
+
+    check("debug.setlocal on a function that has returned", function()
+        local function finished()
+            local ghost = "gone"
+            return ghost
+        end
+        finished()
+        -- Readable by name, but there is no frame to write into.
+        expect(debug.getlocal(finished, 1), "ghost", "name is still readable")
+        expect(debug.setlocal(finished, 1, "x"), nil, "nothing to write into")
+    end)
+
+    check("getlocals by function reference", function()
+        local function running()
+            local alpha = 7
+            -- One statement: a local declared between the two calls would be in
+            -- scope for the second and not the first, and the counts would
+            -- differ for that reason rather than a real one.
+            local byFunction, byLevel = debug.getlocals(running), debug.getlocals(1)
+            expect(byFunction.n, byLevel.n, "both forms agree on the count")
+            expect(byFunction[1], 7, "value by function reference")
+            expect(byFunction.alpha, 7, "name by function reference")
+            return alpha
+        end
+        running()
+    end)
+
+    check("debug.addressof", function()
+        local first = {}
+        local second = {}
+        expectType(debug.addressof(first), "string", "address of a table")
+        expect(debug.addressof(first), debug.addressof(first), "stable across calls")
+        expect(debug.addressof(first) == debug.addressof(second), false,
+            "distinct tables have distinct addresses")
+        -- Scalars have no identity to report.
+        expect(debug.addressof(5), nil, "number has no address")
+        expect(debug.addressof(true), nil, "boolean has no address")
+        expectType(debug.addressof(print), "string", "address of a function")
+        -- The aliases are the same routine.
+        expect(debug.getaddress(first), debug.addressof(first), "getaddress alias")
+        expect(getaddress(first), debug.addressof(first), "global alias")
     end)
 
     check("debug.getregistry", function()
@@ -642,8 +824,12 @@ if getgenv ~= nil then
     end)
 
     check("script access", function()
-        expectType(getscriptbytecode(script), "string", "getscriptbytecode")
-        expectType(getscripthash(script), "string", "getscripthash")
+        -- getscriptbytecode/dumpstring/getscripthash were removed: they were the
+        -- only environment functions whose errors carried no file:line: prefix,
+        -- which made them distinguishable from every other function present.
+        expect(getscriptbytecode, nil, "getscriptbytecode is absent")
+        expect(dumpstring, nil, "dumpstring is absent")
+        expect(getscripthash, nil, "getscripthash is absent")
         expect(checkcaller(), true, "checkcaller inside our own thread")
     end)
 

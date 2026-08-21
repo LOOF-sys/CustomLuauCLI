@@ -42,6 +42,11 @@ require_output("LOCAL-APPLIED" "the local rewrite did not reach the program")
 require_output("VALUE-INTERCEPTED" "callback did not intercept the pending store")
 require_output("VALUE-APPLIED" "the intercepted store did not reach the table")
 
+# A function that has returned still answers for its declared locals through
+# context.getlocals, which reports names; debug.getlocals reports values and so
+# has none. The two are deliberately different shapes.
+require_output("DECLARED-LOCALS-AGREE" "context.getlocals disagreed with debug.getlocals on a returned function")
+
 # context.fn and context.stacklevel must agree for both stop shapes: an
 # instance stop is raised from a C accessor and sits one level deeper than an
 # instruction stop.

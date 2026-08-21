@@ -1,5 +1,6 @@
 #include "ExecutorEnvironment.hpp"
 #include "HttpClient.hpp"
+#include "VmCapture.hpp"
 #include "RobloxDebugger.hpp"
 #include "RobloxEnvironment.hpp"
 
@@ -25,17 +26,31 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <filesystem>
+#include <fstream>
+#include <deque>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace roblox
 {
+// Defined in RobloxDebugger.cpp.
+bool debuggerInCallback() noexcept;
+
 namespace
 {
 template<typename... Args>
 [[noreturn]] int raiseLuaError(lua_State* state, const char* format, Args&&... args)
 {
+    // Report before throwing: --env-log wants errors a pcall will swallow, and
+    // once luaL_error unwinds there is nothing left to look at.
+    if (vmCaptureWantsEnvironmentErrors())
+    {
+        char formatted[512];
+        std::snprintf(formatted, sizeof(formatted), format, std::forward<Args>(args)...);
+        vmCaptureNoteEnvironmentError(state, formatted);
+    }
     luaL_error(state, format, std::forward<Args>(args)...);
 }
 
@@ -52,6 +67,8 @@ std::vector<std::string_view> splitPath(std::string_view path)
     }
     return parts;
 }
+
+constexpr const char* kWorkspaceRoot = "workspace";
 
 std::optional<std::string> virtualPath(lua_State* state, int index)
 {
@@ -80,6 +97,72 @@ std::optional<std::string> virtualPath(lua_State* state, int index)
     }
     return path;
 }
+
+// Inside a debugger callback the file routines work on real files instead of
+// the virtual ones, rooted at ./workspace. The path is normalised by the same
+// rules, so an absolute path, a drive letter or a `..` is still refused and
+// nothing can be written outside the folder. The folder is created on demand.
+std::optional<std::filesystem::path> workspaceFile(lua_State* state, int index)
+{
+    // "" and "." name the workspace root itself, which the virtual-path rules
+    // reject as an empty path. Listing the root is a reasonable thing to ask.
+    std::size_t rawLength = 0;
+    const char* raw = luaL_optlstring(state, index, "", &rawLength);
+    const std::string_view text(raw, rawLength);
+    std::error_code rootError;
+    std::filesystem::create_directories(kWorkspaceRoot, rootError);
+    if (text.empty() || text == "." || text == "./" || text == "/")
+        return std::filesystem::path(kWorkspaceRoot);
+
+    const auto relative = virtualPath(state, index);
+    if (!relative)
+        return std::nullopt;
+    std::error_code error;
+    std::filesystem::create_directories(kWorkspaceRoot, error);
+    return std::filesystem::path(kWorkspaceRoot) / *relative;
+}
+
+// Call a wrapped function and, if it raises, put back the position prefix the
+// unwrapped function would have produced. luaL_where(L, 1) inside a wrapper
+// names the wrapper's own C frame, so an error surfaces without the
+// "file:line: " a caller sees from the real function -- an observable
+// difference between a wrapped environment and a plain one.
+int callPreservingPosition(lua_State* state, int argumentCount)
+{
+    if (lua_pcall(state, argumentCount, LUA_MULTRET, 0) == LUA_OK)
+        return lua_gettop(state);
+    if (lua_type(state, -1) == LUA_TSTRING)
+    {
+        const char* text = lua_tostring(state, -1);
+        luaL_where(state, 1);
+        const char* where = lua_tostring(state, -1);
+        // Do not double-prefix a message that already carries a position.
+        if (where && where[0] && text && std::strncmp(text, where, std::strlen(where)) != 0)
+        {
+            lua_insert(state, -2);
+            lua_concat(state, 2);
+        }
+        else
+        {
+            lua_pop(state, 1);
+        }
+    }
+    lua_error(state);
+    return 0;
+}
+
+bool workspaceWrite(const std::filesystem::path& path, std::string_view bytes, bool append)
+{
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    std::ofstream out(path,
+        std::ios::binary | (append ? std::ios::app : std::ios::trunc));
+    if (!out)
+        return false;
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return static_cast<bool>(out);
+}
+
 
 std::string parentPath(std::string_view path)
 {
@@ -218,6 +301,18 @@ struct ExecutorEnvironment::Impl
     // Hooked closure -> hook function, and the shared zero-upvalue proto every
     // hooked Lua closure is pointed at.
     static constexpr const char* kHookTableKey = "__customluau_hook_table";
+    static constexpr const char* kOwnerKey = "__customluau_executor_owner";
+    // The executor half, parked where the debugger can find it even when
+    // the guest environment does not chain through it.
+    static constexpr const char* kGenvKey = "__customluau_executor_genv";
+    // Members the executor added to existing tables (debug.getproto, crypt.*).
+    // They live inside tables the guest shares, so hiding the executor from the
+    // guest means taking these back out again, not just rerouting the globals.
+    static constexpr const char* kTableMembersKey = "__customluau_executor_members";
+    struct TableAddition { std::string parent; std::string leaf; int originalRef = LUA_NOREF; };
+    std::vector<TableAddition> tableAdditions;
+    bool sandbox = true;
+    bool exposeToGuest = true;
     // Set of hook closures, so a stack walk can recognise a hook frame.
     static constexpr const char* kHookFuncSetKey = "__customluau_hook_funcs";
     int trampolineRef = LUA_NOREF;
@@ -237,12 +332,75 @@ struct ExecutorEnvironment::Impl
     std::unordered_set<const void*> invalidatedCacheEntries;
     std::mt19937_64 random{0x435553544f4d4c55ull};
     int robloxEnvironmentRef = LUA_NOREF;
+    // lua_pushcclosure keeps the debug-name pointer rather than copying the
+    // string, so every name handed to it has to outlive the closure. A deque
+    // is used because its elements keep their addresses as it grows.
+    std::deque<std::string> debugNames;
+    // The two halves of the default environment. getgenv() owns everything the
+    // executor added; getrenv() owns everything that was there before it. The
+    // globals table itself is emptied and resolves through both, so a write to
+    // either table changes what the running script sees.
+    int genvRef = LUA_NOREF;
+    // The executor's own _G. Separate from the Roblox one, which stays
+    // reachable as getrenv()._G.
+    int execGlobalsRef = LUA_NOREF;
+    int renvRef = LUA_NOREF;
     int threadIdentity = 2;
     double fpsCap = 0.0;
     std::string clipboard;
     std::string teleportQueue;
     // debug.setproto and anything else that can leave the VM invalid.
     bool unsafe = false;
+
+    // What hookfunction replaced, so restorefunction can put it back. The
+    // original is kept as the clone hookfunction already builds -- for a Lua
+    // target the hook overwrites the prototype and nils the upvalues, so
+    // without this the original is reachable only through a return value the
+    // caller is free to discard.
+    struct HookRecord
+    {
+        int originalRef = LUA_NOREF;
+        // Hooked from inside a debugger callback. Only the debugger may undo it.
+        bool byDebugger = false;
+        // Installed with xdebug.hookfunc: debug queries answer for the original,
+        // so the hook cannot be found by asking about the function.
+        bool concealed = false;
+    };
+    std::unordered_map<const void*, HookRecord> hookRecords;
+
+    // A cooperative mutex for debugger threads that need ordered turns. Every
+    // thread here runs on one OS thread, so this orders coroutines rather than
+    // guarding memory.
+    lua_State* lockOwner = nullptr;
+    // Set only while xdebug.hookfunc is delegating to hookfunction.
+    bool concealHook = false;
+
+    [[nodiscard]] HookRecord* hookRecordFor(lua_State* state, int index)
+    {
+        if (!lua_isfunction(state, index))
+            return nullptr;
+        const auto found = hookRecords.find(lua_topointer(state, index));
+        return found == hookRecords.end() ? nullptr : &found->second;
+    }
+
+    // True while a debugger callback is on the stack.
+    [[nodiscard]] static bool atDebuggerLevel()
+    {
+        const Debugger* debugger = Debugger::active();
+        return debugger && debugger->callbackElevated();
+    }
+
+    // The function debug queries should answer about: the original when the
+    // hook was installed with xdebug.hookfunc, otherwise the function itself.
+    // Leaves the resolved function on the stack and returns its index.
+    [[nodiscard]] int resolveConcealed(lua_State* state, int index)
+    {
+        HookRecord* record = hookRecordFor(state, index);
+        if (!record || !record->concealed || record->originalRef == LUA_NOREF)
+            return lua_absindex(state, index);
+        lua_getref(state, record->originalRef);
+        return lua_gettop(state);
+    }
     // Start stepping before the script runs; see --debugger.
     bool stepFromStart = false;
     std::unique_ptr<Debugger> debugger;
@@ -282,17 +440,31 @@ struct ExecutorEnvironment::Impl
     {
         if (robloxEnvironmentRef != LUA_NOREF)
             lua_unref(globalState, robloxEnvironmentRef);
+        if (genvRef != LUA_NOREF)
+            lua_unref(globalState, genvRef);
+        if (execGlobalsRef != LUA_NOREF)
+            lua_unref(globalState, execGlobalsRef);
+        if (renvRef != LUA_NOREF)
+            lua_unref(globalState, renvRef);
     }
 
+    // The impl pointer used to ride on every executor closure as upvalue 1,
+    // which left each of them with one upvalue where a genuine Luau builtin
+    // has none -- a difference a script can measure without calling anything,
+    // and one that showed on debug.info and debug.traceback, which are stock
+    // functions the executor replaces. It lives in the registry instead, which
+    // a sandboxed script cannot reach.
     static Impl* owner(lua_State* state)
     {
-        return static_cast<Impl*>(lua_tolightuserdata(state, lua_upvalueindex(1)));
+        lua_getfield(state, LUA_REGISTRYINDEX, kOwnerKey);
+        Impl* self = static_cast<Impl*>(lua_tolightuserdata(state, -1));
+        lua_pop(state, 1);
+        return self;
     }
 
     void pushClosure(lua_State* state, lua_CFunction function, const char* debugName)
     {
-        lua_pushlightuserdata(state, this);
-        lua_pushcclosure(state, function, debugName, 1);
+        lua_pushcclosure(state, function, debugName, 0);
     }
 
     int ensureParentTable(lua_State* state, const std::vector<std::string_view>& parts)
@@ -342,8 +514,7 @@ struct ExecutorEnvironment::Impl
         const int argumentCount = lua_gettop(state);
         lua_pushvalue(state, lua_upvalueindex(3));
         lua_insert(state, 1);
-        lua_call(state, argumentCount, LUA_MULTRET);
-        return lua_gettop(state);
+        return callPreservingPosition(state, argumentCount);
     }
 
     void installBufferWatchers()
@@ -389,6 +560,12 @@ struct ExecutorEnvironment::Impl
         lua_pop(state, 1);
     }
 
+    const char* internName(std::string_view text)
+    {
+        debugNames.emplace_back(text);
+        return debugNames.back().c_str();
+    }
+
     void setFunction(std::string_view path, lua_CFunction function, bool replace = false)
     {
         const std::vector<std::string_view> parts = splitPath(path);
@@ -399,8 +576,12 @@ struct ExecutorEnvironment::Impl
             lua_pop(globalState, 1);
             if (!replace && !missing)
                 return;
-            pushClosure(globalState, function, "executor.compat");
-            lua_setglobal(globalState, std::string(parts[0]).c_str());
+            // The debug name is what luaL_check* prints and what debug.info(f, "n")
+            // returns, so it must be the function's real name. One shared
+            // placeholder leaked "executor.compat" into both.
+            const std::string name(parts[0]);
+            pushClosure(globalState, function, internName(name));
+            lua_setglobal(globalState, name.c_str());
             return;
         }
 
@@ -411,7 +592,24 @@ struct ExecutorEnvironment::Impl
         lua_pop(globalState, 1);
         if (replace || missing)
         {
-            pushClosure(globalState, function, "executor.compat");
+            std::string parentPath;
+            for (std::size_t part = 0; part + 1 < parts.size(); ++part)
+            {
+                if (!parentPath.empty())
+                    parentPath += (char)46;
+                parentPath += std::string(parts[part]);
+            }
+            // A replaced member (debug.info) has to be put back, not removed:
+            // it is a stock function the guest is supposed to keep.
+            int originalRef = LUA_NOREF;
+            if (!missing)
+            {
+                lua_getfield(globalState, parent, leaf.c_str());
+                originalRef = lua_ref(globalState, -1);
+                lua_pop(globalState, 1);
+            }
+            tableAdditions.push_back(TableAddition{parentPath, leaf, originalRef});
+            pushClosure(globalState, function, internName(leaf));
             lua_setfield(globalState, parent, leaf.c_str());
         }
         lua_pop(globalState, 1);
@@ -610,13 +808,19 @@ struct ExecutorEnvironment::Impl
     static int lStealthDebugInfo(lua_State* state)
     {
         Impl* self = owner(state);
+
+        // Read the arguments before pushing anything. The real function lands
+        // on the stack right after them, so reading option strings afterwards
+        // made a missing argument #2 read as though a function was passed.
+        const bool levelForm = lua_isnumber(state, 1);
+        const char* options = levelForm ? luaL_checkstring(state, 2) : nullptr;
+
         lua_getref(state, self->realDebugInfoRef);
         const int realFn = lua_gettop(state);
 
-        if (lua_isnumber(state, 1))
+        if (levelForm)
         {
             const int visible = static_cast<int>(lua_tointeger(state, 1));
-            const char* options = luaL_optstring(state, 2, "");
             if (visible >= 1)
             {
                 const int phys = visibleToPhysical(state, self, visible);
@@ -627,7 +831,7 @@ struct ExecutorEnvironment::Impl
                 lua_pushvalue(state, realFn);
                 lua_pushinteger(state, phys + 1);
                 lua_pushstring(state, options);
-                lua_call(state, 2, LUA_MULTRET);
+                callPreservingPosition(state, 2);
                 logDebugInfo(state, realFn);
                 maybeCorruptDebugInfo(state, realFn);
                 return lua_gettop(state) - realFn;
@@ -639,7 +843,7 @@ struct ExecutorEnvironment::Impl
         const int argc = realFn - 1;
         for (int i = 1; i <= argc; ++i)
             lua_pushvalue(state, i);
-        lua_call(state, argc, LUA_MULTRET);
+        callPreservingPosition(state, argc);
         logDebugInfo(state, realFn);
         maybeCorruptDebugInfo(state, realFn);
         return lua_gettop(state) - realFn;
@@ -651,42 +855,249 @@ struct ExecutorEnvironment::Impl
     {
         Impl* self = owner(state);
         const char* message = luaL_optstring(state, 1, nullptr);
+        const int level = luaL_optinteger(state, 2, 1);
+        luaL_argcheck(state, level >= 0, 2, "level can't be negative");
 
+        // Byte-identical to luaL_traceback except that frames belonging to hook
+        // machinery are dropped. The format is copied rather than approximated:
+        // a header, an indent, or a C frame the original skips are all
+        // differences a script can compare against stock Luau.
         std::string out;
         if (message)
         {
             out += message;
             out += '\n';
         }
-        out += "stack traceback:";
 
         lua_Debug ar;
-        for (int phys = 1;; ++phys)
+        for (int phys = level; lua_getinfo(state, phys, "fnsl", &ar); ++phys)
         {
-            if (!lua_getinfo(state, phys, "fnsl", &ar))
-                break;
             const bool machinery = isMachineryFunction(state, self, -1);
             lua_pop(state, 1);
             if (machinery)
                 continue;
-            out += "\n\t";
-            out += (ar.short_src && ar.short_src[0]) ? ar.short_src : "[C]";
+            if (ar.what && std::strcmp(ar.what, "C") == 0)
+                continue;
+
+            if (ar.source)
+                out += ar.short_src;
             if (ar.currentline > 0)
             {
                 out += ':';
                 out += std::to_string(ar.currentline);
             }
-            if (ar.name && ar.name[0])
+            if (ar.name)
             {
                 out += " function ";
                 out += ar.name;
             }
+            out += '\n';
         }
         lua_pushlstring(state, out.data(), out.size());
         return 1;
     }
+    // Names the globals table held before the executor touched it. Everything
+    // added after this point is the executor's half of the environment.
+    std::unordered_set<std::string> globalNames() const
+    {
+        std::unordered_set<std::string> names;
+        lua_State* state = globalState;
+        lua_pushnil(state);
+        while (lua_next(state, LUA_GLOBALSINDEX) != 0)
+        {
+            if (lua_type(state, -2) == LUA_TSTRING)
+                names.emplace(lua_tostring(state, -2));
+            lua_pop(state, 1);
+        }
+        return names;
+    }
+
+    // Anything registered as a global after the split -- game and workspace are
+    // set once the executor half is already built -- belongs to the Roblox side,
+    // so it is routed there instead of landing raw in the emptied globals table
+    // where neither getgenv() nor getrenv() would list it.
+    static int lGlobalNewIndex(lua_State* state)
+    {
+        lua_pushvalue(state, 2);
+        lua_pushvalue(state, 3);
+        lua_rawset(state, lua_upvalueindex(1)); // renv
+        return 0;
+    }
+
+    // Move the globals into the two environment tables and leave the globals
+    // table itself empty behind an __index that consults them. Scripts keep
+    // reading globals exactly as before -- a per-thread environment already
+    // reaches the globals through __index, so one more hop changes nothing --
+    // but now every name has an owner a script can enumerate and edit.
+    void splitEnvironment(const std::unordered_set<std::string>& baseNames)
+    {
+        lua_State* state = globalState;
+
+        std::vector<std::string> keys;
+        lua_pushnil(state);
+        while (lua_next(state, LUA_GLOBALSINDEX) != 0)
+        {
+            if (lua_type(state, -2) == LUA_TSTRING)
+                keys.emplace_back(lua_tostring(state, -2));
+            lua_pop(state, 1);
+        }
+
+        lua_newtable(state);
+        const int genv = lua_gettop(state);
+        lua_newtable(state);
+        const int renv = lua_gettop(state);
+
+        for (const std::string& key : keys)
+        {
+            lua_getglobal(state, key.c_str());
+            lua_setfield(state, baseNames.count(key) ? renv : genv, key.c_str());
+            lua_pushnil(state);
+            lua_setglobal(state, key.c_str());
+        }
+
+        // A chain of plain tables rather than an __index function: the debugger's
+        // environment snapshot and the --env-log collector both walk __index by
+        // following it when it is a table, and a C function would make the whole
+        // environment invisible to them.
+        lua_newtable(state);
+        lua_pushvalue(state, renv);
+        lua_setfield(state, -2, "__index");
+        lua_setmetatable(state, genv);
+
+        lua_newtable(state);
+        // With the executor hidden from the guest, globals resolve straight to
+        // the Roblox half; the executor names stay reachable only through the
+        // debugger environment.
+        lua_pushvalue(state, exposeToGuest ? genv : renv);
+        lua_setfield(state, -2, "__index");
+        lua_pushvalue(state, renv);
+        lua_pushcclosure(state, &lGlobalNewIndex, "environment.newindex", 1);
+        lua_setfield(state, -2, "__newindex");
+        lua_setmetatable(state, LUA_GLOBALSINDEX);
+
+        // The executor's _G lives in its own half. A script reads it as a plain
+        // global; the Roblox one is reached through getrenv()._G.
+        lua_newtable(state);
+        execGlobalsRef = lua_ref(state, -1);
+        lua_setfield(state, genv, "_G");
+
+        // Roblox ships its environment tables read-only. luaL_sandbox normally
+        // does that by walking the globals table, but the split leaves that
+        // table empty, so both halves are frozen here instead. _G and shared
+        // stay writable -- they exist to be written to -- and setreadonly can
+        // lift any of these, including xdebug.
+        const auto freezeTables = [&](int table) {
+            lua_pushnil(state);
+            while (lua_next(state, table) != 0)
+            {
+                if (lua_istable(state, -1))
+                {
+                    const char* key = lua_type(state, -2) == LUA_TSTRING
+                        ? lua_tostring(state, -2)
+                        : nullptr;
+                    const bool writable = key &&
+                        (std::strcmp(key, "_G") == 0 || std::strcmp(key, "shared") == 0);
+                    if (!writable)
+                        lua_setreadonly(state, -1, true);
+                }
+                lua_pop(state, 1);
+            }
+        };
+        if (sandbox)
+        {
+            freezeTables(genv);
+            freezeTables(renv);
+        }
+
+        lua_pushvalue(state, genv);
+        lua_setfield(state, LUA_REGISTRYINDEX, kGenvKey);
+
+        // Take the executor members back out of the tables the guest shares, and
+        // park them where the debugger environment can pick them up.
+        if (!exposeToGuest)
+        {
+            lua_newtable(state);
+            const int members = lua_gettop(state);
+            for (const auto& [parentPath, leaf, originalRef] : tableAdditions)
+            {
+                lua_getfield(state, renv, parentPath.c_str());
+                if (!lua_istable(state, -1))
+                {
+                    lua_pop(state, 1);
+                    continue;
+                }
+                const int parent = lua_gettop(state);
+                lua_getfield(state, parent, leaf.c_str());
+                if (lua_isnil(state, -1))
+                {
+                    lua_pop(state, 2);
+                    continue;
+                }
+                // bucket for this table, created on first use
+                lua_getfield(state, members, parentPath.c_str());
+                if (!lua_istable(state, -1))
+                {
+                    lua_pop(state, 1);
+                    lua_newtable(state);
+                    lua_pushvalue(state, -1);
+                    lua_setfield(state, members, parentPath.c_str());
+                }
+                lua_pushvalue(state, -2);
+                lua_setfield(state, -2, leaf.c_str());
+                lua_pop(state, 2); // bucket, value
+
+                const bool wasReadonly = lua_getreadonly(state, parent) != 0;
+                if (wasReadonly)
+                    lua_setreadonly(state, parent, false);
+                if (originalRef != LUA_NOREF)
+                    lua_getref(state, originalRef);
+                else
+                    lua_pushnil(state);
+                lua_setfield(state, parent, leaf.c_str());
+                if (wasReadonly)
+                    lua_setreadonly(state, parent, true);
+                lua_pop(state, 1); // parent
+            }
+            lua_setfield(state, LUA_REGISTRYINDEX, kTableMembersKey);
+        }
+
+        renvRef = lua_ref(state, renv);
+        genvRef = lua_ref(state, genv);
+        lua_settop(state, 0);
+    }
+
+    static int lGetGenvTable(lua_State* state)
+    {
+        lua_getref(state, owner(state)->genvRef);
+        return 1;
+    }
+
+    void pushExecutorGlobals(lua_State* state)
+    {
+        if (execGlobalsRef == LUA_NOREF)
+            lua_pushnil(state);
+        else
+            lua_getref(state, execGlobalsRef);
+    }
+
+    void publishToRenv(const char* name, int reference)
+    {
+        if (renvRef == LUA_NOREF || reference == LUA_NOREF)
+            return;
+        lua_State* state = globalState;
+        lua_getref(state, renvRef);
+        lua_getref(state, reference);
+        lua_setfield(state, -2, name);
+        lua_pop(state, 1);
+    }
+
     void install()
     {
+        // Published before any closure is pushed: owner() reads it from here.
+        lua_pushlightuserdata(globalState, this);
+        lua_setfield(globalState, LUA_REGISTRYINDEX, kOwnerKey);
+
+        const std::unordered_set<std::string> baseNames = globalNames();
         createRobloxEnvironment();
         createHookMachinery();
 
@@ -700,6 +1111,8 @@ struct ExecutorEnvironment::Impl
         setFunction("getscriptfunction", &lGetScriptClosure);
         setFunction("hookfunction", &lHookFunction);
         setFunction("replaceclosure", &lHookFunction);
+        setFunction("restorefunction", &lRestoreFunction);
+        setFunction("restoreclosure", &lRestoreFunction);
         setFunction("iscclosure", &lIsCClosure);
         setFunction("islclosure", &lIsLClosure);
         setFunction("isexecutorclosure", &lIsExecutorClosure);
@@ -707,6 +1120,7 @@ struct ExecutorEnvironment::Impl
         setFunction("isourclosure", &lIsExecutorClosure);
         setFunction("newcclosure", &lNewCClosure);
         setFunction("getrenv", &lGetRenv, true);
+        setFunction("getgenv", &lGetGenvTable, true);
 
         for (std::string_view name : {
             "rconsoleclear", "consoleclear", "rconsolecreate", "consolecreate",
@@ -741,12 +1155,38 @@ struct ExecutorEnvironment::Impl
         if (debugger)
         {
             debugger->install();
+
+            // The executor-side half of the debugger surface. It lives on the
+            // same `xdebug` table the debugger just created, because from a
+            // script's point of view there is one debugger API, not two.
+            lua_getglobal(globalState, "xdebug");
+            if (lua_istable(globalState, -1))
+            {
+                const int table = lua_gettop(globalState);
+                const auto set = [&](const char* name, lua_CFunction function) {
+                    pushClosure(globalState, function, name);
+                    lua_setfield(globalState, table, name);
+                };
+                set("hookfunc", &lHookFunctionConcealed);
+                set("restorefunc", &lRestoreFunction);
+                set("ishooked", &lIsHooked);
+                set("isdbghooked", &lIsDebuggerHooked);
+                set("lock", &lLock);
+                set("unlock", &lUnlock);
+                set("islocked", &lIsLocked);
+            }
+            lua_pop(globalState, 1);
+
             installBufferWatchers();
             if (stepFromStart)
                 debugger->enableSteppingNow();
         }
 
         setFunction("debug.getlocal", &lDebugGetLocal);
+        setFunction("debug.setlocal", &lDebugSetLocal);
+        setFunction("debug.addressof", &lAddressOf);
+        setFunction("debug.getaddress", &lAddressOf);
+        setFunction("getaddress", &lAddressOf);
         setFunction("debug.getlocals", &lDebugGetLocals);
         setFunction("debug.gethook", &lDebugGetHook);
         setFunction("debug.sethook", &lDebugSetHook, true);
@@ -808,9 +1248,6 @@ struct ExecutorEnvironment::Impl
         setFunction("getgc", &lGetGc);
         setFunction("getloadedmodules", &lGetLoadedModules);
         setFunction("getrunningscripts", &lGetScripts);
-        setFunction("getscriptbytecode", &lGetScriptBytecode);
-        setFunction("dumpstring", &lGetScriptBytecode);
-        setFunction("getscripthash", &lGetScriptHash);
         setFunction("getscripts", &lGetScripts);
         setFunction("getsenv", &lGetScriptEnvironment);
         setFunction("getthreadidentity", &lGetThreadIdentity);
@@ -826,6 +1263,10 @@ struct ExecutorEnvironment::Impl
         setFunction("setrenderproperty", &lSetRenderProperty);
         setFunction("cleardrawcache", &lNoop);
         installWebSocket();
+
+        // Last: everything the executor adds has to be registered before the
+        // environment can be partitioned into its two halves.
+        splitEnvironment(baseNames);
     }
 
     void installDrawing()
@@ -1012,7 +1453,170 @@ struct ExecutorEnvironment::Impl
             luaC_objbarrier(state, target, target->l.p);
         }
 
+        // Keep the original so restorefunction can put it back, and note who
+        // installed the hook. `concealHook` is set by xdebug.hookfunc.
+        {
+            HookRecord record;
+            lua_pushvalue(state, refIndex);
+            record.originalRef = lua_ref(state, -1);
+            lua_pop(state, 1);
+            record.byDebugger = atDebuggerLevel();
+            record.concealed = self->concealHook;
+            self->hookRecords[lua_topointer(state, 1)] = record;
+        }
+
         lua_pushvalue(state, refIndex);
+        return 1;
+    }
+
+    // xdebug.hookfunc: hookfunction, but the hook is hidden from every debug
+    // query that asks about the function -- getproto, getconstant, getupvalue,
+    // getlocal and their plural forms all answer for the original.
+    static int lHookFunctionConcealed(lua_State* state)
+    {
+        Impl* self = owner(state);
+        if (!self)
+            return 0;
+        self->concealHook = true;
+        const int results = lHookFunction(state);
+        self->concealHook = false;
+        return results;
+    }
+
+    // restorefunction(f) -- put a hooked function back. Always returns nil, so
+    // a caller learns nothing from the return value about whether a hook was
+    // there; xdebug.ishooked answers that question deliberately.
+    static int lRestoreFunction(lua_State* state)
+    {
+        Impl* self = owner(state);
+        if (!self || !lua_isfunction(state, 1))
+        {
+            lua_pushnil(state);
+            return 1;
+        }
+
+        const void* key = lua_topointer(state, 1);
+        const auto found = self->hookRecords.find(key);
+        if (found == self->hookRecords.end())
+        {
+            lua_pushnil(state);
+            return 1;
+        }
+
+        // A hook installed from the debugger is the debugger's to undo. A script
+        // calling this on one does nothing at all, and cannot tell that from
+        // having restored something.
+        if (found->second.byDebugger && !atDebuggerLevel())
+        {
+            lua_pushnil(state);
+            return 1;
+        }
+
+        Closure* target = const_cast<Closure*>(
+            static_cast<const Closure*>(lua_topointer(state, 1)));
+        lua_getref(state, found->second.originalRef);
+        const Closure* original =
+            static_cast<const Closure*>(lua_topointer(state, -1));
+
+        if (target && original && target->isC == original->isC)
+        {
+            if (target->isC)
+            {
+                target->c.f = original->c.f;
+                target->c.cont = original->c.cont;
+            }
+            else
+            {
+                target->l.p = original->l.p;
+                luaC_objbarrier(state, target, target->l.p);
+            }
+            // Hooking a Lua closure nils its upvalues, so they come back too.
+            const int shared = target->nupvalues < original->nupvalues
+                ? target->nupvalues
+                : original->nupvalues;
+            for (int index = 0; index < shared; ++index)
+            {
+                // setobj expands to a block, so each arm needs braces of its own.
+                if (target->isC)
+                {
+                    const TValue* source = &original->c.upvals[index];
+                    setobj(state, &target->c.upvals[index], source);
+                }
+                else
+                {
+                    const TValue* source = &original->l.uprefs[index];
+                    setobj(state, &target->l.uprefs[index], source);
+                }
+            }
+            luaC_barrierfast(state, target);
+        }
+        lua_pop(state, 1);
+
+        lua_unref(state, found->second.originalRef);
+        self->hookRecords.erase(found);
+
+        // Forget it as a hook closure too, so a stack walk stops hiding it.
+        lua_getfield(state, LUA_REGISTRYINDEX, kHookTableKey);
+        lua_pushvalue(state, 1);
+        lua_pushnil(state);
+        lua_settable(state, -3);
+        lua_pop(state, 1);
+
+        lua_pushnil(state);
+        return 1;
+    }
+
+    static int lIsHooked(lua_State* state)
+    {
+        Impl* self = owner(state);
+        lua_pushboolean(state, self && self->hookRecordFor(state, 1) != nullptr);
+        return 1;
+    }
+
+    // xdebug.lock/unlock/islocked. Debugger sessions are per thread and every
+    // thread here is a coroutine on one OS thread, so this orders turns between
+    // them rather than guarding memory from concurrent access.
+    static int lLock(lua_State* state)
+    {
+        Impl* self = owner(state);
+        if (!self)
+            return 0;
+        // Re-locking from the owning thread is not an error; releasing once is
+        // enough, because there is no recursion count to unwind.
+        self->lockOwner = state;
+        lua_pushboolean(state, 1);
+        return 1;
+    }
+
+    static int lUnlock(lua_State* state)
+    {
+        Impl* self = owner(state);
+        if (!self)
+            return 0;
+        // Only the holder may release it, or one thread could free another's
+        // turn and the ordering the lock exists for would not hold.
+        const bool released = self->lockOwner == state;
+        if (released)
+            self->lockOwner = nullptr;
+        lua_pushboolean(state, released);
+        return 1;
+    }
+
+    static int lIsLocked(lua_State* state)
+    {
+        Impl* self = owner(state);
+        // "Locked" means held by somebody else: a thread asking whether it may
+        // proceed does not want its own lock reported back at it.
+        lua_pushboolean(state,
+            self && self->lockOwner != nullptr && self->lockOwner != state);
+        return 1;
+    }
+
+    static int lIsDebuggerHooked(lua_State* state)
+    {
+        Impl* self = owner(state);
+        const HookRecord* record = self ? self->hookRecordFor(state, 1) : nullptr;
+        lua_pushboolean(state, record && record->byDebugger);
         return 1;
     }
 
@@ -1106,7 +1710,7 @@ struct ExecutorEnvironment::Impl
 
     static int lGetRenv(lua_State* state)
     {
-        lua_getref(state, owner(state)->robloxEnvironmentRef);
+        lua_getref(state, owner(state)->renvRef);
         return 1;
     }
 
@@ -1203,7 +1807,10 @@ struct ExecutorEnvironment::Impl
 
     static int lDebugGetConstant(lua_State* state)
     {
-        Proto* proto = luaProto(state, 1);
+        Impl* self = owner(state);
+        // xdebug.hookfunc hides its hook from every query that asks
+        // about the function, so this answers for the original.
+        Proto* proto = luaProto(state, self ? self->resolveConcealed(state, 1) : 1);
         const int index = luaL_checkinteger(state, 2);
         if (!proto || index <= 0 || index > proto->sizek)
         {
@@ -1216,15 +1823,25 @@ struct ExecutorEnvironment::Impl
 
     static int lDebugGetConstants(lua_State* state)
     {
-        Proto* proto = luaProto(state, 1);
+        Impl* self = owner(state);
+        // xdebug.hookfunc hides its hook from every query that asks
+        // about the function, so this answers for the original.
+        Proto* proto = luaProto(state, self ? self->resolveConcealed(state, 1) : 1);
         lua_createtable(state, proto ? proto->sizek : 0, 0);
         if (!proto)
+        {
+            lua_pushinteger(state, 0);
+            lua_setfield(state, -2, "n");
             return 1;
+        }
         for (int index = 0; index < proto->sizek; ++index)
         {
             pushTValue(state, &proto->k[index]);
             lua_rawseti(state, -2, index + 1);
         }
+        // A constant table can hold nil, with the same truncation effect.
+        lua_pushinteger(state, proto->sizek);
+        lua_setfield(state, -2, "n");
         return 1;
     }
 
@@ -1274,7 +1891,8 @@ struct ExecutorEnvironment::Impl
 
     static int lDebugGetProto(lua_State* state)
     {
-        Proto* parent = luaProto(state, 1);
+        Impl* self = owner(state);
+        Proto* parent = luaProto(state, self ? self->resolveConcealed(state, 1) : 1);
         const int index = luaL_checkinteger(state, 2);
         Proto* child = parent && index > 0 && index <= parent->sizep ? parent->p[index - 1] : nullptr;
         if (lua_toboolean(state, 3))
@@ -1293,15 +1911,22 @@ struct ExecutorEnvironment::Impl
 
     static int lDebugGetProtos(lua_State* state)
     {
-        Proto* parent = luaProto(state, 1);
+        Impl* self = owner(state);
+        Proto* parent = luaProto(state, self ? self->resolveConcealed(state, 1) : 1);
         lua_createtable(state, parent ? parent->sizep : 0, 0);
         if (!parent)
+        {
+            lua_pushinteger(state, 0);
+            lua_setfield(state, -2, "n");
             return 1;
+        }
         for (int index = 0; index < parent->sizep; ++index)
         {
             pushProtoClosure(state, parent->p[index]);
             lua_rawseti(state, -2, index + 1);
         }
+        lua_pushinteger(state, parent->sizep);
+        lua_setfield(state, -2, "n");
         return 1;
     }
 
@@ -1316,16 +1941,95 @@ struct ExecutorEnvironment::Impl
         return ci;
     }
 
+    // Anywhere a level selects a frame, a function may be given instead: the
+    // caller usually knows which function it means and not how deep the stack
+    // happens to be. The innermost live frame running that function wins, so a
+    // recursive function resolves to its current invocation.
+    //
+    // Returns -1 when the function is not on the stack.
+    static int levelArgument(lua_State* state, int index)
+    {
+        if (lua_isfunction(state, index))
+        {
+            const void* target = lua_topointer(state, index);
+            for (int level = 0;; ++level)
+            {
+                CallInfo* ci = frameAt(state, level);
+                if (!ci)
+                    return -1;
+                if (ttisfunction(ci->func) && static_cast<const void*>(clvalue(ci->func)) == target)
+                    return level;
+            }
+        }
+        return static_cast<int>(luaL_checkinteger(state, index));
+    }
+
+    // A function that is not running has no frame, so it has no live values --
+    // but its prototype still carries the names it declares. Reporting those
+    // with `live = false` is far more useful than refusing the call, which is
+    // what `debug.getlocals(f)` after `f()` has returned would otherwise do.
+    static int pushDeclaredLocals(lua_State* state, int functionIndex)
+    {
+        Impl* self = owner(state);
+        if (self)
+            functionIndex = self->resolveConcealed(state, functionIndex);
+        Proto* proto = luaProto(state, functionIndex);
+        lua_createtable(state, proto ? proto->sizelocvars : 0, 0);
+        if (!proto)
+            return 1;
+        int written = 0;
+        for (int index = 0; index < proto->sizelocvars; ++index)
+        {
+            const LocVar& variable = proto->locvars[index];
+            if (!variable.varname)
+                continue;
+            lua_createtable(state, 0, 4);
+            lua_pushinteger(state, ++written);
+            lua_setfield(state, -2, "index");
+            lua_pushlstring(state, getstr(variable.varname), variable.varname->len);
+            lua_setfield(state, -2, "name");
+            // `value` is deliberately absent: there is no frame to read one from.
+            lua_pushboolean(state, 0);
+            lua_setfield(state, -2, "live");
+            lua_pushinteger(state, variable.reg);
+            lua_setfield(state, -2, "register");
+            lua_rawseti(state, -2, written);
+        }
+        return 1;
+    }
+
+    // The name a prototype declares for its `index`-th local, or nullptr.
+    static const LocVar* declaredLocal(lua_State* state, int functionIndex, int index)
+    {
+        Impl* self = owner(state);
+        if (self)
+            functionIndex = self->resolveConcealed(state, functionIndex);
+        Proto* proto = luaProto(state, functionIndex);
+        if (!proto || index <= 0)
+            return nullptr;
+        int seen = 0;
+        for (int slot = 0; slot < proto->sizelocvars; ++slot)
+        {
+            if (!proto->locvars[slot].varname)
+                continue;
+            if (++seen == index)
+                return &proto->locvars[slot];
+        }
+        return nullptr;
+    }
+
     // debug.getstack reads *register slots*, not named locals. The previous
     // implementation went through `lua_getlocal`, which only answers for locals
     // the compiler kept debug names for, so `debug.getstack(1, 1)` came back nil
     // where UNC expects the value sitting in the first slot.
     static int lDebugGetStack(lua_State* state)
     {
-        const int level = luaL_checkinteger(state, 1);
-        CallInfo* ci = frameAt(state, level);
+        const int level = levelArgument(state, 1);
+        CallInfo* ci = level < 0 ? nullptr : frameAt(state, level);
         if (!ci)
-            return raiseLuaError(state, "debug.getstack level is out of range");
+            return raiseLuaError(state, lua_isfunction(state, 1)
+                ? "debug.getstack function is not on the call stack"
+                : "debug.getstack level is out of range");
         const int count = static_cast<int>(ci->top - ci->base);
 
         if (!lua_isnoneornil(state, 2))
@@ -1347,6 +2051,10 @@ struct ExecutorEnvironment::Impl
             state->top++;
             lua_rawseti(state, -2, index + 1);
         }
+        // A register holding nil leaves a hole the length operator cannot see
+        // past, so the count is reported rather than left to be inferred.
+        lua_pushinteger(state, count);
+        lua_setfield(state, -2, "n");
         return 1;
     }
 
@@ -1355,7 +2063,9 @@ struct ExecutorEnvironment::Impl
         if (!lua_isfunction(state, 1))
             return raiseLuaError(state, "debug.getupvalue expects a function");
         const int index = luaL_checkinteger(state, 2);
-        if (!lua_getupvalue(state, 1, index))
+        Impl* self = owner(state);
+        const int target = self ? self->resolveConcealed(state, 1) : 1;
+        if (!lua_getupvalue(state, target, index))
             lua_pushnil(state);
         return 1;
     }
@@ -1364,13 +2074,21 @@ struct ExecutorEnvironment::Impl
     {
         if (!lua_isfunction(state, 1))
             return raiseLuaError(state, "debug.getupvalues expects a function");
+        Impl* self = owner(state);
+        const int target = self ? self->resolveConcealed(state, 1) : 1;
         lua_newtable(state);
+        int count = 0;
         for (int index = 1; index <= 255; ++index)
         {
-            if (!lua_getupvalue(state, 1, index))
+            if (!lua_getupvalue(state, target, index))
                 break;
             lua_rawseti(state, -2, index);
+            count = index;
         }
+        // An upvalue holding nil left a hole, so a function with two upvalues
+        // whose second is nil read as having one.
+        lua_pushinteger(state, count);
+        lua_setfield(state, -2, "n");
         return 1;
     }
 
@@ -1380,11 +2098,24 @@ struct ExecutorEnvironment::Impl
     // for locals the compiler kept a debug name for -- the Lua 5.1 contract.
     static int lDebugGetLocal(lua_State* state)
     {
-        const int level = luaL_checkinteger(state, 1);
+        const int level = levelArgument(state, 1);
         const int index = luaL_checkinteger(state, 2);
         if (index <= 0)
             return raiseLuaError(state, "debug.getlocal index must be positive");
-        if (!frameAt(state, level))
+        if (level < 0 && lua_isfunction(state, 1))
+        {
+            // Not running: the declared name is known, the value is not.
+            const LocVar* declared = declaredLocal(state, 1, index);
+            if (!declared)
+            {
+                lua_pushnil(state);
+                return 1;
+            }
+            lua_pushlstring(state, getstr(declared->varname), declared->varname->len);
+            lua_pushnil(state);
+            return 2;
+        }
+        if (level < 0 || !frameAt(state, level))
             return raiseLuaError(state, "debug.getlocal level is out of range");
 
         const char* name = lua_getlocal(state, level, index);
@@ -1405,10 +2136,28 @@ struct ExecutorEnvironment::Impl
     // map would silently drop every shadowed binding.
     static int lDebugGetLocals(lua_State* state)
     {
-        const int level = luaL_checkinteger(state, 1);
-        if (!frameAt(state, level))
+        const int level = levelArgument(state, 1);
+        if (level < 0 && lua_isfunction(state, 1))
+        {
+            // Not running, so it has no values. The declared names are still
+            // readable one at a time through debug.getlocal. `n` is present and
+            // zero so a caller never has to special-case this shape.
+            lua_newtable(state);
+            lua_pushinteger(state, 0);
+            lua_setfield(state, -2, "n");
+            return 1;
+        }
+        if (level < 0 || !frameAt(state, level))
             return raiseLuaError(state, "debug.getlocals level is out of range");
 
+        // A plain table of the values, like every other plural getter here --
+        // getupvalues, getconstants, getprotos and getstack all hand back the
+        // things themselves. Returning wrappers instead meant anything driving a
+        // call with a frame's locals had to unpick them first.
+        //
+        // Each value is also stored under its name, so a caller can reach one
+        // without counting slots. Positional entries keep every binding even
+        // when two locals share a name; the named key holds the innermost.
         lua_newtable(state);
         int written = 0;
         for (int index = 1; index <= 255; ++index)
@@ -1416,17 +2165,76 @@ struct ExecutorEnvironment::Impl
             const char* name = lua_getlocal(state, level, index);
             if (!name)
                 break;
-            // Stack: locals table, value
-            lua_createtable(state, 0, 3);
-            lua_pushinteger(state, index);
-            lua_setfield(state, -2, "index");
-            lua_pushstring(state, name);
-            lua_setfield(state, -2, "name");
-            lua_pushvalue(state, -2); // the value
-            lua_setfield(state, -2, "value");
-            lua_remove(state, -2); // drop the loose value
-            lua_rawseti(state, -2, ++written);
+            lua_pushvalue(state, -1);
+            lua_rawseti(state, -3, ++written);
+            lua_setfield(state, -2, name);
         }
+        // Locals can legitimately hold nil, which leaves a hole the length
+        // operator cannot see past, so the count is reported explicitly.
+        lua_pushinteger(state, written);
+        lua_setfield(state, -2, "n");
+        return 1;
+    }
+
+    // debug.setlocal(level or function, index, value) -> name
+    //
+    // The write counterpart of debug.getlocal. Returns the name of the local it
+    // wrote, or nil when there is no such local -- the Lua 5.1 contract. Unlike
+    // debug.setstack, which addresses a raw register slot, this only reaches
+    // locals the compiler kept a name for, and only while they are in scope at
+    // the frame's current pc.
+    static int lDebugSetLocal(lua_State* state)
+    {
+        const int level = levelArgument(state, 1);
+        const int index = luaL_checkinteger(state, 2);
+        luaL_checkany(state, 3);
+        if (index <= 0)
+            return raiseLuaError(state, "debug.setlocal index must be positive");
+
+        if (level < 0 && lua_isfunction(state, 1))
+        {
+            // The function is not running. Its declared names are readable --
+            // debug.getlocal answers for them -- but there is no frame to store
+            // a value in, so there is nothing to write.
+            lua_pushnil(state);
+            return 1;
+        }
+        if (level < 0 || !frameAt(state, level))
+            return raiseLuaError(state, "debug.setlocal level is out of range");
+
+        lua_pushvalue(state, 3);
+        // lua_setlocal pops the value it stores.
+        const char* name = lua_setlocal(state, level, index);
+        if (!name)
+        {
+            lua_pushnil(state);
+            return 1;
+        }
+        lua_pushstring(state, name);
+        return 1;
+    }
+
+    // debug.addressof(value) -> "0x..." for anything reference-shaped, nil for a
+    // plain scalar.
+    //
+    // The point is identity across time: two tables sampled at different moments
+    // cannot otherwise be told apart without comparing contents, which is
+    // guesswork. The format matches the addresses the capture artefacts write --
+    // samples.jsonl, frames-N.json, heap.jsonl -- so a value seen from Lua joins
+    // directly against them.
+    static int lAddressOf(lua_State* state)
+    {
+        luaL_checkany(state, 1);
+        const void* pointer = lua_topointer(state, 1);
+        if (!pointer)
+        {
+            // Numbers, booleans and nil have no identity to report.
+            lua_pushnil(state);
+            return 1;
+        }
+        char address[32];
+        std::snprintf(address, sizeof(address), "%p", pointer);
+        lua_pushstring(state, address);
         return 1;
     }
 
@@ -1629,7 +2437,10 @@ struct ExecutorEnvironment::Impl
 
     static int lDebugSetConstant(lua_State* state)
     {
-        Proto* proto = luaProto(state, 1);
+        Impl* self = owner(state);
+        // xdebug.hookfunc hides its hook from every query that asks
+        // about the function, so this answers for the original.
+        Proto* proto = luaProto(state, self ? self->resolveConcealed(state, 1) : 1);
         const int index = luaL_checkinteger(state, 2);
         if (!proto || index <= 0 || index > proto->sizek)
             return raiseLuaError(state, "constant index is out of range");
@@ -1641,12 +2452,14 @@ struct ExecutorEnvironment::Impl
 
     static int lDebugSetStack(lua_State* state)
     {
-        const int level = luaL_checkinteger(state, 1);
+        const int level = levelArgument(state, 1);
         const int index = luaL_checkinteger(state, 2);
         luaL_checkany(state, 3);
-        CallInfo* ci = frameAt(state, level);
+        CallInfo* ci = level < 0 ? nullptr : frameAt(state, level);
         if (!ci)
-            return raiseLuaError(state, "debug.setstack level is out of range");
+            return raiseLuaError(state, lua_isfunction(state, 1)
+                ? "debug.setstack function is not on the call stack"
+                : "debug.setstack level is out of range");
         const int count = static_cast<int>(ci->top - ci->base);
         if (index <= 0 || index > count)
             return raiseLuaError(state, "debug.setstack index is out of range");
@@ -1669,6 +2482,20 @@ struct ExecutorEnvironment::Impl
 
     static int lReadFile(lua_State* state)
     {
+        if (debuggerInCallback())
+        {
+            const auto real = workspaceFile(state, 1);
+            if (!real)
+                return raiseLuaError(state, "readfile path must stay inside the workspace folder");
+            std::ifstream in(*real, std::ios::binary);
+            if (!in)
+                return raiseLuaError(state, "file does not exist");
+            std::ostringstream contents;
+            contents << in.rdbuf();
+            const std::string bytes = contents.str();
+            lua_pushlstring(state, bytes.data(), bytes.size());
+            return 1;
+        }
         Impl* self = owner(state);
         const auto path = virtualPath(state, 1);
         if (!path || !self->files.contains(*path))
@@ -1690,6 +2517,17 @@ struct ExecutorEnvironment::Impl
 
     static int lWriteFile(lua_State* state)
     {
+        if (debuggerInCallback())
+        {
+            const auto real = workspaceFile(state, 1);
+            if (!real)
+                return raiseLuaError(state, "writefile path must stay inside the workspace folder");
+            std::size_t size = 0;
+            const char* bytes = luaL_checklstring(state, 2, &size);
+            if (!workspaceWrite(*real, std::string_view(bytes, size), false))
+                return raiseLuaError(state, "writefile could not write the file");
+            return 0;
+        }
         Impl* self = owner(state);
         const auto path = virtualPath(state, 1);
         if (!path)
@@ -1706,6 +2544,17 @@ struct ExecutorEnvironment::Impl
 
     static int lAppendFile(lua_State* state)
     {
+        if (debuggerInCallback())
+        {
+            const auto real = workspaceFile(state, 1);
+            if (!real)
+                return raiseLuaError(state, "appendfile path must stay inside the workspace folder");
+            std::size_t size = 0;
+            const char* bytes = luaL_checklstring(state, 2, &size);
+            if (!workspaceWrite(*real, std::string_view(bytes, size), true))
+                return raiseLuaError(state, "appendfile could not write the file");
+            return 0;
+        }
         Impl* self = owner(state);
         const auto path = virtualPath(state, 1);
         if (!path)
@@ -1723,6 +2572,15 @@ struct ExecutorEnvironment::Impl
 
     static int lMakeFolder(lua_State* state)
     {
+        if (debuggerInCallback())
+        {
+            const auto real = workspaceFile(state, 1);
+            if (!real)
+                return raiseLuaError(state, "makefolder path must stay inside the workspace folder");
+            std::error_code error;
+            std::filesystem::create_directories(*real, error);
+            return 0;
+        }
         Impl* self = owner(state);
         const auto path = virtualPath(state, 1);
         if (!path)
@@ -1734,6 +2592,14 @@ struct ExecutorEnvironment::Impl
 
     static int lIsFile(lua_State* state)
     {
+        if (debuggerInCallback())
+        {
+            const auto real = workspaceFile(state, 1);
+            std::error_code error;
+            lua_pushboolean(state,
+                real && std::filesystem::is_regular_file(*real, error) ? 1 : 0);
+            return 1;
+        }
         const auto path = virtualPath(state, 1);
         lua_pushboolean(state, path && owner(state)->files.contains(*path));
         return 1;
@@ -1741,6 +2607,14 @@ struct ExecutorEnvironment::Impl
 
     static int lIsFolder(lua_State* state)
     {
+        if (debuggerInCallback())
+        {
+            const auto real = workspaceFile(state, 1);
+            std::error_code error;
+            lua_pushboolean(state,
+                real && std::filesystem::is_directory(*real, error) ? 1 : 0);
+            return 1;
+        }
         const auto path = virtualPath(state, 1);
         lua_pushboolean(state, path && owner(state)->folders.contains(*path));
         return 1;
@@ -1748,6 +2622,14 @@ struct ExecutorEnvironment::Impl
 
     static int lDeleteFile(lua_State* state)
     {
+        if (debuggerInCallback())
+        {
+            const auto real = workspaceFile(state, 1);
+            std::error_code error;
+            if (real)
+                std::filesystem::remove(*real, error);
+            return 0;
+        }
         const auto path = virtualPath(state, 1);
         if (path) owner(state)->files.erase(*path);
         return 0;
@@ -1755,6 +2637,14 @@ struct ExecutorEnvironment::Impl
 
     static int lDeleteFolder(lua_State* state)
     {
+        if (debuggerInCallback())
+        {
+            const auto real = workspaceFile(state, 1);
+            std::error_code error;
+            if (real)
+                std::filesystem::remove_all(*real, error);
+            return 0;
+        }
         Impl* self = owner(state);
         const auto path = virtualPath(state, 1);
         if (!path) return 0;
@@ -1769,6 +2659,23 @@ struct ExecutorEnvironment::Impl
 
     static int lListFiles(lua_State* state)
     {
+        if (debuggerInCallback())
+        {
+            const auto real = workspaceFile(state, 1);
+            lua_newtable(state);
+            if (!real)
+                return 1;
+            std::error_code error;
+            int written = 0;
+            for (std::filesystem::directory_iterator it(*real, error), end;
+                 !error && it != end; it.increment(error))
+            {
+                const std::string name = it->path().lexically_relative(kWorkspaceRoot).string();
+                lua_pushlstring(state, name.data(), name.size());
+                lua_rawseti(state, -2, ++written);
+            }
+            return 1;
+        }
         Impl* self = owner(state);
         const auto path = virtualPath(state, 1);
         lua_newtable(state);
@@ -2120,65 +3027,9 @@ struct ExecutorEnvironment::Impl
         return 1;
     }
 
-    static bool pushScriptSource(lua_State* state, int index)
-    {
-        lua_getfield(state, index, "Source");
-        return lua_isstring(state, -1);
-    }
 
-    static void logScriptAccess(const char* what)
-    {
-        static const char* path = std::getenv("CUSTOM_LUAU_LOG_SCRIPTACCESS");
-        if (!path) return;
-        std::FILE* f = std::fopen(path, "ab");
-        if (f) { std::fwrite(what, 1, std::strlen(what), f); std::fputc(10, f); std::fclose(f); }
-    }
 
-    static int lGetScriptBytecode(lua_State* state)
-    {
-        logScriptAccess("getscriptbytecode");
-        Impl* self = owner(state);
-        if (!pushScriptSource(state, 1))
-        {
-            lua_pop(state, 1);
-            lua_pushliteral(state, "");
-            return 1;
-        }
-        std::size_t length = 0;
-        const char* source = lua_tolstring(state, -1, &length);
-        std::string bytecode;
-        try
-        {
-            bytecode = self->compile(std::string_view(source, length));
-        }
-        catch (...)
-        {
-            bytecode.clear();
-        }
-        lua_pop(state, 1);
-        lua_pushlstring(state, bytecode.data(), bytecode.size());
-        return 1;
-    }
 
-    static int lGetScriptHash(lua_State* state)
-    {
-        logScriptAccess("getscripthash");
-        if (!pushScriptSource(state, 1))
-        {
-            lua_pop(state, 1);
-            lua_pushliteral(state, "0000000000000000");
-            return 1;
-        }
-        std::size_t length = 0;
-        const char* source = lua_tolstring(state, -1, &length);
-        const std::uint64_t hash = stableHash(std::string_view(source, length));
-        lua_pop(state, 1);
-        std::ostringstream text;
-        text << std::hex << std::setw(16) << std::setfill('0') << hash;
-        const std::string value = text.str();
-        lua_pushlstring(state, value.data(), value.size());
-        return 1;
-    }
 
     static int lGetScriptEnvironment(lua_State* state)
     {
@@ -2272,10 +3123,14 @@ ExecutorEnvironment::ExecutorEnvironment(
     CompileCallback compile,
     bool unsafe,
     bool stepFromStart,
-    std::string debuggerScript)
+    std::string debuggerScript,
+    bool sandbox,
+    bool exposeToGuest)
     : impl_(std::make_unique<Impl>(globalState, compile, unsafe, stepFromStart))
 {
     impl_->debugger = std::make_unique<Debugger>(globalState, std::move(compile));
+    impl_->sandbox = sandbox;
+    impl_->exposeToGuest = exposeToGuest;
     if (!debuggerScript.empty())
         impl_->debugger->setInitialCallbackPath(std::move(debuggerScript));
 }
@@ -2285,5 +3140,15 @@ ExecutorEnvironment::~ExecutorEnvironment() = default;
 void ExecutorEnvironment::install()
 {
     impl_->install();
+}
+
+void ExecutorEnvironment::pushExecutorGlobals(lua_State* state)
+{
+    impl_->pushExecutorGlobals(state);
+}
+
+void ExecutorEnvironment::publishToRenv(const char* name, int reference)
+{
+    impl_->publishToRenv(name, reference);
 }
 } // namespace roblox

@@ -28,6 +28,23 @@ if context.frames[1] ~= nil and context.frames[1].line == context.line then
     print("FRAME-ALIGNED " .. context.kind)
 end
 
+-- A function that already returned has no frame, so `context.getlocals` falls
+-- back to the locals its prototype declares -- and must agree with the answer
+-- `debug.getlocals` gives for the same function.
+-- A function that already returned has no frame. context.getlocals still
+-- reports the locals its prototype declares -- names, with no values -- while
+-- debug.getlocals reports the values themselves and so has none to give.
+local returned = context.globals.returnedFunction
+if returned ~= nil then
+    local viaContext = context.getlocals(returned)
+    local viaDebug = debug.getlocals(returned)
+    if #viaContext == 1 and viaContext[1].name == "ghost"
+        and viaContext[1].live == false and viaContext[1].value == nil
+        and viaDebug.n == 0 then
+        print("DECLARED-LOCALS-AGREE")
+    end
+end
+
 -- Writing through context reaches the interrupted thread.
 if context.kind == "variable" and context.value == 3 then
     for _, record in context.locals do

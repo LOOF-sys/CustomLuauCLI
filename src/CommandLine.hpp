@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CompileSettings.hpp"
 #include "LuaVmDevirtualizer.hpp"
 #include "VmCapture.hpp"
 
@@ -60,10 +61,7 @@ struct CommandLineOptions
     std::string robloxScriptParent;
     std::vector<DatamodelMount> datamodelMounts;
 
-    int optimizationLevel = 1;
-    int debugLevel = 1;
-    bool optimizationLevelExplicit = false;
-    bool debugLevelExplicit = false;
+    CompileSettings compile;
 
     SymbolizeTupleOptions symbolization;
     DevirtualizationOptions devirtualization;

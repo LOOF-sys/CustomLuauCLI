@@ -2,6 +2,14 @@
 -- Target for the debugger regression test: one of every watch kind, plus the
 -- two write-through paths the callback exercises.
 
+-- A function that runs and returns before any stop happens. The callback
+-- inspects it to prove the declared-locals fallback works from `context` too.
+function returnedFunction()
+    local ghost = "gone"
+    return ghost
+end
+returnedFunction()
+
 -- Table writes and reads.
 local config = { mode = "safe" }
 xdebug.watch{ kind = "table", name = "config", access = "both" }
@@ -47,8 +55,11 @@ part.Name = "Renamed"
 assert(part.Name == "Renamed", "instance write did not land")
 xdebug.clear()
 
--- An execution breakpoint on a known line.
-xdebug.breakpoint{ line = 53 }
+-- An execution breakpoint. The line is derived rather than written down: a
+-- hard-coded number silently points at a different statement the moment anything
+-- above it moves, and the test would keep passing while checking the wrong line.
+local breakpointLine = debug.info(1, "l") + 3
+xdebug.breakpoint{ line = breakpointLine }
 local reached = true
 assert(reached, "unreachable")
 xdebug.clear()

@@ -92,7 +92,7 @@ public:
 
     // Drive frames until no work remains or `cancelled` returns true. `onFrame`
     // receives the real delta for each frame and is where per-frame RunService
-    // signals are raised and the renderer is pumped.
+    // signals are raised.
     void drain(const std::function<void(double)>& onFrame,
         const std::function<bool()>& cancelled = {});
 

@@ -24,13 +24,28 @@ public:
         CompileCallback compile,
         bool unsafe = false,
         bool stepFromStart = false,
-        std::string debuggerScript = {});
+        std::string debuggerScript = {},
+        bool sandbox = true,
+        // False under --roblox --debugger: the executor surface is built
+        // for the debugger's own environment only, and the guest keeps a
+        // pure Roblox environment.
+        bool exposeToGuest = true);
     ~ExecutorEnvironment();
 
     ExecutorEnvironment(const ExecutorEnvironment&) = delete;
     ExecutorEnvironment& operator=(const ExecutorEnvironment&) = delete;
 
     void install();
+
+    // Put a value held by a registry reference into the getrenv() half under
+    // `name`. _G and shared are built lazily per thread -- deliberately, so the
+    // sandbox cannot freeze them -- so they are not present when the
+    // environment is split and have to be published once they exist.
+    // Push the executor's own _G, the table a script sees as the global _G.
+    // Roblox's stays reachable as getrenv()._G.
+    void pushExecutorGlobals(lua_State* state);
+
+    void publishToRenv(const char* name, int reference);
 
 private:
     struct Impl;

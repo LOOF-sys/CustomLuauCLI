@@ -346,6 +346,8 @@ set(CUSTOM_LUAU_SOURCES
     src/LuauAssemblyFormatter.hpp
     src/CommandLine.cpp
     src/CommandLine.hpp
+    src/CompileOptionsView.hpp
+    src/CompileSettings.hpp
     src/LuaVmDevirtualizer.cpp
     src/LuaVmDevirtualizer.hpp
     src/ExecutorEnvironment.cpp
@@ -378,8 +380,6 @@ set(CUSTOM_LUAU_SOURCES
     src/RobloxModel.hpp
     src/RobloxModelLoader.cpp
     src/RobloxModelLoader.hpp
-    src/RobloxRenderer.cpp
-    src/RobloxRenderer.hpp
     src/RobloxScheduler.cpp
     src/RobloxScheduler.hpp
     src/SpillableRecordList.hpp
@@ -404,9 +404,6 @@ target_link_libraries(custom-luau PRIVATE
 
 if(WIN32)
     target_link_libraries(custom-luau PRIVATE
-        d3d11
-        dxgi
-        d3dcompiler
         user32
         gdi32
         # timeBeginPeriod: without 1 ms timer resolution the scheduler's frame
@@ -756,6 +753,33 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
     )
 
     add_test(
+        NAME custom-luau-sampler-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/sampler_target.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/sampler-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sampler_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-env-log-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/env_log_target.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/env-log-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/env_log_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-env-log-fail-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/env_log_fail_target.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/env-log-fail-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/env_log_fail_runtime.cmake"
+    )
+
+    add_test(
         NAME custom-luau-debugger-init-runtime
         COMMAND "${CMAKE_COMMAND}"
             "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
@@ -763,6 +787,16 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_init_target.luau"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-init-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_init_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-hook-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DCALLBACK=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_hook_callback.luau"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_hook_target.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-hook-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_hook_runtime.cmake"
     )
 
     add_test(

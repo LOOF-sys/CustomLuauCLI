@@ -37,11 +37,14 @@ struct EnvironmentConfig
     // Gates the executor debug routines that can leave the VM in an invalid
     // state. See --unsafe.
     bool unsafe = false;
+    // Mirrors --sandbox/--no-sandbox. The executor freezes its environment
+    // tables only when sandboxing is on, so both modes agree under either
+    // setting instead of --no-sandbox telling them apart.
+    bool sandbox = true;
     // Start single-stepping before the script runs; see --debugger.
     bool debugger = false;
     // Luau file run at every debugger stop.
     std::string debuggerScript;
-    bool renderer = true;
     std::string scriptParent = "game.Workspace";
     std::vector<EnvironmentMount> mounts;
 };
@@ -65,17 +68,13 @@ public:
         std::string& error
     );
 
-    [[nodiscard]] bool initializeRenderer(std::string& error);
-    void runRenderer();
-    void pumpRenderer();
-    void requestRendererClose();
 
     // True while any coroutine is queued in the task scheduler -- a task.wait
     // sleeper, a task.delay/defer thread, or a script parked in signal:Wait().
     [[nodiscard]] bool hasScheduledWork() const;
     // Run frames until the scheduler is empty or `cancelled` returns true. Each
     // frame raises the per-frame RunService signals with the real delta and
-    // pumps the renderer when one is open.
+    // raises the per-frame RunService signals.
     void runScheduledWork(const std::function<bool()>& cancelled = {});
     // Threads still parked when the host stops, e.g. a script waiting on an
     // event that cannot arrive offline.

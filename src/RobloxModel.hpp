@@ -134,6 +134,9 @@ public:
     bool setParent(const std::shared_ptr<Instance>& parent, std::string& error);
     void setArchivable(bool value);
     void setProperty(std::string name, Value value);
+    // Drop an instance's own value for a property, so it reads as the class
+    // default again. What Instance:ResetPropertyToDefault does.
+    void clearProperty(std::string_view name);
     void setAttribute(std::string name, Value value);
     void removeAttribute(std::string_view name);
 

@@ -57,11 +57,31 @@ header.
 | Call | Result |
 |---|---|
 | `debug.getlocal(level, index)` | `name, value` for a named local, Lua 5.1 style. Unlike `debug.getstack`, which reads raw register slots, this answers only for locals that kept a debug name. |
-| `debug.getlocals(level)` | Every named local at `level` as `{index = , name = , value = }` records. Records rather than a `name -> value` map because locals shadow each other and a map would drop the shadowed bindings. |
+| `debug.getlocals(level)` | Every local of a frame as a plain table of values plus `n`, each also keyed by name — the same shape `getupvalues`, `getconstants`, `getprotos` and `getstack` return, so a frame's locals can drive a call directly. |
+| `debug.setlocal(level, index, value)` | Write a named local; returns the name written, or `nil` when there is no such local. |
 | `debug.gethook()` | `hook, mask, count`. |
 | `debug.sethook(hook, mask, count)` | Masks `l` (line), `c` (call), `r` (return), plus an instruction `count`. No arguments clears it. |
 | `debug.getregistry()` | The Luau registry table. |
 | `debug.setproto(func, index, replacement)` | **`--unsafe` only.** See below. |
+
+Anywhere a level selects a frame — `debug.getlocal`, `debug.getlocals`,
+`debug.setlocal`, `debug.getstack`, `debug.setstack`, alongside `debug.getinfo`,
+which already did — the function running in that frame can be passed instead,
+resolved to its innermost live invocation:
+
+```lua
+local function target()
+    local alpha = 11
+    print(debug.getlocal(target, 1))   --> alpha  11
+    debug.setstack(target, 1, 77)      -- alpha is now 77
+end
+```
+
+A function that has already returned has no frame, so `debug.getlocals` gives an
+empty table (`n = 0`) — there are no values to give. The names it declares live
+in its prototype and stay readable one at a time through `debug.getlocal`, which
+returns the name with a `nil` value. `debug.getstack` and `debug.setstack` need
+real register slots and so require a live frame outright.
 
 Full reference, including the `sethook` caveat: [docs/DEBUGGER.md](docs/DEBUGGER.md#the-debug-library-additions).
 
@@ -113,6 +133,35 @@ wrong is the caller's responsibility.
 ```powershell
 .\custom-luau.exe --executor --unsafe .\script.luau
 ```
+
+## Native execution sampling
+
+`--capture-sample N` snapshots the running program every `N` interrupts, writing
+the pc, stack depth, registers and active local names of each sampled frame to
+`samples.jsonl` — with no Lua callback in the loop:
+
+```powershell
+.\custom-luau.exe --executor --capture-sample 50000 --capture-dir .\work .\sample.lua
+```
+
+Probing an obfuscated build from Lua means hooking whichever primitive that build
+happens to lean on, which changes per build and, for the primitives worth
+hooking, fires tens of millions of times — where the hook cost swamps what is
+being measured. Sampling natively works the same on any build and costs nothing
+on instructions it does not sample.
+
+`debug.addressof(value)` gives the matching object identity from Lua, so a value
+seen in a script joins against the addresses in `samples.jsonl`, `frames-N.json`
+and `heap.jsonl`.
+
+`--env-log [max]` is the call-level counterpart: every call into the
+environment -- `print`, `Instance.new`, `game:GetService`, everything the
+environment exports -- goes to `log.txt` with its call site, arguments,
+results and a running total, alongside every error raised under `pcall`
+or `xpcall`.
+
+See [docs/SAMPLING.md](docs/SAMPLING.md) for the sampler's record format and
+[docs/ENV_LOG.md](docs/ENV_LOG.md) for the environment log.
 
 ## Task scheduler
 
@@ -170,6 +219,8 @@ Examples:
 `--symbolize-pure` remains accepted as a compatibility alias, but help and documentation use `--symbolize`.
 
 Symbolization defaults to compiler `-O0 -g2` when neither level is explicitly supplied. O0 retains branches, constants, and local lifetimes that O1/O2 can legally erase; `-g2` retains the names needed to recover locals and functions. Explicit `-O1`, `-O2`, or `-g0` still override those defaults.
+
+Every other field of `Luau::CompileOptions` has a flag too -- `--coverage`, `--type-info`, `--vector-lib`, `--vector-ctor`, `--vector-type`, `--vector-precision`, `--mutable-globals`, `--userdata-types`, `--disable-builtins` -- defaulting to `-O1 -g1` like Luau and Roblox. See [COMPILATION.md](docs/COMPILATION.md), which also covers what Roblox itself compiles with and why the vector options are a trap here.
 
 The tracer always writes `symbolization-pure.bin`. Its callback records frame/prototype/PC identity, exact instruction and AUX words, and compact markers for calls, returns, frame changes, loop edges, numeric/generic loops, conditionals, closures, tables, and local-lifetime starts. Records use a 1 MiB buffer and stream to disk instead of accumulating one heap object per instruction.
 
@@ -235,7 +286,7 @@ custom-luau --executor [--datamodel file parent]... script.luau
 
 `--reassemble-pure` is the retained legacy dynamic-assembly exporter. `--backtrace` applies only to that mode. See [PURE_REASSEMBLY_FORMAT.md](docs/PURE_REASSEMBLY_FORMAT.md).
 
-The offline Roblox mode supports Instance userdata, a local DataModel, RBXM/RBXMX mounting, common services and datatypes, signals, selected task/executor compatibility helpers, and a Windows DirectX 11 viewer. It is a compatibility sandbox, not a complete Roblox engine. See [ROBLOX_EMULATION.md](docs/ROBLOX_EMULATION.md).
+The offline Roblox mode supports Instance userdata, a local DataModel, RBXM/RBXMX mounting, common services and datatypes, signals, and selected task/executor compatibility helpers. It is a compatibility sandbox, not a complete Roblox engine. See [ROBLOX_EMULATION.md](docs/ROBLOX_EMULATION.md).
 
 ## Tests
 

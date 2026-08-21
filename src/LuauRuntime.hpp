@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CompileSettings.hpp"
 #include "LuauPureSymbolizer.hpp"
 #include "LuauSymbolizer.hpp"
 #include "RobloxEnvironment.hpp"
@@ -23,8 +24,7 @@ struct lua_State;
 struct RuntimeConfig
 {
     bool sandbox = true;
-    int optimizationLevel = 1;
-    int debugLevel = 1;
+    CompileSettings compile;
     std::int64_t maxInterrupts = 0;
     bool cancelOnEscape = false;
     bool symbolize = false;
@@ -81,8 +81,6 @@ public:
     void prepareRepl();
 
     [[nodiscard]] bool hasRobloxEnvironment() const noexcept;
-    [[nodiscard]] bool initializeRobloxRenderer(std::string& error);
-    void runRobloxRenderer();
     [[nodiscard]] const std::vector<std::string>& robloxWarnings() const noexcept;
 
     [[nodiscard]] bool decompiledArtifactAvailable() const noexcept;
@@ -143,6 +141,9 @@ private:
     std::unique_ptr<LuauPureSymbolizer> pureSymbolizer_;
     std::unique_ptr<roblox::Environment> robloxEnvironment_;
     std::unique_ptr<VmCapture> capture_;
+    // A debugstep hook installed before the capture took the slot; chained
+    // from debugStepCallback so --env-log and --debugger coexist.
+    void (*chainedDebugStep_)(lua_State*, lua_Debug*) = nullptr;
     std::vector<std::string> robloxWarnings_;
     std::vector<std::string> decompilerDiagnostics_;
     std::string decompileError_;

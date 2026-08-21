@@ -7,7 +7,6 @@
 #include "ExecutorEnvironment.hpp"
 #include "HttpClient.hpp"
 #include "RobloxModelLoader.hpp"
-#include "RobloxRenderer.hpp"
 #include "RobloxScheduler.hpp"
 
 #include "lua.h"
@@ -57,6 +56,14 @@ constexpr const char* kConnectionMeta = "CustomLuau.Roblox.Connection";
 template<typename... Args>
 [[noreturn]] int raiseLuaError(lua_State* state, const char* format, Args&&... args)
 {
+    // Report before throwing: --env-log wants errors a pcall will swallow, and
+    // once luaL_error unwinds there is nothing left to look at.
+    if (vmCaptureWantsEnvironmentErrors())
+    {
+        char formatted[512];
+        std::snprintf(formatted, sizeof(formatted), format, std::forward<Args>(args)...);
+        vmCaptureNoteEnvironmentError(state, formatted);
+    }
     luaL_error(state, format, std::forward<Args>(args)...);
 }
 
@@ -649,8 +656,11 @@ struct Environment::Impl
     EnvironmentConfig config;
     CompileCallback compile;
     DataModel model;
-    std::unique_ptr<DirectXRenderer> renderer;
     std::unique_ptr<ExecutorEnvironment> executorEnvironment;
+    // --debugger without --executor: the debugger is normally installed by the
+    // executor environment, so a plain --roblox run had no xdebug and no
+    // callback at all -- it just ran the script.
+    std::unique_ptr<Debugger> standaloneDebugger;
     // Owns every coroutine the task library and signal waits create.
     std::unique_ptr<Scheduler> scheduler;
     std::shared_ptr<Instance> script;
@@ -660,6 +670,10 @@ struct Environment::Impl
     std::unordered_map<std::uint64_t, int> moduleCache;
     std::unordered_map<std::string, int> renderStepBindings;
     int sharedRef = LUA_NOREF;
+    // Roblox's _G is a plain table scripts use to pass values between
+    // themselves. Luau's base library instead points _G at the globals table,
+    // so `_G.print` resolved and iterating it walked the whole environment.
+    int userGlobalsRef = LUA_NOREF;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     bool initialized = false;
     lua_State* activeCallbackState = nullptr;
@@ -764,7 +778,6 @@ struct Environment::Impl
     void fireSignal(const std::shared_ptr<Instance>& instance, std::string_view signal,
         const std::function<int(lua_State*)>& pushArguments = {});
     void fireModelEvent(const ModelEvent& event);
-    void fireRendererEvent(const RendererEvent& event);
     void fireFrame(double deltaSeconds);
     void removeConnection(const std::shared_ptr<ConnectionRecord>& connection);
 
@@ -877,6 +890,11 @@ Environment::Impl::~Impl()
     {
         lua_unref(globalState, sharedRef);
         sharedRef = LUA_NOREF;
+    }
+    if (userGlobalsRef != LUA_NOREF)
+    {
+        lua_unref(globalState, userGlobalsRef);
+        userGlobalsRef = LUA_NOREF;
     }
 }
 
@@ -1081,7 +1099,18 @@ void Environment::Impl::registerGlobals()
         pushOwnerClosure(state, &lLoadString, "loadstring"); lua_setglobal(state, "loadstring");
 
         executorEnvironment = std::make_unique<ExecutorEnvironment>(
-            state, compile, config.unsafe, config.debugger, config.debuggerScript);
+            state, compile, config.unsafe, config.debugger, config.debuggerScript,
+            config.sandbox);
+        executorEnvironment->install();
+    }
+    else if (config.debugger)
+    {
+        // The executor surface is built for the debugger's own environment. It
+        // is not exposed to the guest: under --roblox the debugged script keeps a
+        // pure Roblox environment, while a callback still gets the full toolset.
+        executorEnvironment = std::make_unique<ExecutorEnvironment>(
+            state, compile, config.unsafe, config.debugger, config.debuggerScript,
+            config.sandbox, false);
         executorEnvironment->install();
     }
 
@@ -1090,6 +1119,10 @@ void Environment::Impl::registerGlobals()
     // luaL_sandboxthread.  Creating it here would cause luaL_sandbox to mark
     // it readonly along with the base library tables.
     lua_pushnil(state); lua_setglobal(state, "shared");
+    // Same reasoning for _G: built per thread, after luaL_sandboxthread, so the
+    // sandbox does not freeze it. Luau's base library left _G pointing at the
+    // globals table; that is cleared here so the real one is the only one.
+    lua_pushnil(state); lua_setglobal(state, "_G");
 
     setGlobalInstance(state, "game", model.root());
     setGlobalInstance(state, "workspace", model.workspace());
@@ -1098,8 +1131,10 @@ void Environment::Impl::registerGlobals()
 
 void Environment::Impl::installThreadGlobals(lua_State* state)
 {
-    setGlobalInstance(state, "game", model.root());
-    setGlobalInstance(state, "workspace", model.workspace());
+    // What a script sees when it iterates getfenv(). Everything else -- print,
+    // game, workspace, the libraries -- stays reachable through the sandboxed
+    // environment's __index but is deliberately not written here, so iterating
+    // the environment lists what the script owns rather than the whole host.
     if (script)
         setGlobalInstance(state, "script", script);
     else
@@ -1118,6 +1153,33 @@ void Environment::Impl::installThreadGlobals(lua_State* state)
         lua_getref(state, sharedRef);
     }
     lua_setglobal(state, "shared");
+
+    if (userGlobalsRef == LUA_NOREF)
+    {
+        lua_newtable(state);
+        userGlobalsRef = lua_ref(state, -1);
+    }
+    else
+    {
+        lua_getref(state, userGlobalsRef);
+    }
+    // With the executor present the plain _G a script reads is the executor's
+    // own; the Roblox table just built stays reachable as getrenv()._G.
+    if (executorEnvironment)
+    {
+        lua_pop(state, 1);
+        executorEnvironment->pushExecutorGlobals(state);
+    }
+    lua_setglobal(state, "_G");
+
+    // Both tables belong to the Roblox half of the environment, so getrenv()
+    // lists them alongside print and game. They are the same objects the
+    // thread environment just bound, not copies.
+    if (executorEnvironment)
+    {
+        executorEnvironment->publishToRenv("shared", sharedRef);
+        executorEnvironment->publishToRenv("_G", userGlobalsRef);
+    }
 }
 
 void Environment::Impl::pushInstance(lua_State* state, const std::shared_ptr<Instance>& value)
@@ -1303,6 +1365,13 @@ bool Environment::Impl::isKnownMethod(std::string_view name) const
         "GetCore", "SetCoreGuiEnabled", "GetCoreGuiEnabled", "BindAction", "UnbindAction",
         "GetLastInputType", "IsKeyDown", "IsMouseButtonPressed", "CaptureFocus", "ReleaseFocus",
         "TweenPosition", "TweenSize", "TweenSizeAndPosition", "IsLoaded",
+        // Instance members the API dump lists that were not reachable here.
+        // The lowercase forms are Roblox's own deprecated aliases; scripts in
+        // the wild still call them, and without them the call is a nil index.
+        "FindFirstDescendant", "GetActor", "IsPropertyModified",
+        "ResetPropertyToDefault", "QueryDescendants",
+        "children", "clone", "destroy", "findFirstChild", "getChildren",
+        "isDescendantOf", "remove",
         "GetAsync", "PostAsync", "RequestAsync", "HttpGet", "HttpGetAsync",
         "HttpPost", "HttpPostAsync", "Base64Encode", "Base64Decode",
         "ComputeStringHash", "ComputeBufferHash", "CompressBuffer",
@@ -1604,23 +1673,6 @@ void Environment::Impl::fireModelEvent(const ModelEvent& event)
     }
 }
 
-void Environment::Impl::fireRendererEvent(const RendererEvent& event)
-{
-    if (!event.instance)
-        return;
-    if (event.signal == "MouseClick" || event.signal == "RightMouseClick")
-    {
-        fireSignal(event.instance, event.signal, [&](lua_State* state) {
-            pushInstance(state, model.localPlayer());
-            return 1;
-        });
-    }
-    else
-    {
-        fireSignal(event.instance, event.signal);
-    }
-}
-
 void Environment::Impl::fireFrame(double deltaSeconds)
 {
     lua_State* state = globalState;
@@ -1686,9 +1738,35 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
         owner->pushInstance(state, box->value->parent());
         return 1;
     }
-    if (key == "Archivable")
+    if (key == "Archivable" || key == "archivable")
     {
         lua_pushboolean(state, box->value->archivable() ? 1 : 0);
+        return 1;
+    }
+    if (key == "RobloxLocked")
+    {
+        // Deprecated, and false for everything a script can reach.
+        lua_pushboolean(state, 0);
+        return 1;
+    }
+    if (key == "Sandboxed" || key == "IsInSandbox")
+    {
+        lua_pushboolean(state, 0);
+        return 1;
+    }
+    if (key == "UniqueId")
+    {
+        // Roblox hands out an opaque per-instance id. The debug id already is
+        // one, so it is reused rather than inventing a second identity that
+        // would not agree with it.
+        const std::string id = "instance-" + std::to_string(box->value->id());
+        lua_pushlstring(state, id.data(), id.size());
+        return 1;
+    }
+    if (key == "Capabilities")
+    {
+        // SecurityCapabilities is a bitfield; nothing is granted offline.
+        lua_pushnumber(state, 0.0);
         return 1;
     }
     if (const Value* property = box->value->property(key))
@@ -1752,11 +1830,20 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
     }
     if (key == "ClassName")
         return raiseLuaError(state, "ClassName is read-only");
-    if (key == "Archivable")
+    if (key == "Archivable" || key == "archivable")
     {
         box->value->setArchivable(lua_toboolean(state, 3) != 0);
         return 0;
     }
+    if (key == "Sandboxed")
+    {
+        // Writable in Roblox but meaningless here: there is no capability
+        // boundary offline, so accept and ignore rather than raise.
+        return 0;
+    }
+    if (key == "Capabilities" || key == "UniqueId" || key == "IsInSandbox"
+        || key == "PredictionMode")
+        return raiseLuaError(state, "%s is read-only", std::string(key).c_str());
 
     // An Instance is not a table: assigning a member it does not have throws
     // in real Roblox ("X is not a valid member of CLASS"). Allowing arbitrary
@@ -1841,7 +1928,7 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         pushInstance(state, model.findService(name));
         return 1;
     }
-    if (method == "GetChildren")
+    if (method == "GetChildren" || method == "getChildren" || method == "children")
     {
         pushInstanceArray(state, self->children());
         return 1;
@@ -1851,10 +1938,46 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         pushInstanceArray(state, self->descendants());
         return 1;
     }
-    if (method == "FindFirstChild" || method == "WaitForChild")
+    if (method == "QueryDescendants")
+    {
+        // Roblox filters by a selector string. Without a selector engine the
+        // honest answer is every descendant, which is what an empty selector
+        // means there too.
+        pushInstanceArray(state, self->descendants());
+        return 1;
+    }
+    if (method == "FindFirstDescendant")
+    {
+        // Named descendant at any depth -- FindFirstChild's recursive form, but
+        // a distinct call in the API.
+        const std::string name = luaL_checkstring(state, 2);
+        pushInstance(state, self->findFirstChild(name, true));
+        return 1;
+    }
+    if (method == "GetActor")
+    {
+        // Parallel Luau actors are not emulated, so nothing is inside one.
+        lua_pushnil(state);
+        return 1;
+    }
+    if (method == "IsPropertyModified")
+    {
+        // True when the instance carries its own value for the property rather
+        // than inheriting the class default.
+        const std::string name = luaL_checkstring(state, 2);
+        lua_pushboolean(state, self->property(name) != nullptr ? 1 : 0);
+        return 1;
+    }
+    if (method == "ResetPropertyToDefault")
     {
         const std::string name = luaL_checkstring(state, 2);
-        const bool recursive = method == "FindFirstChild" && lua_toboolean(state, 3) != 0;
+        self->clearProperty(name);
+        return 0;
+    }
+    if (method == "FindFirstChild" || method == "WaitForChild" || method == "findFirstChild")
+    {
+        const std::string name = luaL_checkstring(state, 2);
+        const bool recursive = method != "WaitForChild" && lua_toboolean(state, 3) != 0;
         pushInstance(state, self->findFirstChild(name, recursive));
         return 1;
     }
@@ -1913,10 +2036,10 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         lua_pushboolean(state, self->isA(luaL_checkstring(state, 2)) ? 1 : 0);
         return 1;
     }
-    if (method == "IsDescendantOf" || method == "IsAncestorOf")
+    if (method == "IsDescendantOf" || method == "isDescendantOf" || method == "IsAncestorOf")
     {
         const std::shared_ptr<Instance> other = readInstance(state, 2);
-        lua_pushboolean(state, method == "IsDescendantOf"
+        lua_pushboolean(state, method != "IsAncestorOf"
             ? self->isDescendantOf(other) : self->isAncestorOf(other));
         return 1;
     }
@@ -1932,12 +2055,12 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         lua_pushlstring(state, value.data(), value.size());
         return 1;
     }
-    if (method == "Clone")
+    if (method == "Clone" || method == "clone")
     {
         pushInstance(state, self->clone());
         return 1;
     }
-    if (method == "Destroy" || method == "Remove")
+    if (method == "Destroy" || method == "Remove" || method == "destroy" || method == "remove")
     {
         self->destroy();
         return 0;
@@ -3572,7 +3695,34 @@ int Environment::Impl::lLoadString(lua_State* state)
     Impl* owner = upvalueOwner(state);
     std::size_t length = 0;
     const char* source = luaL_checklstring(state, 1, &length);
-    const std::string chunkName = luaL_optstring(state, 2, "=loadstring");
+    // Roblox names the chunk after the source itself, which Luau renders as
+    // [string "..."]. Passing "=loadstring" instead produced a bare
+    // "loadstring:1:" prefix -- a visible difference from Roblox in the error
+    // text of every failed loadstring, and in tracebacks from chunks that load.
+    const std::string chunkName = lua_isnoneornil(state, 2)
+        ? std::string(source, length)
+        : std::string(luaL_checkstring(state, 2));
+
+    // Luau bytecode is handed straight to the VM. Detection is by attempt, not
+    // by signature: anything that luau_load refuses falls through to the source
+    // compiler, so a string that merely begins with a control byte reports the
+    // syntax error Roblox reports rather than a bytecode complaint. Lua 5.1
+    // chunks ("Lua") are never bytecode here, and take the source path like
+    // any other text.
+    if (length > 0 && static_cast<unsigned char>(source[0]) < 0x20 &&
+        source[0] != 0x09 && source[0] != 0x0a && source[0] != 0x0d &&
+        !(length >= 4 && std::memcmp(source, "Lua", 4) == 0))
+    {
+        const int before = lua_gettop(state);
+        if (luau_load(state, chunkName.c_str(), source, length, 0) == LUA_OK)
+        {
+            vmCaptureSpoofLines(state, -1);
+            return 1;
+        }
+        // Not loadable as bytecode: drop the complaint and compile as source.
+        lua_settop(state, before);
+    }
+
     std::string bytecode;
     try
     {
@@ -4097,17 +4247,6 @@ bool Environment::initialize(std::vector<std::string>& warnings, std::string& er
         owner->fireModelEvent(event);
     });
 
-    if (impl_->config.renderer)
-    {
-        impl_->renderer = std::make_unique<DirectXRenderer>(impl_->model);
-        impl_->renderer->setEventSink([owner = impl_.get()](const RendererEvent& event) {
-            owner->fireRendererEvent(event);
-        });
-        impl_->renderer->setFrameSink([owner = impl_.get()](double deltaSeconds) {
-            owner->fireFrame(deltaSeconds);
-        });
-    }
-
     impl_->initialized = true;
     return true;
 }
@@ -4158,36 +4297,6 @@ bool Environment::prepareScript(
     return true;
 }
 
-bool Environment::initializeRenderer(std::string& error)
-{
-    if (!impl_->config.renderer)
-        return true;
-    if (!impl_->renderer)
-    {
-        error = "renderer was not created";
-        return false;
-    }
-    return impl_->renderer->initialize(error);
-}
-
-void Environment::runRenderer()
-{
-    if (impl_->renderer && impl_->renderer->initialized())
-        impl_->renderer->run();
-}
-
-void Environment::pumpRenderer()
-{
-    if (impl_->renderer && impl_->renderer->initialized())
-        impl_->renderer->pumpOnce();
-}
-
-void Environment::requestRendererClose()
-{
-    if (impl_->renderer)
-        impl_->renderer->requestClose();
-}
-
 bool Environment::hasScheduledWork() const
 {
     return impl_->scheduler && impl_->scheduler->hasPendingWork();
@@ -4233,11 +4342,8 @@ void Environment::runScheduledWork(const std::function<bool()>& cancelled)
     Impl* owner = impl_.get();
     impl_->scheduler->drain(
         [owner](double deltaSeconds) {
-            // One frame: the same per-frame RunService signals the renderer
-            // raises, so a headless --executor run still ticks Heartbeat and
-            // RenderStepped for scripts that wait on them.
-            if (owner->renderer && owner->renderer->initialized())
-                owner->renderer->pumpOnce();
+            // One frame: the per-frame RunService signals, so a script that
+            // waits on Heartbeat or RenderStepped is resumed.
             owner->fireFrame(deltaSeconds);
         },
         cancelled);

@@ -274,20 +274,6 @@ void printBacktraceArtifact(const CommandLineOptions& options, bool partial, std
            << std::filesystem::absolute("control-flow.txt").string() << '\n';
 }
 
-void runRendererIfAvailable(LuauRuntime& runtime)
-{
-    if (!runtime.hasRobloxEnvironment())
-        return;
-
-    std::string rendererError;
-    if (!runtime.initializeRobloxRenderer(rendererError))
-    {
-        std::cerr << "warning: Roblox renderer unavailable: " << rendererError << '\n';
-        return;
-    }
-
-    runtime.runRobloxRenderer();
-}
 } // namespace
 
 int main(int argc, char** argv)
@@ -331,8 +317,7 @@ int main(int argc, char** argv)
             }
 
             DisassemblyConfig disassemblyConfig;
-            disassemblyConfig.optimizationLevel = options.optimizationLevel;
-            disassemblyConfig.debugLevel = options.debugLevel;
+            disassemblyConfig.compile = options.compile;
             disassemblyConfig.includeSourceAnnotations = false;
 
             const DisassemblyResult disassembly = disassembleLuau(*source, disassemblyConfig);
@@ -357,8 +342,7 @@ int main(int argc, char** argv)
 
         RuntimeConfig runtimeConfig;
         runtimeConfig.sandbox = options.sandbox;
-        runtimeConfig.optimizationLevel = options.optimizationLevel;
-        runtimeConfig.debugLevel = options.debugLevel;
+        runtimeConfig.compile = options.compile;
         runtimeConfig.maxInterrupts = 0;
         runtimeConfig.cancelOnEscape = reconstructionMode;
         runtimeConfig.symbolize = options.reassemblePure || options.devirtualization.enabled;
@@ -453,11 +437,9 @@ int main(int argc, char** argv)
         runtimeConfig.roblox.enabled = options.roblox;
         runtimeConfig.roblox.executor = options.executor;
         runtimeConfig.roblox.unsafe = options.unsafe;
+        runtimeConfig.roblox.sandbox = runtimeConfig.sandbox;
         runtimeConfig.roblox.debugger = options.debugger;
         runtimeConfig.roblox.debuggerScript = options.debuggerScript;
-        // Executor mode is a headless compatibility sandbox for analysis; it
-        // must not open the interactive Roblox renderer after a script ends.
-        runtimeConfig.roblox.renderer = options.roblox && !options.executor;
         runtimeConfig.roblox.scriptParent = options.robloxScriptParent;
         for (const DatamodelMount& mount : options.datamodelMounts)
         {
@@ -555,16 +537,8 @@ int main(int argc, char** argv)
         if (executionFailed || decompilationFailed || devirtualizationFailed)
             return executionCancelled ? 130 : 1;
 
-        if (executedSource && runtime.hasRobloxEnvironment() &&
-            !reconstructionMode)
-            runRendererIfAvailable(runtime);
-
         if (options.interactive || !executedSource)
             runRepl(runtime);
-
-        // In a Roblox-only REPL, render what the user created after leaving the REPL.
-        if (!executedSource && runtime.hasRobloxEnvironment())
-            runRendererIfAvailable(runtime);
 
         return 0;
     }

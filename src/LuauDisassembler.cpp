@@ -1,5 +1,7 @@
 #include "LuauDisassembler.hpp"
 
+#include "CompileOptionsView.hpp"
+
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/Compiler.h"
 #include "Luau/ParseResult.h"
@@ -40,13 +42,9 @@ DisassemblyResult disassembleLuau(std::string_view source, const DisassemblyConf
         if (config.includeSourceAnnotations)
             builder.setDumpSource(ownedSource);
 
-        Luau::CompileOptions options{};
-        options.optimizationLevel = config.optimizationLevel;
-        options.debugLevel = config.debugLevel;
-        options.typeInfoLevel = 1;
-        options.coverageLevel = 0;
+        const CompileOptionsView compileOptions(config.compile);
 
-        Luau::compileOrThrow(builder, ownedSource, options);
+        Luau::compileOrThrow(builder, ownedSource, compileOptions.options());
         return {true, builder.dumpEverything(), {}};
     }
     catch (const Luau::ParseErrors& errors)

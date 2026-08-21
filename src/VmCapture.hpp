@@ -27,6 +27,24 @@ void vmCaptureSpoofLines(lua_State* state, int index);
 // If the active capture asked for it, wrap the current thread's global
 // __index with a C logger. Call after the environment is installed.
 void vmCaptureInstallGlobalLog(lua_State* state);
+void vmCaptureInstallTableLog(lua_State* state);
+// xdebug.envlog: turn one env-log channel on or off while the program runs.
+// channel 1 = calls, 2 = missing globals, 3 = environment table reads.
+// `brk` makes each logged event of that channel stop the debugger.
+bool vmCaptureConfigureEnvLog(lua_State* state, int channel, bool enabled,
+                              std::uint64_t max, bool brk, bool toFile);
+
+// Report an error the environment is about to raise, for --env-log.
+//
+// The VM's own protected-error callback is skipped when the error comes from
+// inside a C function -- it is gated on the thread being yieldable, and a C
+// call is not -- so an error like `game.NoSuchMember = 1` inside a pcall never
+// reaches it. Those are exactly the errors a script swallows and never prints,
+// which is what the log is for. Called before the error is thrown, because
+// afterwards the stack has already been unwound.
+void vmCaptureNoteEnvironmentError(lua_State* state, const char* message);
+// Cheap guard so the raise path formats nothing when --env-log is off.
+[[nodiscard]] bool vmCaptureWantsEnvironmentErrors();
 
 // --spoof-lines rewrites a prototype's line table in place, so the real lines
 // are gone from the VM once it has run. These recover what was there before,
@@ -48,6 +66,7 @@ struct CaptureConfig
             stackProfileMs > 0 ||
             !substitutionMap.empty() || !preludePath.empty() ||
             !epiloguePath.empty() || !inputs.empty() || watch || spoofLine > 0 || spoofSource || logGlobals ||
+            sampleInterval > 0 || envLog ||
             traceUpvalue >= 0 ||
             !statusPath.empty() || runSeconds > 0.0 || runInstructions > 0;
     }
@@ -95,6 +114,42 @@ struct CaptureConfig
     bool frames = false;
     std::uint64_t frameNodeLimit = 4000000;
 
+    // Trace every call into a C function -- print, warn, Instance.new,
+    // game:GetService, and everything else the environment exposes -- to
+    // log.txt, with the call site, the arguments, the results, and a running
+    // total per function. Errors raised under pcall/xpcall are recorded in the
+    // same file, including the ones the script swallows.
+    //
+    // Decoded from CALL instructions rather than by wrapping the functions
+    // themselves, so it sees calls reached through metatables, __namecall and
+    // upvalues, not only what happens to be reachable from the globals table.
+    bool envLog = false;
+    // Stop after this many entries. 0 keeps logging for the whole run.
+    std::uint64_t envLogMax = 0;
+
+    // Snapshot execution every N interrupts, appending one compact record per
+    // sample to samples.jsonl: the pc, the stack depth, and each sampled
+    // frame's registers and active local names.
+    //
+    // This exists because probing a VM-obfuscated build from Lua means hooking
+    // whichever primitive that build happens to lean on -- which changes per
+    // build, and which for the hot ones fires tens of millions of times, where
+    // the hook cost swamps what is being measured. Sampling here is native, so
+    // it works the same on any build and costs nothing per instruction that is
+    // not sampled.
+    //
+    // N counts interrupts, not raw instructions: the VM raises those at loop
+    // back edges, calls and returns. A dispatcher loop therefore yields roughly
+    // one interrupt per virtual instruction, which is the granularity this is
+    // for, and it avoids the single-step penalty entirely.
+    std::uint64_t sampleInterval = 0;
+    // How many frames to record per sample, innermost first. A dispatcher keeps
+    // its state in the innermost frame, so one is usually the useful answer and
+    // a full stack is mostly noise.
+    int sampleFrames = 1;
+    // Cap on how much of a string value a sample records.
+    int sampleStringLimit = 64;
+
     // Sample the Lua call stack this often, in milliseconds. A build that
     // answers a failed environment check with a silent spin looks exactly like
     // a slow one from outside; the profile says which it is.
@@ -112,6 +167,15 @@ struct CaptureConfig
     // Log every global the guest reads that resolves to nil, to
     // globals.txt -- names what the environment is still missing.
     bool logGlobals = false;
+    // --env-log's second argument. Records every global read that resolved
+    // to nil into the environment log, with the site that read it. Unlike
+    // logGlobals this does not de-duplicate: how often a name is probed is
+    // itself the interesting part.
+    bool envLogGlobals = false;
+    // --env-log's third argument. Logs every read of a member of an
+    // environment table -- string.rep, debug.info, table.concat. xdebug is
+    // excluded: it is the debugger's own surface.
+    bool envLogTables = false;
     // Ring-buffer the innermost Lua closure's Nth upvalue at every
     // interrupt. Negative disables it.
     int traceUpvalue = -1;
@@ -168,6 +232,19 @@ public:
     void dumpHeap(lua_State* state);
     void writeProfile(lua_State* state);
     void dumpFrames(lua_State* state, std::string_view reason);
+    // One compact record appended to samples.jsonl; see sampleInterval.
+    void sample(lua_State* state);
+    // Decode the instruction about to run; log it when it calls a C function,
+    // and pick up the results of the previous one. See envLog.
+    void onEnvStep(lua_State* state);
+    // Record the environment's exported C functions before the script runs, so
+    // the log can tell them from closures the script makes itself.
+    void snapshotEnvironment(lua_State* state);
+    [[nodiscard]] bool wantsEnvLog() const noexcept;
+    // Per-function totals, plus how the run ended when it ended badly.
+    void writeEnvSummary(bool ok, std::string_view runError);
+    // An error the environment is about to raise; see the free function above.
+    void noteEnvironmentError(lua_State* state, const char* message);
     void finish(lua_State* state, bool ok, std::string_view error);
 
     // Bodies of the Lua-visible entry points; public because the C thunks that
@@ -178,6 +255,16 @@ public:
     // Records one missed global name. Public for the C __index thunk.
     void logGlobalMiss(const char* name, std::size_t len);
     [[nodiscard]] bool wantsGlobalLog() const noexcept;
+    [[nodiscard]] bool wantsEnvGlobalLog() const noexcept;
+    [[nodiscard]] bool wantsEnvTableLog() const noexcept;
+    void configureEnvLog(int channel, bool enabled, std::uint64_t max, bool brk,
+                         bool toFile);
+    // False when the hook is already in place, so it is not wrapped twice.
+    [[nodiscard]] bool markGlobalHookInstalled();
+    [[nodiscard]] bool markTableHookInstalled();
+    void noteEnvironmentTableAccess(lua_State* state, const char* owner,
+                                    const char* key, std::size_t len);
+    void noteEnvironmentGlobalMiss(lua_State* state, const char* name, std::size_t len);
 
     [[nodiscard]] const std::vector<std::string>& diagnostics() const noexcept { return diagnostics_; }
 

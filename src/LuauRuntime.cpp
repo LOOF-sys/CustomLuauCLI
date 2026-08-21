@@ -1,5 +1,12 @@
 #include "LuauRuntime.hpp"
 
+namespace roblox
+{
+void debuggerForwardDebugStep(lua_State* state, lua_Debug* ar);
+}
+
+#include "CompileOptionsView.hpp"
+
 #include "HostLibrary.hpp"
 #include "LlvmLuauBytecodeOptimizer.hpp"
 #include "ReassemblyDecompiler.hpp"
@@ -103,6 +110,22 @@ bool consumeConsoleEscape() noexcept
 }
 }
 
+// Roblox answers getmetatable() on a script's environment with a string, so a
+// script can neither read the real metatable nor swap it for one of its own.
+// luaL_sandboxthread leaves that metatable read-only, so it is reopened just
+// long enough to add the field. The C API ignores __metatable, so the host's
+// own walks of the __index chain are unaffected.
+void lockEnvironmentMetatable(lua_State* thread)
+{
+    if (!lua_getmetatable(thread, LUA_GLOBALSINDEX))
+        return;
+    lua_setreadonly(thread, -1, false);
+    lua_pushliteral(thread, "The metatable is locked");
+    lua_setfield(thread, -2, "__metatable");
+    lua_setreadonly(thread, -1, true);
+    lua_pop(thread, 1);
+}
+
 void LuauRuntime::StateCloser::operator()(lua_State* state) const noexcept
 {
     if (state)
@@ -148,15 +171,30 @@ LuauRuntime::LuauRuntime(RuntimeConfig config)
         lua_setglobal(state, "warn");
     }
 
-    if (config_.capture.enabled())
+    // The debugger can turn environment logging on at runtime with
+    // xdebug.envlog, so the capture object has to exist even when no capture
+    // flag was passed. Everything in it stays off until something asks.
+    if (config_.capture.enabled() || config_.roblox.debugger)
     {
         capture_ = std::make_unique<VmCapture>(config_.capture);
         // install() writes globals, so it has to run while the global
         // table is still writable.
         capture_->install(state);
         lua_callbacks(state)->interrupt = &LuauRuntime::interruptCallback;
-        if (config_.capture.errors)
+        if (config_.capture.errors || config_.capture.envLog || config_.roblox.debugger)
             lua_callbacks(state)->debugprotectederror = &LuauRuntime::protectedErrorCallback;
+        // Stepping is what decodes calls. It is enabled up front for
+        // --env-log, and lazily by xdebug.envlog otherwise, so a debugger run
+        // pays nothing for a channel it never switches on.
+        if (config_.capture.envLog || config_.roblox.debugger)
+        {
+            // Calls are decoded from the instruction stream, so the tracer needs
+            // the stepping dispatch. Enabling it on the global state means every
+            // thread created from it inherits stepping, which is what covers the
+            // script's own coroutines.
+            lua_callbacks(state)->debugstep = &LuauRuntime::debugStepCallback;
+            lua_singlestep(state, 1);
+        }
     }
 
     if (config_.sandbox)
@@ -241,15 +279,14 @@ LuauRuntime::~LuauRuntime()
 
 std::string LuauRuntime::compile(std::string_view source) const
 {
-    Luau::CompileOptions options{};
-    options.optimizationLevel = config_.optimizationLevel;
+    CompileOptionsView compileOptions(config_.compile);
+    Luau::CompileOptions& options = compileOptions.options();
     // The live decompiler can only recover source-level local/upvalue names
     // when the compiled chunk carries full debug metadata.  Promote -g0/-g1
     // to level 2 for this private execution chunk; debug data does not alter
     // bytecode semantics, and --reassemble-pure remains annotation-free.
-    options.debugLevel = config_.decompileAsScriptRuns ? std::max(config_.debugLevel, 2) : config_.debugLevel;
-    options.typeInfoLevel = 1;
-    options.coverageLevel = 0;
+    if (config_.decompileAsScriptRuns)
+        options.debugLevel = std::max(config_.compile.debugLevel, 2);
 
     if (capture_)
         return Luau::compile(std::string(capture_->onCompile(source)), options);
@@ -388,6 +425,16 @@ void LuauRuntime::debugStepCallback(lua_State* state, lua_Debug* debug)
             luaL_error(state, "execution cancelled by Escape");
         }
     }
+
+    if (runtime->capture_ && runtime->capture_->wantsEnvLog())
+        runtime->capture_->onEnvStep(state);
+
+    // The debugger needs every step too, but only one of the two may drive it.
+    // When the debugger owns the hook it chains here itself, and forwarding
+    // again would deliver every step twice.
+    if (runtime->robloxEnvironment_ &&
+        lua_callbacks(state)->debugstep == &LuauRuntime::debugStepCallback)
+        roblox::debuggerForwardDebugStep(state, debug);
 
     if (runtime->symbolizer_)
         runtime->symbolizer_->onStep(state, debug);
@@ -868,7 +915,6 @@ void LuauRuntime::runDecompilerPass(
                             secondaryConfig.decompileAsScriptRuns = false;
                             secondaryConfig.segmentedDecompilation = false;
                             secondaryConfig.autoOptimize = false;
-                            secondaryConfig.roblox.renderer = false;
                             if (!snapshot.executionError.empty())
                             {
                                 secondaryConfig.symbolicInstructionLimit =
@@ -1085,6 +1131,7 @@ ExecutionResult LuauRuntime::runBytecode(
 
     if (config_.sandbox)
         luaL_sandboxthread(thread);
+        lockEnvironmentMetatable(thread);
 
     if (capture_)
     {
@@ -1131,7 +1178,6 @@ ExecutionResult LuauRuntime::runBytecode(
             lua_pop(global, 1);
             return {false, LUA_ERRRUN, std::move(environmentError)};
         }
-        vmCaptureInstallGlobalLog(thread);
     }
 
     lua_checkstack(thread, static_cast<int>(arguments.size()));
@@ -1164,7 +1210,19 @@ ExecutionResult LuauRuntime::runBytecode(
 
     resetExecutionGuards();
     if (capture_)
+    {
         capture_->startRun();
+        // After the environment is fully installed, so the snapshot covers
+        // everything it exports.
+        capture_->snapshotEnvironment(thread);
+        // After the snapshot: the wrapper makes the environment's __index a C
+        // function, and the collector walks __index only when it is a table,
+        // so installing it first hid every environment function from the log.
+        // Before the globals wrapper: that wrapper makes the environment's
+        // __index a C function, which this walk cannot follow.
+        vmCaptureInstallTableLog(thread);
+        vmCaptureInstallGlobalLog(thread);
+    }
     int status = lua_resume(thread, nullptr, static_cast<int>(arguments.size()));
 
     // A script that calls task.wait, task.delay, or signal:Wait() suspends its
@@ -1276,6 +1334,7 @@ void LuauRuntime::prepareRepl()
 
     if (config_.sandbox)
         luaL_sandboxthread(globalState_.get());
+        lockEnvironmentMetatable(globalState_.get());
 
     replPrepared_ = true;
 }
@@ -1329,19 +1388,6 @@ ExecutionResult LuauRuntime::runReplChunk(std::string_view source, std::string_v
 bool LuauRuntime::hasRobloxEnvironment() const noexcept
 {
     return static_cast<bool>(robloxEnvironment_);
-}
-
-bool LuauRuntime::initializeRobloxRenderer(std::string& error)
-{
-    if (!robloxEnvironment_)
-        return true;
-    return robloxEnvironment_->initializeRenderer(error);
-}
-
-void LuauRuntime::runRobloxRenderer()
-{
-    if (robloxEnvironment_)
-        robloxEnvironment_->runRenderer();
 }
 
 const std::vector<std::string>& LuauRuntime::robloxWarnings() const noexcept

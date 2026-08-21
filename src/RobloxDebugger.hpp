@@ -41,6 +41,10 @@ public:
     // for. Without it, watches engage at the next interpreter entry.
     void enableSteppingNow();
 
+    // Stop at the next line, the way a callback's own step() does. Used by
+    // xdebug.envlog's debug mode.
+    void breakAtNextLine(lua_State* state, const char* label = nullptr);
+
     // The callback script named on the command line. Every debugger session --
     // one per thread -- starts with it.
     void setInitialCallbackPath(std::string path);
@@ -67,6 +71,11 @@ public:
     // While true, executor routines that normally require --unsafe are allowed:
     // the callback is running.
     [[nodiscard]] bool callbackElevated() const;
+
+    // Whether a stop would actually reach a callback. --executor builds a
+    // Debugger whether or not --debugger was passed, so the object existing
+    // proves nothing about a break being observable.
+    [[nodiscard]] bool hasCallback() const;
 
     // fexit() was called: the whole run is being torn down, not just the thread
     // that asked. Every thread that tries to execute afterwards is unwound, the

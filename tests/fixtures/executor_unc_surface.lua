@@ -36,8 +36,8 @@ local required = {
     "lz4compress", "lz4decompress", "messagebox", "queue_on_teleport",
     "queueonteleport", "request", "http.request", "http_request",
     "setclipboard", "toclipboard", "setfpscap", "getgc", "getgenv",
-    "getloadedmodules", "getrenv", "getrunningscripts", "getscriptbytecode",
-    "dumpstring", "getscripthash", "getscripts", "getsenv",
+    "getloadedmodules", "getrenv", "getrunningscripts",
+    "getscripts", "getsenv",
     "getthreadidentity", "getidentity", "getthreadcontext",
     "setthreadidentity", "setidentity", "setthreadcontext", "Drawing",
     "Drawing.new", "Drawing.Fonts", "isrenderobj", "getrenderproperty",
@@ -50,7 +50,21 @@ end
 
 assert(script.Name == "script", "executor script Name must be 'script'")
 assert(script.Parent == nil, "executor script Parent must be nil")
-assert(getrenv()._G ~= _G, "Roblox and executor environments must be distinct")
+-- getgenv() and getrenv() are the two halves of the default environment: the
+-- executor surface and the Roblox surface. They are distinct tables, they do
+-- not overlap, and both are live -- _G and shared belong to the Roblox half.
+local genv, renv = getgenv(), getrenv()
+assert(genv ~= renv, "Roblox and executor environments must be distinct")
+-- The executor has its own _G. Roblox's is reachable only as getrenv()._G,
+-- and the two must not be the same table.
+assert(genv._G == _G, "the plain _G must be the executor's")
+assert(renv._G ~= _G, "Roblox's _G must not be the plain _G")
+assert(renv._G ~= genv._G, "the two _G tables must be distinct")
+assert(renv.shared == shared, "getrenv() must expose the real shared")
+assert(renv.print == print, "getrenv() must expose the real print")
+assert(genv.hookfunction == hookfunction, "getgenv() must expose the executor surface")
+assert(rawget(renv, "hookfunction") == nil, "executor names must not be in the Roblox half")
+assert(rawget(genv, "print") == nil, "Roblox names must not be in the executor half")
 
 makefolder(".tests")
 writefile(".tests/value.txt", "safe")
