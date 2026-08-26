@@ -26,21 +26,21 @@ endfunction()
 
 require_output("init-target-ok" "target did not run to completion")
 
-# The setup call ran on the thread's first instruction, and removebreak took
-# back exactly the one breakpoint it named.
-require_output("INIT-ARMED removed=1 count=3" "init call did not arm and prune as expected")
+# The setup script ran once, registered handlers, and disconnect() round-tripped.
+require_output("SETUP-DONE" "setup script did not run")
+require_output("DISCONNECT ok=true" "disconnect did not report success")
 
-# Breakpoints armed purely from Lua must fire, with no command line beyond the
-# script name.
-require_output("INIT-STOP kind=table event=write name=config" "addbreak table watch did not fire")
-require_output("INIT-STOP kind=table event=read name=config" "addbreak read access did not fire")
-require_output("INIT-STOP kind=global event=write name=armedGlobal" "addbreak global watch did not fire")
-require_output("INIT-STOP kind=line event=execute" "addbreak line breakpoint did not fire")
+# Handlers registered purely from Lua fire, with no command line beyond the
+# script name. A global "access" watch stops on both write and read.
+require_output("STOP kind=global reason=write name=armedGlobal" "global write watch did not fire")
+require_output("STOP kind=global reason=read name=armedGlobal" "global read watch did not fire")
+# The per-line execution handler fires.
+require_output("LINE reason=breakpoint" "execution line handler did not fire")
 
-# The removed breakpoint must be genuinely gone.
-string(FIND "${stdout}" "neverWatched" leaked)
+# The disconnected watch must be genuinely gone: neverWatched never stops.
+string(FIND "${stdout}" "name=neverWatched" leaked)
 if(NOT leaked EQUAL -1)
-    message(FATAL_ERROR "debugger init: removebreak left the breakpoint armed\n${stdout}")
+    message(FATAL_ERROR "debugger init: a disconnected watch still fired\n${stdout}")
 endif()
 
-message(STATUS "debugger init/addbreak regression passed")
+message(STATUS "debugger connect/disconnect init regression passed")

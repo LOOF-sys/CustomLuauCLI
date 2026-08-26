@@ -134,6 +134,7 @@ public:
     bool setParent(const std::shared_ptr<Instance>& parent, std::string& error);
     void setArchivable(bool value);
     void setProperty(std::string name, Value value);
+    void refreshMass();
     // Drop an instance's own value for a property, so it reads as the class
     // default again. What Instance:ResetPropertyToDefault does.
     void clearProperty(std::string_view name);
@@ -202,6 +203,7 @@ public:
     [[nodiscard]] static bool classIsA(std::string_view className, std::string_view target);
     [[nodiscard]] static bool isRenderablePart(std::string_view className);
     [[nodiscard]] static bool isGuiObject(std::string_view className);
+    [[nodiscard]] static bool isGuiBase2d(std::string_view className);
     [[nodiscard]] static bool isGuiButton(std::string_view className);
     [[nodiscard]] static bool isLayerCollector(std::string_view className);
     [[nodiscard]] static bool isServiceClass(std::string_view className);

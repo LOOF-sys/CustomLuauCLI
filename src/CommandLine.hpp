@@ -1,30 +1,12 @@
 #pragma once
 
 #include "CompileSettings.hpp"
-#include "LuaVmDevirtualizer.hpp"
 #include "VmCapture.hpp"
 
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
-
-struct SymbolizeTupleOptions
-{
-    bool enabled = false;
-
-    // Positional values accepted by --symbolize [..].
-    bool disassemble = false;
-    bool finalFullAssemblyDecompile = false;
-    bool llvmEndOptimization = false;
-    int autonomousReconstructionDepth = 0;
-};
-
-struct DevirtualizationOptions
-{
-    bool enabled = false;
-    LuaVmProfile profile = LuaVmProfile::Auto;
-};
 
 struct DatamodelMount
 {
@@ -37,9 +19,6 @@ struct CommandLineOptions
     bool showHelp = false;
     bool showVersion = false;
     bool interactive = false;
-    bool disassemble = false;
-    bool reassemblePure = false;
-    bool symbolizeBacktrace = false;
     bool sandbox = CUSTOM_LUAU_DEFAULT_SANDBOX != 0;
 
     bool roblox = false;
@@ -59,12 +38,17 @@ struct CommandLineOptions
     // The Luau file run at every debugger stop, named by --debugger <file>.
     std::string debuggerScript;
     std::string robloxScriptParent;
+    // --roblox local|server. A LocalScript cannot call loadstring on Roblox;
+    // a server Script can. Defaults to server, which is what a plain
+    // --roblox <parent> has always emulated.
+    bool robloxClientContext = false;
+    // --slow-wait: give wait() and task.wait() their real Roblox durations
+    // instead of resuming on the next scheduler pass.
+    bool slowWait = false;
     std::vector<DatamodelMount> datamodelMounts;
 
     CompileSettings compile;
 
-    SymbolizeTupleOptions symbolization;
-    DevirtualizationOptions devirtualization;
     // Analysis capture: chunk recording, string/heap dumps, run
     // guards. Off unless one of its switches is given.
     CaptureConfig capture;

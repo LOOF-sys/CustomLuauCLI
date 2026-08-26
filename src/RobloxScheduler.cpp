@@ -138,6 +138,30 @@ struct Scheduler::Impl
         if (functionIndex > top)
             return nullptr;
 
+        // task.spawn/defer/delay accept a coroutine as well as a function. A
+        // thread is resumed as itself rather than wrapped in a new one, which
+        // is what Roblox does -- wrapping made the new thread try to CALL the
+        // thread value.
+        if (lua_isthread(from, functionIndex))
+        {
+            lua_State* existing = lua_tothread(from, functionIndex);
+            if (!existing)
+                return nullptr;
+            const int argumentCount = top - functionIndex;
+            lua_checkstack(existing, argumentCount + 1);
+            for (int index = functionIndex + 1; index <= top; ++index)
+                lua_pushvalue(from, index);
+            if (argumentCount > 0)
+                lua_xmove(from, existing, argumentCount);
+
+            auto threadTask = std::make_shared<Task>();
+            threadTask->thread = existing;
+            threadTask->wake = Wake::Start;
+            threadTask->startArguments = argumentCount;
+            anchor(threadTask);
+            return threadTask;
+        }
+
         // Created from `from`, not the global state: lua_newthread shares the
         // creating thread's global table.
         lua_State* thread = lua_newthread(from);

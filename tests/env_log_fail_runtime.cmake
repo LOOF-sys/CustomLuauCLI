@@ -6,7 +6,7 @@ file(REMOVE_RECURSE "${WORK_DIR}")
 file(MAKE_DIRECTORY "${WORK_DIR}")
 
 execute_process(
-    COMMAND "${EXECUTABLE}" --executor --env-log --capture-dir "${WORK_DIR}" "${SOURCE}"
+    COMMAND "${EXECUTABLE}" --executor --envdump --capture-dir "${WORK_DIR}" "${SOURCE}"
     WORKING_DIRECTORY "${WORK_DIR}"
     RESULT_VARIABLE result
     OUTPUT_VARIABLE stdout

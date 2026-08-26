@@ -1,5 +1,5 @@
 --!nolint
--- Target for the --env-log regression test. Every line here is chosen to pin
+-- Target for the --envdump regression test. Every line here is chosen to pin
 -- one property of the tracer.
 
 print("traced", 42)                    -- plain environment call with arguments

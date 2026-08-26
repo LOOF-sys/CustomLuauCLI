@@ -81,6 +81,9 @@ const std::unordered_map<std::string, std::string>& inheritance()
         {"SurfaceGui", "LayerCollector"},
         {"BillboardGui", "LayerCollector"},
         {"GuiBase2d", "Instance"},
+        // Path2D is a GuiBase2d, NOT a GuiObject: it carries the Absolute
+        // members and none of the Size/Position/BackgroundColor3 ones.
+        {"Path2D", "GuiBase2d"},
         {"GuiObject", "GuiBase2d"},
         {"Frame", "GuiObject"},
         {"ScrollingFrame", "GuiObject"},
@@ -178,6 +181,10 @@ const std::unordered_map<std::string, std::string>& inheritance()
         {"PlayerGui", "BasePlayerGui"},
         {"CoreGui", "BasePlayerGui"},
         {"Stats", "Service"},
+        {"PluginManager", "Instance"},
+        {"GlobalSettings", "Instance"},
+        {"UserSettings", "Instance"},
+        {"Plugin", "Instance"},
         {"TestService", "Service"},
         {"InsertService", "Service"},
         {"LocalizationService", "Service"},
@@ -600,6 +607,34 @@ void Instance::initializeDefaults()
     properties_["Name"] = name_;
     properties_["Archivable"] = true;
 
+    // Path2D was a bare instance carrying only its ClassName: every documented
+    // property was absent, so `path.Thickness` threw and the class was
+    // indistinguishable from a Folder with a different name.
+    if (className_ == "Path2D")
+    {
+        properties_["Closed"] = false;
+        properties_["Color3"] = Color3{1.0, 1.0, 1.0};
+        properties_["Thickness"] = 1.0;
+        properties_["Visible"] = true;
+        properties_["ZIndex"] = std::int64_t{1};
+        // No SelectedControlPoint: Roblox has no such property, and inventing
+        // one answered where a real client raises.
+    }
+
+    // SoundService carried no properties at all, so DistanceFactor -- which is
+    // documented and which a sample read directly -- threw "not a valid member".
+    // The neighbours are seeded at the same time for the same reason: they are
+    // documented, they have known defaults, and adding them one report at a
+    // time costs a round trip each.
+    if (className_ == "SoundService")
+    {
+        properties_["DistanceFactor"] = 3.33;
+        properties_["DopplerScale"] = 1.0;
+        properties_["RolloffScale"] = 1.0;
+        properties_["RespectFilteringEnabled"] = false;
+        properties_["AmbientReverb"] = EnumValue{"ReverbType", "NoReverb", 0};
+    }
+
     if (DataModel::classIsA(className_, "BasePart"))
     {
         properties_["Position"] = Vector3{};
@@ -616,6 +651,45 @@ void Instance::initializeDefaults()
         properties_["Reflectance"] = 0.0;
         properties_["AssemblyLinearVelocity"] = Vector3{};
         properties_["AssemblyAngularVelocity"] = Vector3{};
+
+        // Documented BasePart properties that were absent entirely. Reading one
+        // used to answer nil; since unknown members now throw, absence became a
+        // hard error on idioms as ordinary as `part.Orientation` and
+        // `if part.Locked then`. Defaults follow the API dump.
+        properties_["Orientation"] = Vector3{};
+        properties_["Rotation"] = Vector3{};
+        properties_["PivotOffset"] = CFrame{};
+        properties_["ExtentsCFrame"] = CFrame{};
+        properties_["ExtentsSize"] = Vector3{4.0, 1.0, 2.0};
+        properties_["CenterOfMass"] = Vector3{};
+        properties_["AssemblyCenterOfMass"] = Vector3{};
+        // Recomputed by refreshMass() whenever Size or Material changes; this is
+        // only the value for the default 4 x 1 x 2 Plastic part.
+        properties_["Mass"] = 5.5999999046325684;
+        properties_["AssemblyMass"] = 5.5999999046325684;
+        properties_["Locked"] = false;
+        properties_["Massless"] = false;
+        properties_["CastShadow"] = true;
+        properties_["EnableFluidForces"] = true;
+        properties_["AudioCanCollide"] = false;
+        properties_["CollisionGroup"] = std::string("Default");
+        properties_["MaterialVariant"] = std::string();
+        properties_["ReceiveAge"] = 0.0;
+        properties_["ResizeIncrement"] = 1.0;
+        properties_["RootPriority"] = std::int64_t{0};
+        properties_["Shape"] = EnumValue{"PartType", "Block", 1};
+        for (const char* face : {"TopSurface", "BottomSurface", "LeftSurface",
+                                 "RightSurface", "FrontSurface", "BackSurface"})
+            properties_[face] = EnumValue{"SurfaceType", "Smooth", 0};
+        // Present but nil, which is what Roblox reports for a lone part.
+        properties_["AssemblyRootPart"] = std::monostate{};
+    }
+
+    if (DataModel::classIsA(className_, "Model"))
+    {
+        properties_["WorldPivot"] = CFrame{};
+        properties_["PrimaryPart"] = std::monostate{};
+        properties_["ModelStreamingMode"] = EnumValue{"ModelStreamingMode", "Default", 0};
     }
 
     if (DataModel::isLayerCollector(className_))
@@ -776,7 +850,12 @@ bool Instance::setParent(const std::shared_ptr<Instance>& newParent, std::string
 {
     if (destroyed_)
     {
-        error = "cannot parent a destroyed Instance";
+        // MEASURED: a client names the instance and both parents rather than
+        // describing the condition. NULL is literal -- a destroyed instance has
+        // no parent, and a client prints NULL there, not nil.
+        error = "The Parent property of " + name_
+              + " is locked, current parent: NULL, new parent "
+              + (newParent ? newParent->name() : std::string("NULL"));
         return false;
     }
     if (newParent && newParent.get() == this)
@@ -850,8 +929,84 @@ void Instance::clearProperty(std::string_view name)
     properties_.erase(std::string(name));
 }
 
+namespace
+{
+// Properties a client stores as a FLOAT32. Narrowed on write so a read cannot
+// hand back a double the engine never held -- the same defect CFrame's position
+// had, one level up.
+//
+// This is a NAME LIST rather than a rule because there is no type information to
+// drive one: the generated class table carries creatable/service names only. And
+// a blanket "narrow every number" would be WRONG -- a UserId of 1234567890 comes
+// back as 1234567936 through float32, so the safe default is to narrow nothing
+// and add names as they are measured.
+bool propertyIsFloat32(std::string_view name)
+{
+    return name == "Transparency" || name == "Reflectance"
+        || name == "BackgroundTransparency" || name == "Rotation";
+}
+
+// Material densities, as a client reports them through Mass. Plastic is the
+// BasePart default and the only one measured so far (RBX_64: a 1.1 x 2.2 x 3.3
+// part has Mass 5.5901999473571777, which is the volume times 0.7).
+double densityForMaterial(std::string_view material)
+{
+    if (material == "Plastic" || material == "SmoothPlastic" || material.empty()) return 0.7;
+    if (material == "Wood" || material == "WoodPlanks") return 0.35;
+    if (material == "Slate" || material == "Concrete") return 2.691;
+    if (material == "Brick" || material == "Cobblestone") return 2.0;
+    if (material == "Granite" || material == "Marble" || material == "Limestone") return 2.691;
+    if (material == "Metal" || material == "CorrodedMetal" || material == "DiamondPlate") return 7.85;
+    if (material == "Grass" || material == "Sand" || material == "Fabric") return 0.9;
+    if (material == "Ice" || material == "Glass") return 0.92;
+    if (material == "Neon" || material == "ForceField" || material == "Air") return 0.7;
+    return 0.7;
+}
+} // namespace
+
+// Mass is VOLUME x DENSITY on a client, not a constant. This host stored a flat
+// 8.0 -- the default part's volume at unit density -- so it ignored both the Size
+// that was set and the material. A 1.1 x 2.2 x 3.3 Plastic part reported 8 where
+// a client reports 5.5901999473571777. Measured, RBX_64.
+void Instance::refreshMass()
+{
+    if (!DataModel::classIsA(className_, "BasePart"))
+        return;
+    const auto size = properties_.find("Size");
+    if (size == properties_.end())
+        return;
+    const Vector3* extent = std::get_if<Vector3>(&size->second);
+    if (!extent)
+        return;
+    std::string material = "Plastic";
+    if (const auto found = properties_.find("Material"); found != properties_.end())
+        if (const EnumValue* item = std::get_if<EnumValue>(&found->second))
+            material = item->itemName;
+    // NOTE: CustomPhysicalProperties should override the material density here.
+    // It is not wired in because that record's stored representation is not a
+    // plain Value alternative, and nobody has measured what a client reports for
+    // a part carrying one -- so this would be a guess on top of a guess.
+    const double density = densityForMaterial(material);
+    const double mass = static_cast<double>(
+        static_cast<float>(extent->x * extent->y * extent->z * density));
+    properties_["Mass"] = mass;
+    properties_["AssemblyMass"] = mass;
+}
+
 void Instance::setProperty(std::string name, Value value)
 {
+    if (const double* number = std::get_if<double>(&value); number && propertyIsFloat32(name))
+        value = static_cast<double>(static_cast<float>(*number));
+    // AnchorPoint is CLAMPED to [0, 1] by a client, not merely stored: setting
+    // 1.1 reads back 1, not 1.1000000238418579.
+    if (name == "AnchorPoint")
+    {
+        if (const UDim2* pair = std::get_if<UDim2>(&value))
+            value = UDim2{{std::clamp(pair->x.scale, 0.0, 1.0), pair->x.offset},
+                          {std::clamp(pair->y.scale, 0.0, 1.0), pair->y.offset}};
+        else if (const Vector2* point = std::get_if<Vector2>(&value))
+            value = Vector2{std::clamp(point->x, 0.0, 1.0), std::clamp(point->y, 0.0, 1.0)};
+    }
     if (name == "Name")
     {
         setName(valueToString(value));
@@ -881,6 +1036,8 @@ void Instance::setProperty(std::string name, Value value)
     {
         properties_[name] = std::move(value);
     }
+    if (name == "Size" || name == "Material" || name == "CustomPhysicalProperties")
+        refreshMass();
 
     if (owner_)
         owner_->emit({ModelEventType::PropertyChanged, shared_from_this(), {}, std::move(name)});
@@ -1000,6 +1157,15 @@ bool Instance::isA(std::string_view className) const
 
 std::string Instance::fullName() const
 {
+    // The DataModel is left OUT of a descendant's path -- Workspace.Part, not
+    // Game.Workspace.Part -- which is right, and which left the DataModel's own
+    // full name EMPTY. A client answers "Game", so a member miss on game read
+    //     NotAProperty is not a valid member of DataModel ""
+    // where a client says
+    //     NotAProperty is not a valid member of DataModel "Game"
+    if (!parent() && className() == "DataModel")
+        return "Game";
+
     std::vector<std::string> components;
     const Instance* current = this;
     while (current)
@@ -1081,8 +1247,11 @@ void Instance::removeChildPointer(const Instance* child)
 DataModel::DataModel()
 {
     root_ = std::shared_ptr<Instance>(new Instance(this, nextId_++, "DataModel"));
-    root_->name_ = "game";
-    root_->properties_["Name"] = std::string("game");
+    // Roblox names the DataModel "Game" with a capital G, even though the global
+    // that reaches it is spelled `game`. A script can read the Name and tell the
+    // difference; path lookups stay case-insensitive either way.
+    root_->name_ = "Game";
+    root_->properties_["Name"] = std::string("Game");
     createDefaultServices();
 }
 
@@ -1110,7 +1279,14 @@ std::shared_ptr<Instance> DataModel::getService(std::string_view className)
     }
 
     std::shared_ptr<Instance> service = createInstance(std::string(className));
-    service->name_ = std::string(className);
+    // A handful of services are NAMED differently from their class. RunService
+    // reports "Run Service", with a space -- measured on a client -- so a probe
+    // reading .Name sees something the class name does not give it.
+    static const std::unordered_map<std::string, std::string> spacedNames = {
+        {"RunService", "Run Service"},
+    };
+    const auto named = spacedNames.find(std::string(className));
+    service->name_ = named != spacedNames.end() ? named->second : std::string(className);
     service->properties_["Name"] = service->name_;
     std::string error;
     service->setParent(root_, error);
@@ -1240,6 +1416,11 @@ bool DataModel::isRenderablePart(std::string_view className)
 bool DataModel::isGuiObject(std::string_view className)
 {
     return classIsA(className, "GuiObject");
+}
+
+bool DataModel::isGuiBase2d(std::string_view className)
+{
+    return classIsA(className, "GuiBase2d");
 }
 
 bool DataModel::isGuiButton(std::string_view className)
@@ -1428,17 +1609,44 @@ CFrame valueToCFrame(const Value& value, CFrame fallback)
 
 CFrame cframeFromEuler(double xRadians, double yRadians, double zRadians, Vector3 position)
 {
-    const double cx = std::cos(xRadians), sx = std::sin(xRadians);
-    const double cy = std::cos(yRadians), sy = std::sin(yRadians);
-    const double cz = std::cos(zRadians), sz = std::sin(zRadians);
+    // *** THE WHOLE ROUND TRIP IS float32, INCLUDING THE INPUT ANGLE. ***
+    //
+    // A client stores a CFrame as twelve float32s, so the rotation basis below
+    // is float32 and ToEulerAnglesXYZ extracts from float32. The part that is
+    // easy to get wrong -- and that a first attempt DID get wrong -- is the
+    // ANGLE ITSELF: CFrame.Angles takes float parameters, so the argument is
+    // narrowed BEFORE the trig, not after.
+    //
+    // Measured against Studio at three angles, which separate the candidates
+    // cleanly:
+    //
+    //                       0.2                    0.1                    1/3
+    //   Studio              0.19999998807907104    0.10000000149011612    0.3333333432674408
+    //   round the RESULT    0.20000000298023224 X  0.10000000149011612    0.3333333432674408   2/3
+    //   f32 basis only      0.19999998807907104    0.099999994039535522 X 0.33333331346511841 X 1/3
+    //   f32 IN and out      0.19999998807907104    0.10000000149011612    0.3333333432674408   3/3
+    //
+    // Note the middle row: narrowing only the basis, which is the obvious
+    // reading of "store it as float32", is right at 0.2 and WRONG at the other
+    // two. And note the top row: rounding the answer on the way out is right at
+    // 0.1 and 1/3 and wrong at 0.2, because float32(0.2) = 0.20000000298023224
+    // while a client answers one float32 ULP BELOW that. Neither halfway model
+    // survives all three; only narrowing at both ends does.
+    const auto r = [](double v) { return static_cast<double>(static_cast<float>(v)); };
 
-    // Roblox CFrame.Angles uses XYZ intrinsic rotations. This matrix is adequate for the offline model.
+    const double ax = r(xRadians), ay = r(yRadians), az = r(zRadians);
+    const double cx = r(std::cos(ax)), sx = r(std::sin(ax));
+    const double cy = r(std::cos(ay)), sy = r(std::sin(ay));
+    const double cz = r(std::cos(az)), sz = r(std::sin(az));
+
+    // Roblox CFrame.Angles uses XYZ intrinsic rotations. Each product is
+    // rounded as it is formed, the way a float32 matrix accumulates.
     CFrame frame;
     frame.position = position;
     frame.rotation = {
-        cy * cz, -cy * sz, sy,
-        sx * sy * cz + cx * sz, -sx * sy * sz + cx * cz, -sx * cy,
-        -cx * sy * cz + sx * sz, cx * sy * sz + sx * cz, cx * cy,
+        r(cy * cz), r(-cy * sz), sy,
+        r(r(r(sx * sy) * cz) + r(cx * sz)), r(r(-r(r(sx * sy) * sz)) + r(cx * cz)), r(-r(sx * cy)),
+        r(r(-r(r(cx * sy) * cz)) + r(sx * sz)), r(r(r(cx * sy) * sz) + r(sx * cz)), r(cx * cy),
     };
     return frame;
 }
@@ -1461,10 +1669,21 @@ CFrame multiply(const CFrame& left, const CFrame& right)
 
 Vector3 transformPoint(const CFrame& frame, const Vector3& point)
 {
+    // FLOAT32 THROUGHOUT, rounding after every multiply and add -- the same rule
+    // RBX_61 pinned for Lerp. Accumulating in double and rounding once gives
+    // (cf * cf2).X = 3.1400697231292725 where a client says 3.1400694847106934.
+    // Narrowing the CFrame's stored position (which is the root defect, RBX_62)
+    // is necessary but NOT sufficient for this one: with the position already
+    // float32 the answer was still the double-accumulated value, so the
+    // accumulation width is a second, independent difference.
+    const auto r = [](double v) { return static_cast<double>(static_cast<float>(v)); };
+    const auto axis = [&r](double base, double a, double x, double b, double y, double c, double z) {
+        return r(r(r(base + r(a * x)) + r(b * y)) + r(c * z));
+    };
     return {
-        frame.position.x + frame.rotation[0] * point.x + frame.rotation[1] * point.y + frame.rotation[2] * point.z,
-        frame.position.y + frame.rotation[3] * point.x + frame.rotation[4] * point.y + frame.rotation[5] * point.z,
-        frame.position.z + frame.rotation[6] * point.x + frame.rotation[7] * point.y + frame.rotation[8] * point.z,
+        axis(frame.position.x, frame.rotation[0], point.x, frame.rotation[1], point.y, frame.rotation[2], point.z),
+        axis(frame.position.y, frame.rotation[3], point.x, frame.rotation[4], point.y, frame.rotation[5], point.z),
+        axis(frame.position.z, frame.rotation[6], point.x, frame.rotation[7], point.y, frame.rotation[8], point.z),
     };
 }
 } // namespace roblox

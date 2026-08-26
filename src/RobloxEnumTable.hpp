@@ -1,11 +1,14 @@
-// Generated from the Roblox API dump by tools/gen_enum_table.py in the
-// luraph-deob repo. Do not edit by hand.
+// Generated from the Roblox API dump by tools/gen_enum_table.py.
+// Do not edit by hand.
 //
-// 620 enums, 3585 items, each with its real numeric value.
+// 622 enums, 3585 items, each with its real numeric value. Verified against a
+// live client: Enum:GetEnums() returns exactly these 622 names.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -73,6 +76,7 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"AssetType", {{"Image", 1}, {"TShirt", 2}, {"Audio", 3}, {"Mesh", 4}, {"Lua", 5}, {"Hat", 8}, {"Place", 9}, {"Model", 10}, {"Shirt", 11}, {"Pants", 12}, {"Decal", 13}, {"Head", 17}, {"Face", 18}, {"Gear", 19}, {"Badge", 21}, {"Animation", 24}, {"Torso", 27}, {"RightArm", 28}, {"LeftArm", 29}, {"LeftLeg", 30}, {"RightLeg", 31}, {"Package", 32}, {"GamePass", 34}, {"Plugin", 38}, {"MeshPart", 40}, {"HairAccessory", 41}, {"FaceAccessory", 42}, {"NeckAccessory", 43}, {"ShoulderAccessory", 44}, {"FrontAccessory", 45}, {"BackAccessory", 46}, {"WaistAccessory", 47}, {"ClimbAnimation", 48}, {"DeathAnimation", 49}, {"FallAnimation", 50}, {"IdleAnimation", 51}, {"JumpAnimation", 52}, {"RunAnimation", 53}, {"SwimAnimation", 54}, {"WalkAnimation", 55}, {"PoseAnimation", 56}, {"EarAccessory", 57}, {"EyeAccessory", 58}, {"EmoteAnimation", 61}, {"Video", 62}, {"TShirtAccessory", 64}, {"ShirtAccessory", 65}, {"PantsAccessory", 66}, {"JacketAccessory", 67}, {"SweaterAccessory", 68}, {"ShortsAccessory", 69}, {"LeftShoeAccessory", 70}, {"RightShoeAccessory", 71}, {"DressSkirtAccessory", 72}, {"FontFamily", 73}, {"EyebrowAccessory", 76}, {"EyelashAccessory", 77}, {"MoodAnimation", 78}, {"DynamicHead", 79}, {"FaceMakeup", 88}, {"LipMakeup", 89}, {"EyeMakeup", 90}, {"AvatarBackground", 92}, {"TextDocument", 93}}},
         {"AssetTypeVerification", {{"Default", 1}, {"ClientOnly", 2}, {"Always", 3}}},
         {"AudioApiRollout", {{"Disabled", 0}, {"Automatic", 1}, {"Enabled", 2}}},
+        {"AudioCaptureMode", {}},
         {"AudioChannelLayout", {{"Mono", 0}, {"Stereo", 1}, {"Quad", 2}, {"Surround_5", 3}, {"Surround_5_1", 4}, {"Surround_7_1", 5}, {"Surround_7_1_4", 6}}},
         {"AudioFilterType", {{"Peak", 0}, {"LowShelf", 1}, {"HighShelf", 2}, {"Lowpass12dB", 3}, {"Lowpass24dB", 4}, {"Lowpass48dB", 5}, {"Highpass12dB", 6}, {"Highpass24dB", 7}, {"Highpass48dB", 8}, {"Bandpass", 9}, {"Notch", 10}, {"Lowpass6dB", 11}}},
         {"AudioPositionType", {{"Parent", 0}, {"Instance", 1}}},
@@ -297,6 +301,7 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"InputSink", {{"None", 0}, {"Activate", 1}, {"All", 100}}},
         {"InputType", {{"NoInput", 0}, {"Constant", 12}, {"Sin", 13}}},
         {"InstanceFileSyncStatus", {{"NotSynced", 0}, {"Errored", 1}, {"SyncedAsRoot", 2}, {"SyncedAsDescendant", 3}, {"AncestorErrored", 4}}},
+        {"IntentReplicability", {}},
         {"IntermediateMeshGenerationResult", {{"HighQualityMesh", 0}}},
         {"InternalVideoUsage", {{"Default", 0}, {"WatchPage", 1}, {"HomeCarousel", 2}, {"FeatureTileAd", 3}}},
         {"InterpolationThrottlingMode", {{"Default", 0}, {"Disabled", 1}, {"Enabled", 2}}},
@@ -640,7 +645,20 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
     return members;
 }
 
-// Items of one enum, or nullptr when the enum is not in the dump.
+// Every enum type name, sorted -- the backing list for Enum:GetEnums().
+inline const std::vector<std::string>& names()
+{
+    static const std::vector<std::string> all = [] {
+        std::vector<std::string> result;
+        result.reserve(table().size());
+        for (const auto& entry : table())
+            result.push_back(entry.first);
+        std::sort(result.begin(), result.end());
+        return result;
+    }();
+    return all;
+}
+
 inline const std::vector<EnumMember>* members(std::string_view name)
 {
     const auto& all = table();
@@ -648,6 +666,12 @@ inline const std::vector<EnumMember>* members(std::string_view name)
     if (found == all.end())
         return nullptr;
     return &found->second;
+}
+
+// Whether an enum type of this name exists at all.
+inline bool exists(std::string_view name)
+{
+    return members(name) != nullptr;
 }
 
 // Numeric value of one item, or -1 when unknown.

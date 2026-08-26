@@ -1,14 +1,20 @@
 #include "HttpClient.hpp"
 
+#include "RawHttpTransport.hpp"
+
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
+#include <mutex>
+#include <random>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <winhttp.h>
+#include <bcrypt.h>
 #endif
 
 namespace http
@@ -26,7 +32,7 @@ Response offlineResponse(const Request& request)
     response.success = true;
     response.statusCode = 200;
     response.statusMessage = "OK";
-    response.body = R"({"user-agent":"Roblox/WinInet","offline":true})";
+    response.body = std::string(R"({"user-agent":")") + userAgent() + R"(","offline":true})";
     response.headers.emplace_back("Content-Type", "application/json");
     (void)request;
     return response;
@@ -114,7 +120,7 @@ Response performWindows(const Request& request)
     const bool secure = components.nScheme == INTERNET_SCHEME_HTTPS;
 
     HandleGuard session;
-    session.handle = WinHttpOpen(widen(kDefaultUserAgent).c_str(),
+    session.handle = WinHttpOpen(widen(userAgent()).c_str(),
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session.handle)
     {
@@ -140,21 +146,51 @@ Response performWindows(const Request& request)
         return response;
     }
 
-    // Roblox sends its own User-Agent; WinHttpOpen already set it, so only add
-    // one here when the script asked for something specific.
+    // gzip and deflate are advertised below, so they have to be decodable --
+    // otherwise the first server that honours the header hands back a body of
+    // binary noise. WinHTTP has no zstd decoder, so a zstd response would still
+    // arrive compressed; the header says zstd because the real client's does,
+    // and dropping it to be safe would be the one difference a server can see.
+#if defined(WINHTTP_OPTION_DECOMPRESSION)
+    DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
+    WinHttpSetOption(requestHandle.handle, WINHTTP_OPTION_DECOMPRESSION, &decompression,
+        sizeof(decompression));
+#endif
+
+    // The headers a real client sends, in the order it sends them. Anything the
+    // script set explicitly wins; the rest are filled in, because a request
+    // missing them is distinguishable from the real client by any server that
+    // bothers to look. Host is WinHTTP's -- it comes from the URL.
     std::wstring headerBlock;
-    bool sawUserAgent = false;
+    std::vector<std::string> supplied;
+    supplied.reserve(request.headers.size());
     for (const auto& [name, value] : request.headers)
     {
         std::string lowered = name;
         std::transform(lowered.begin(), lowered.end(), lowered.begin(),
             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (lowered == "user-agent")
-            sawUserAgent = true;
+        supplied.push_back(std::move(lowered));
         headerBlock += widen(name + ": " + value + "\r\n");
     }
-    if (!sawUserAgent)
-        headerBlock += widen(std::string("User-Agent: ") + kDefaultUserAgent + "\r\n");
+
+    const std::pair<const char*, std::string> defaults[] = {
+        {"Accept", kDefaultAccept},
+        {"Accept-Encoding", kDefaultAcceptEncoding},
+        {"Cache-Control", kDefaultCacheControl},
+        {"User-Agent", userAgent()},
+        {"Roblox-Id", kDefaultRobloxId},
+        {"traceparent", newTraceparent()},
+        {"Connection", kDefaultConnection},
+    };
+    for (const auto& [name, value] : defaults)
+    {
+        std::string lowered = name;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (std::find(supplied.begin(), supplied.end(), lowered) != supplied.end())
+            continue;
+        headerBlock += widen(std::string(name) + ": " + value + "\r\n");
+    }
 
     if (!headerBlock.empty())
     {
@@ -225,6 +261,101 @@ Response performWindows(const Request& request)
 #endif
 } // namespace
 
+namespace
+{
+// Trace ids come from the system CSPRNG, not a PRNG.
+//
+// This is a fingerprinting question, not a correctness one. A Mersenne
+// Twister's state is recoverable from a few hundred consecutive outputs, so a
+// server collecting enough of these could predict every later trace id -- which
+// no real client's ids would allow. std::random_device also yields only 32 bits
+// per call on MSVC, which would have capped the whole stream at 2^32 seeds.
+bool systemRandom(void* out, std::size_t size)
+{
+#if defined(_WIN32)
+    return BCryptGenRandom(nullptr, static_cast<PUCHAR>(out), static_cast<ULONG>(size),
+               BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+        == 0;
+#else
+    (void)out;
+    (void)size;
+    return false;
+#endif
+}
+} // namespace
+
+std::string newTraceparent()
+{
+    // A real client mints a new trace context per request. Copying a captured
+    // one verbatim would stamp every request the emulator ever sends with the
+    // same trace id -- a sharper fingerprint than sending no header at all.
+    std::uint64_t words[3]{};
+    if (!systemRandom(words, sizeof(words)))
+    {
+        // Only if the CSPRNG is unavailable. Still unpredictable enough to be
+        // unique per request, which is what the header has to be.
+        static std::mutex mutex;
+        static std::mt19937_64 engine(std::random_device{}());
+        const std::lock_guard<std::mutex> lock(mutex);
+        for (std::uint64_t& word : words)
+            word = engine();
+    }
+    // The spec rejects an all-zero trace-id or parent-id. Astronomically
+    // unlikely, but it is a validity rule, so it is enforced rather than
+    // assumed: setting one bit keeps the value random and makes it legal.
+    if (words[0] == 0 && words[1] == 0)
+        words[0] = 1;
+    if (words[2] == 0)
+        words[2] = 1;
+
+    // Lower-case hex throughout: the spec's HEXDIGLC admits 0-9 and a-f only,
+    // so %x is required here and %X would emit an invalid header.
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "00-%016llx%016llx-%016llx-00",
+        static_cast<unsigned long long>(words[0]), static_cast<unsigned long long>(words[1]),
+        static_cast<unsigned long long>(words[2]));
+    return buffer;
+}
+
+// Player by default, matching a normal game client.
+std::atomic<bool> gStudioUserAgent{false};
+std::atomic<RequestForm> gRequestForm{RequestForm::Roblox};
+
+void setRequestForm(RequestForm form)
+{
+    gRequestForm.store(form);
+}
+
+RequestForm requestForm()
+{
+    return gRequestForm.load();
+}
+
+std::string executorSessionId()
+{
+    return std::string("{\"GameId\":\"") + kExecutorGameId + "\"}";
+}
+
+std::string outgoingUserAgent()
+{
+    return requestForm() == RequestForm::Executor ? std::string(kExecutorUserAgent) : userAgent();
+}
+
+void setUserAgentStudio(bool studio)
+{
+    gStudioUserAgent.store(studio);
+}
+
+bool userAgentIsStudio()
+{
+    return gStudioUserAgent.load();
+}
+
+std::string userAgent()
+{
+    return std::string(userAgentIsStudio() ? kUserAgentStudio : kUserAgentPlayer) + kUserAgentDetail;
+}
+
 void setOnlineEnabled(bool enabled)
 {
     gOnline.store(enabled);
@@ -241,6 +372,12 @@ Response perform(const Request& request)
         return offlineResponse(request);
 
 #if defined(_WIN32)
+    // The raw transport first: it is the only one that writes the header block
+    // in the order a real client sends it. It declines URLs it does not speak,
+    // and WinHTTP stays as the fallback for those.
+    http::raw::Outcome direct = http::raw::perform(request);
+    if (direct.attempted)
+        return direct.response;
     return performWindows(request);
 #else
     Response response;

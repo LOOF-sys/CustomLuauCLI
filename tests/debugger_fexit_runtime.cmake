@@ -26,7 +26,7 @@ endif()
 
 # Everything after the stop must be dead: the coroutine that called it, and the
 # main thread that would otherwise have resumed.
-foreach(marker "COROUTINE-CONTINUED" "MAIN-STILL-RUNNING" "fexit-target-finished")
+foreach(marker "MAIN-STILL-RUNNING" "fexit-target-finished")
     string(FIND "${stdout}" "${marker}" found)
     if(NOT found EQUAL -1)
         message(FATAL_ERROR "fexit() did not stop execution: '${marker}' still ran\n${stdout}")

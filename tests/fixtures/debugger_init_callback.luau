@@ -1,21 +1,26 @@
 --!nolint
--- Arms every breakpoint from Lua, on the first instruction of the debugged
--- thread, so the command line only has to name this file.
+-- The --debugger setup script. It runs ONCE, before the guest, and registers
+-- handlers with xdebug.connect; it is never re-entered per stop. Each handler
+-- is function(context, reason, ...) and drives control flow through context.
 
-if context.event == "init" then
-    xdebug.addbreak("table",  { name = "config", access = "both" })
-    xdebug.addbreak("global", { name = "armedGlobal", access = "write" })
-    xdebug.addbreak("line",   { line = 12 })
-
-    -- Arm one and take it straight back off, to prove removebreak matches on
-    -- the value it was created with.
-    xdebug.addbreak("global", { name = "neverWatched", access = "write" })
-    local removed = xdebug.removebreak("global", { name = "neverWatched" })
-    print("INIT-ARMED removed=" .. tostring(removed) .. " count=" .. tostring(#xdebug.list()))
-    resume()
-    return
+local function onStop(context, reason)
+    print(string.format("STOP kind=%s reason=%s name=%s value=%s line=%d",
+        context.kind, reason, tostring(context.name), tostring(context.value), context.line))
+    context.resume()
 end
 
-print(string.format("INIT-STOP kind=%s event=%s name=%s key=%s line=%d",
-    context.kind, context.event, tostring(context.name), tostring(context.key), context.line))
-resume()
+xdebug.connect("watch", onStop, "armedGlobal", "access")
+
+-- Register a handler, then disconnect it, to prove the handle round-trips and
+-- that a disconnected registration never fires.
+local gone = xdebug.connect("watch", function() end, "neverWatched", "write")
+print("DISCONNECT ok=" .. tostring(xdebug.disconnect(gone)))
+
+xdebug.connect("execution", function(context, reason)
+    if reason == "breakpoint" then
+        print("LINE reason=" .. reason)
+    end
+    context.resume()
+end, "line")
+
+print("SETUP-DONE")

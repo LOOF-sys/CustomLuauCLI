@@ -42,8 +42,32 @@ public:
     void enableSteppingNow();
 
     // Stop at the next line, the way a callback's own step() does. Used by
-    // xdebug.envlog's debug mode.
+    // Capture the integrated global environment for `thread` -- every name the
+    // default environment exports before the program runs. Called once the
+    // --roblox / --executor surface is fully installed and immediately before
+    // the program's first instruction, which is the only moment the set means
+    // "what the environment provides" rather than "what exists now".
+    void captureIntegratedGlobals(lua_State* thread);
+
+    // --envdump's debug mode: stop the debugger instead of writing a line.
     void breakAtNextLine(lua_State* state, const char* label = nullptr);
+
+    // connect("monitor", cb, "error"): stop on every error, including ones a pcall
+    // would swallow, with the failing operation's cause and operands in
+    // .
+    // protectedCall distinguishes an error a pcall is about to swallow from
+    // the one that ENDS THE RUN. Only the first used to fire, so a debugger
+    // script had no way to learn the run had finished -- which is the one thing
+    // it needs in order to print a summary.
+    void onError(lua_State* state, const char* message, bool protectedCall = true);
+    void setCatching(bool enabled);
+    [[nodiscard]] bool catching() const;
+
+    // The run has ended, with `error` empty on success. Fires the same
+    // connect("monitor", cb, "error") registrations with ctx.protected = false.
+    // Separate from onError because it runs on the debugger's OWN state after
+    // everything is over, never on a thread that is mid-unwind.
+    void onRunFinished(const char* error);
 
     // The callback script named on the command line. Every debugger session --
     // one per thread -- starts with it.

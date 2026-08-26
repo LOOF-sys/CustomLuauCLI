@@ -10,8 +10,10 @@
 #include "lfunc.h"
 #include "lgc.h"
 #include "lstate.h"
+#include "lstring.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cctype>
 #include <cstdint>
@@ -37,13 +39,14 @@ namespace roblox
 {
 // Defined in RobloxDebugger.cpp.
 bool debuggerInCallback() noexcept;
+bool debuggerEnvIsCalling(lua_State* state) noexcept;
 
 namespace
 {
 template<typename... Args>
 [[noreturn]] int raiseLuaError(lua_State* state, const char* format, Args&&... args)
 {
-    // Report before throwing: --env-log wants errors a pcall will swallow, and
+    // Report before throwing: --envdump wants errors a pcall will swallow, and
     // once luaL_error unwinds there is nothing left to look at.
     if (vmCaptureWantsEnvironmentErrors())
     {
@@ -69,6 +72,50 @@ std::vector<std::string_view> splitPath(std::string_view path)
 }
 
 constexpr const char* kWorkspaceRoot = "workspace";
+
+// The trampoline newcclosure installs to make a Lua function look native.
+// Published so a call log can exclude it: wrapping a Lua function is the only
+// way a script can manufacture a C closure, so it is the only exclusion such a
+// log needs. Set when the executor surface is installed.
+const void* gForwardClosureFunction = nullptr;
+
+// Set from --no-sandbox. Lifts the ./workspace confinement for the file
+// routines; see useRealFiles() below for who can reach them at all.
+std::atomic<bool> gWorkspaceUnconfined{false};
+
+// Set when the executor surface was taken out of the guest's tables and handed
+// to the debugger environment alone -- the --roblox --debugger case. There the
+// guest cannot name writefile at all, so every call is the operator's own.
+std::atomic<bool> gDebuggerOwnsFileSurface{false};
+
+// Whether a file call works on real files rather than the in-memory ones.
+//
+// It used to be `debuggerInCallback()` alone, which asks "are we inside an
+// xdebug callback right now". That is the wrong question. A hook the debugger
+// script installs -- hookfunction(loadstring, ...) -- runs during GUEST
+// execution, so the answer was false and the write went silently to the virtual
+// filesystem: readfile could read it straight back, nothing reached the disk,
+// and no error was raised. Files written from the debugger script's top level
+// were not even visible to its own hooks, which reported "virtual file does not
+// exist" for a file that did exist.
+//
+// What matters is whose code is calling, not where the interpreter happens to
+// be. When the executor surface belongs to the debugger alone, only the
+// operator can call these, hooks included.
+// Two environments, two answers:
+//
+//   the debugger's own code   -- setup script, and any hook it installed --
+//                                always writes real files. It is the operator.
+//   the program under study    -- virtual filesystem, unless --no-sandbox says
+//                                the executor environment may touch the disk.
+//
+// Either way the write stays inside ./workspace until --no-sandbox lifts that
+// too, so "can write at all" and "can write anywhere" stay separate questions.
+bool useRealFiles(lua_State* state) noexcept
+{
+    return debuggerInCallback() || debuggerEnvIsCalling(state) || gDebuggerOwnsFileSurface.load()
+        || gWorkspaceUnconfined.load();
+}
 
 std::optional<std::string> virtualPath(lua_State* state, int index)
 {
@@ -114,12 +161,54 @@ std::optional<std::filesystem::path> workspaceFile(lua_State* state, int index)
     if (text.empty() || text == "." || text == "./" || text == "/")
         return std::filesystem::path(kWorkspaceRoot);
 
+    if (gWorkspaceUnconfined.load())
+    {
+        // An absolute path is taken as given; a relative one still lands under
+        // ./workspace, so scripts that work today keep working.
+        const std::filesystem::path direct(text);
+        std::error_code error;
+        if (direct.is_absolute())
+        {
+            std::filesystem::create_directories(direct.parent_path(), error);
+            return direct;
+        }
+        std::filesystem::create_directories(kWorkspaceRoot, error);
+        return std::filesystem::path(kWorkspaceRoot) / direct;
+    }
+
     const auto relative = virtualPath(state, index);
     if (!relative)
         return std::nullopt;
     std::error_code error;
     std::filesystem::create_directories(kWorkspaceRoot, error);
     return std::filesystem::path(kWorkspaceRoot) / *relative;
+}
+
+// `workspace` is relative, so it resolves against the process's working
+// directory. A refusal that does not say which directory sends people looking
+// for a file that was written somewhere else entirely.
+std::string workspaceRootDescription()
+{
+    std::error_code error;
+    const std::filesystem::path absolute = std::filesystem::absolute(kWorkspaceRoot, error);
+    return error ? std::string(kWorkspaceRoot) : absolute.string();
+}
+
+// Said once, the first time a write lands in memory instead of on disk. The
+// virtual filesystem is a deliberate and tested property of --executor, but a
+// write that reports success and leaves nothing behind is indistinguishable
+// from a broken tool, which is how it has been read more than once.
+void noteVirtualWrite(const char* routine)
+{
+    static std::atomic<bool> said{false};
+    if (said.exchange(true))
+        return;
+    std::fprintf(stderr,
+        "note: %s wrote to the in-memory executor filesystem, not to disk, "
+        "so nothing is left behind when the run ends.\n"
+        "      Pass --no-sandbox to write real files; relative paths land in %s.\n",
+        routine, workspaceRootDescription().c_str());
+    std::fflush(stderr);
 }
 
 // Call a wrapped function and, if it raises, put back the position prefix the
@@ -375,6 +464,30 @@ struct ExecutorEnvironment::Impl
     // Set only while xdebug.hookfunc is delegating to hookfunction.
     bool concealHook = false;
 
+    // Frames hidden by an in-progress secure_call, as inclusive CallInfo offsets
+    // from base_ci. The frames stay physically on the stack -- so the call
+    // returns normally -- and only the stealth walkers skip them, exactly like a
+    // hook's frames. A stack (vector) because secure_calls nest.
+    std::vector<std::pair<std::ptrdiff_t, std::ptrdiff_t>> hiddenFrameRanges;
+
+    // Whether the frame at physical level `phys` (from state->ci) is inside an
+    // active secure_call range. Offsets from base_ci are stable across the
+    // stack/CallInfo reallocation a nested call may trigger, since the frames are
+    // never removed. Disabled for the debugger, which sees the true stack.
+    [[nodiscard]] bool isHiddenFrameLevel(lua_State* state, int phys) const
+    {
+        if (phys < 0 || hiddenFrameRanges.empty() || atDebuggerLevel())
+            return false;
+        const CallInfo* ci = state->ci - phys;
+        if (ci < state->base_ci)
+            return false;
+        const std::ptrdiff_t offset = ci - state->base_ci;
+        for (const auto& range : hiddenFrameRanges)
+            if (offset >= range.first && offset <= range.second)
+                return true;
+        return false;
+    }
+
     [[nodiscard]] HookRecord* hookRecordFor(lua_State* state, int index)
     {
         if (!lua_isfunction(state, index))
@@ -395,6 +508,12 @@ struct ExecutorEnvironment::Impl
     // Leaves the resolved function on the stack and returns its index.
     [[nodiscard]] int resolveConcealed(lua_State* state, int index)
     {
+        // A debugger callback is the operator, not the program: it sees the real
+        // state, so a concealed hook is not resolved to its original for it. The
+        // guest -- the program being deobfuscated -- gets the concealed view, so
+        // it cannot tell the function was hooked.
+        if (atDebuggerLevel())
+            return lua_absindex(state, index);
         HookRecord* record = hookRecordFor(state, index);
         if (!record || !record->concealed || record->originalRef == LUA_NOREF)
             return lua_absindex(state, index);
@@ -547,7 +666,13 @@ struct ExecutorEnvironment::Impl
             lua_pushboolean(state, write);
             lua_pushvalue(state, -3); // the original function
             lua_pushstring(state, name);
-            lua_pushcclosure(state, &lBufferWatcher, "buffer.watch", 4);
+            // Named for the function it replaces, not for the wrapper. The
+            // wrapper is an implementation detail: reporting "buffer.watch"
+            // as the callee gave a name no Roblox client has, and made
+            // buffer.writeu8 look absent from a call log while an invented
+            // function appeared in its place. `name` is a static literal, so
+            // the pointer outlives the closure.
+            lua_pushcclosure(state, &lBufferWatcher, name, 4);
             lua_setfield(state, -3, name);
             lua_pop(state, 1); // the original left by lua_getfield
         };
@@ -564,6 +689,26 @@ struct ExecutorEnvironment::Impl
     {
         debugNames.emplace_back(text);
         return debugNames.back().c_str();
+    }
+
+    // The debug-introspection wrappers that conceal hooks, restricted to the
+    // members a real Roblox client actually has.
+    //
+    // Only `info` and `traceback` qualify. The rest of the introspection surface
+    // -- getproto, getconstants, getlocals and friends -- does not exist on
+    // Roblox, so keeping it in the guest to conceal hooks would itself be the
+    // giveaway: the guest could count `debug` or test `debug.getproto` and know
+    // a debugger was attached. There is nothing to conceal from a function the
+    // guest cannot reach, and these stay in the debugger environment, where the
+    // operator still sees the truth.
+    static bool keepInGuest(const std::string& parentPath, const std::string& leaf)
+    {
+        if (parentPath != "debug")
+            return false;
+        static const std::unordered_set<std::string> concealing = {
+            "info", "traceback",
+        };
+        return concealing.count(leaf) != 0;
     }
 
     void setFunction(std::string_view path, lua_CFunction function, bool replace = false)
@@ -689,6 +834,10 @@ struct ExecutorEnvironment::Impl
     // registered hook closure. These frames are what a stack walk must hide.
     static bool isMachineryFunction(lua_State* state, Impl* self, int index)
     {
+        // The debugger sees the true stack, hook and gadget frames included; only
+        // the guest's own introspection has them hidden.
+        if (atDebuggerLevel())
+            return false;
         if (!lua_isfunction(state, index))
             return false;
         const Closure* cl = static_cast<const Closure*>(lua_topointer(state, index));
@@ -696,7 +845,9 @@ struct ExecutorEnvironment::Impl
             return false;
         if (cl->isC)
         {
-            if (cl->c.f == &lHookDispatch || cl->c.f == &lCHookTrampoline)
+            // secure_call is the stealth gadget, so it is machinery like the hook
+            // dispatcher: its own [C] frame never shows in the guest's stack.
+            if (cl->c.f == &lHookDispatch || cl->c.f == &lCHookTrampoline || cl->c.f == &lSecureCall)
                 return true;
         }
         else if (self->trampolineProto && cl->l.p == self->trampolineProto)
@@ -726,7 +877,7 @@ struct ExecutorEnvironment::Impl
                 return -1;
             const bool machinery = isMachineryFunction(state, self, -1);
             lua_pop(state, 1);
-            if (!machinery && ++seen == visible)
+            if (!machinery && !self->isHiddenFrameLevel(state, phys) && ++seen == visible)
                 return phys;
         }
     }
@@ -838,7 +989,22 @@ struct ExecutorEnvironment::Impl
             }
         }
 
-        // Function form or level 0: forward the original arguments unchanged.
+        // Function form or level 0: forward the original arguments, except that
+        // a concealed hook answers for the function it replaced. Without this
+        // the guest reads the trampoline's own source and line back out of
+        // debug.info -- which is the whole hook, visible in one call, through
+        // the one introspection function a real Roblox client actually has.
+        if (self && !levelForm && lua_isfunction(state, 1))
+        {
+            const int resolved = self->resolveConcealed(state, 1);
+            if (resolved != 1)
+            {
+                lua_pushvalue(state, resolved);
+                lua_replace(state, 1);
+                lua_settop(state, realFn);
+            }
+        }
+
         lua_pushvalue(state, realFn);
         const int argc = realFn - 1;
         for (int i = 1; i <= argc; ++i)
@@ -874,7 +1040,7 @@ struct ExecutorEnvironment::Impl
         {
             const bool machinery = isMachineryFunction(state, self, -1);
             lua_pop(state, 1);
-            if (machinery)
+            if (machinery || self->isHiddenFrameLevel(state, phys))
                 continue;
             if (ar.what && std::strcmp(ar.what, "C") == 0)
                 continue;
@@ -956,7 +1122,7 @@ struct ExecutorEnvironment::Impl
         }
 
         // A chain of plain tables rather than an __index function: the debugger's
-        // environment snapshot and the --env-log collector both walk __index by
+        // environment snapshot and the --envdump collector both walk __index by
         // following it when it is a table, and a C function would make the whole
         // environment invisible to them.
         lua_newtable(state);
@@ -1020,6 +1186,14 @@ struct ExecutorEnvironment::Impl
             const int members = lua_gettop(state);
             for (const auto& [parentPath, leaf, originalRef] : tableAdditions)
             {
+                // The concealing debug library stays in the guest even under
+                // --roblox: its whole purpose is to hide the tooling's hooks from
+                // the program being deobfuscated, so removing it from the guest
+                // would defeat it. These wrappers behave exactly like stock Luau
+                // for a debugger callback (isMachineryFunction / resolveConcealed
+                // both no-op at debugger level), so the operator still sees truth.
+                if (keepInGuest(parentPath, leaf))
+                    continue;
                 lua_getfield(state, renv, parentPath.c_str());
                 if (!lua_istable(state, -1))
                 {
@@ -1119,6 +1293,7 @@ struct ExecutorEnvironment::Impl
         setFunction("checkclosure", &lIsExecutorClosure);
         setFunction("isourclosure", &lIsExecutorClosure);
         setFunction("newcclosure", &lNewCClosure);
+        gForwardClosureFunction = reinterpret_cast<const void*>(&lForwardClosure);
         setFunction("getrenv", &lGetRenv, true);
         setFunction("getgenv", &lGetGenvTable, true);
 
@@ -1174,6 +1349,11 @@ struct ExecutorEnvironment::Impl
                 set("lock", &lLock);
                 set("unlock", &lUnlock);
                 set("islocked", &lIsLocked);
+                // secure_call belongs to the debugger API, not the guest: a hook
+                // created in a debugger callback inherits this environment, so it
+                // reaches xdebug.secure_call while running stealthed against the
+                // guest. The guest never sees it.
+                set("secure_call", &lSecureCall);
             }
             lua_pop(globalState, 1);
 
@@ -1229,6 +1409,7 @@ struct ExecutorEnvironment::Impl
         setFunction("getrawmetatable", &lGetRawMetatable);
         setFunction("hookmetamethod", &lHookMetamethod);
         setFunction("getnamecallmethod", &lGetNamecallMethod);
+        setFunction("setnamecallmethod", &lSetNamecallMethod);
         setFunction("isreadonly", &lIsReadonly);
         setFunction("setrawmetatable", &lSetRawMetatable);
         setFunction("setreadonly", &lSetReadonly);
@@ -1451,6 +1632,16 @@ struct ExecutorEnvironment::Impl
             for (int i = 0; i < target->nupvalues; ++i)
                 setnilvalue(&target->l.uprefs[i]);
             luaC_objbarrier(state, target, target->l.p);
+
+            // The trampoline resolves `__hook_dispatch` through the running
+            // closure's own env. A guest Lua target keeps the guest env, which
+            // under --roblox does not carry the executor globals, so dispatch
+            // would find nil there. The closure now runs only the trampoline --
+            // its real body was cloned into the reference above, with its own
+            // env intact -- so pointing it at the executor env affects nothing
+            // but the dispatch lookup.
+            lua_getref(state, self->genvRef);
+            lua_setfenv(state, 1);
         }
 
         // Keep the original so restorefunction can put it back, and note who
@@ -1661,6 +1852,47 @@ struct ExecutorEnvironment::Impl
         lua_pop(state, 2);
         lua_call(state, argc, LUA_MULTRET);
         return lua_gettop(state);
+    }
+
+    // secure_call(func, lvl, ...) -- call func with the `lvl` frames directly
+    // below this one hidden from the guest's own debug.info / traceback for the
+    // duration of the call, then revealed again on return. Frame 1 is the
+    // function that called secure_call; lvl 2 also hides its caller. This is the
+    // same spoof hookfunction uses (the frames are never removed, only skipped by
+    // the stealth walkers), so it composes with hooks and cannot corrupt the VM.
+    // secure_call's own [C] frame is machinery, hence invisible too.
+    static int lSecureCall(lua_State* state)
+    {
+        Impl* self = owner(state);
+        luaL_checktype(state, 1, LUA_TFUNCTION);
+        const int levels = lua_isnoneornil(state, 2) ? 1 : static_cast<int>(luaL_checkinteger(state, 2));
+        if (levels < 0)
+            return raiseLuaError(state, "secure_call: level must be >= 0");
+        const int extraArgs = lua_gettop(state) - 2; // forwarded to func
+
+        CallInfo* ci = state->ci;
+        const std::ptrdiff_t secureOffset = ci - state->base_ci;
+        int hide = levels;
+        const int available = static_cast<int>(ci - state->base_ci) - 1; // never hide base_ci
+        if (hide > available)
+            hide = available;
+
+        const bool pushed = self && hide > 0;
+        if (pushed)
+            self->hiddenFrameRanges.emplace_back(secureOffset - hide, secureOffset - 1);
+
+        luaL_checkstack(state, extraArgs + 1, "secure_call");
+        lua_pushvalue(state, 1);
+        for (int index = 0; index < extraArgs; ++index)
+            lua_pushvalue(state, 3 + index);
+        const int status = lua_pcall(state, extraArgs, LUA_MULTRET, 0);
+
+        if (pushed)
+            self->hiddenFrameRanges.pop_back();
+
+        if (status != LUA_OK)
+            lua_error(state); // propagate; the hidden range is already popped
+        return lua_gettop(state) - (2 + extraArgs);
     }
 
     static int lIsCClosure(lua_State* state)
@@ -2024,7 +2256,21 @@ struct ExecutorEnvironment::Impl
     // where UNC expects the value sitting in the first slot.
     static int lDebugGetStack(lua_State* state)
     {
-        const int level = levelArgument(state, 1);
+        Impl* self = owner(state);
+        // A numeric level is remapped to skip hook and secure_call frames, the
+        // same as debug.info -- otherwise a guest could read a hooked frame's
+        // stack that debug.info/traceback hide. The debugger sees the real
+        // stack (visibleToPhysical no-ops at debugger level).
+        int level;
+        if (lua_isnumber(state, 1) && self)
+        {
+            const int visible = static_cast<int>(lua_tointeger(state, 1));
+            level = visible >= 1 ? visibleToPhysical(state, self, visible) : visible;
+        }
+        else
+        {
+            level = levelArgument(state, 1);
+        }
         CallInfo* ci = level < 0 ? nullptr : frameAt(state, level);
         if (!ci)
             return raiseLuaError(state, lua_isfunction(state, 1)
@@ -2240,8 +2486,9 @@ struct ExecutorEnvironment::Impl
 
     // The Luau VM has no Lua 5.1 hook mechanism; it has a per-instruction
     // single-step callback. debug.sethook is emulated on top of that, and the
-    // previous callback is chained rather than replaced, because the symbolizer
-    // installs its own and must keep receiving every step.
+    // previous callback is chained rather than replaced, so anything else
+    // holding the step hook -- the env logger, the debugger -- keeps receiving
+    // every step.
     //
     // One behavioural difference the caller has to know about: luau_execute
     // selects its stepping and non-stepping dispatch loops from L->singlestep
@@ -2329,7 +2576,8 @@ struct ExecutorEnvironment::Impl
         if (lua_isnoneornil(state, 1))
         {
             // Clearing: only give back single-step if this hook is what turned
-            // it on. The symbolizer may be relying on it.
+            // it on. Another consumer -- the env logger or the debugger -- may
+            // be relying on it.
             if (self->enabledSingleStep)
             {
                 lua_singlestep(state, 0);
@@ -2482,11 +2730,12 @@ struct ExecutorEnvironment::Impl
 
     static int lReadFile(lua_State* state)
     {
-        if (debuggerInCallback())
+        if (useRealFiles(state))
         {
             const auto real = workspaceFile(state, 1);
             if (!real)
-                return raiseLuaError(state, "readfile path must stay inside the workspace folder");
+                return raiseLuaError(state, "readfile path must stay inside %s -- pass --no-sandbox to write outside it",
+                workspaceRootDescription().c_str());
             std::ifstream in(*real, std::ios::binary);
             if (!in)
                 return raiseLuaError(state, "file does not exist");
@@ -2517,11 +2766,12 @@ struct ExecutorEnvironment::Impl
 
     static int lWriteFile(lua_State* state)
     {
-        if (debuggerInCallback())
+        if (useRealFiles(state))
         {
             const auto real = workspaceFile(state, 1);
             if (!real)
-                return raiseLuaError(state, "writefile path must stay inside the workspace folder");
+                return raiseLuaError(state, "writefile path must stay inside %s -- pass --no-sandbox to write outside it",
+                workspaceRootDescription().c_str());
             std::size_t size = 0;
             const char* bytes = luaL_checklstring(state, 2, &size);
             if (!workspaceWrite(*real, std::string_view(bytes, size), false))
@@ -2537,6 +2787,7 @@ struct ExecutorEnvironment::Impl
         if (length > kMaxVirtualFileBytes)
             return raiseLuaError(state,
                 "writefile exceeds the 2 MB virtual file limit");
+        noteVirtualWrite("writefile");
         self->files[*path] = std::string(value, length);
         self->ensureVirtualParents(*path);
         return 0;
@@ -2544,11 +2795,12 @@ struct ExecutorEnvironment::Impl
 
     static int lAppendFile(lua_State* state)
     {
-        if (debuggerInCallback())
+        if (useRealFiles(state))
         {
             const auto real = workspaceFile(state, 1);
             if (!real)
-                return raiseLuaError(state, "appendfile path must stay inside the workspace folder");
+                return raiseLuaError(state, "appendfile path must stay inside %s -- pass --no-sandbox to write outside it",
+                workspaceRootDescription().c_str());
             std::size_t size = 0;
             const char* bytes = luaL_checklstring(state, 2, &size);
             if (!workspaceWrite(*real, std::string_view(bytes, size), true))
@@ -2561,6 +2813,7 @@ struct ExecutorEnvironment::Impl
             return raiseLuaError(state, "appendfile path must stay inside the virtual executor filesystem");
         std::size_t length = 0;
         const char* value = luaL_checklstring(state, 2, &length);
+        noteVirtualWrite("appendfile");
         std::string& stored = self->files[*path];
         if (stored.size() + length > kMaxVirtualFileBytes)
             return raiseLuaError(state,
@@ -2572,11 +2825,12 @@ struct ExecutorEnvironment::Impl
 
     static int lMakeFolder(lua_State* state)
     {
-        if (debuggerInCallback())
+        if (useRealFiles(state))
         {
             const auto real = workspaceFile(state, 1);
             if (!real)
-                return raiseLuaError(state, "makefolder path must stay inside the workspace folder");
+                return raiseLuaError(state, "makefolder path must stay inside %s -- pass --no-sandbox to write outside it",
+                workspaceRootDescription().c_str());
             std::error_code error;
             std::filesystem::create_directories(*real, error);
             return 0;
@@ -2592,7 +2846,7 @@ struct ExecutorEnvironment::Impl
 
     static int lIsFile(lua_State* state)
     {
-        if (debuggerInCallback())
+        if (useRealFiles(state))
         {
             const auto real = workspaceFile(state, 1);
             std::error_code error;
@@ -2607,7 +2861,7 @@ struct ExecutorEnvironment::Impl
 
     static int lIsFolder(lua_State* state)
     {
-        if (debuggerInCallback())
+        if (useRealFiles(state))
         {
             const auto real = workspaceFile(state, 1);
             std::error_code error;
@@ -2622,7 +2876,7 @@ struct ExecutorEnvironment::Impl
 
     static int lDeleteFile(lua_State* state)
     {
-        if (debuggerInCallback())
+        if (useRealFiles(state))
         {
             const auto real = workspaceFile(state, 1);
             std::error_code error;
@@ -2637,7 +2891,7 @@ struct ExecutorEnvironment::Impl
 
     static int lDeleteFolder(lua_State* state)
     {
-        if (debuggerInCallback())
+        if (useRealFiles(state))
         {
             const auto real = workspaceFile(state, 1);
             std::error_code error;
@@ -2659,7 +2913,7 @@ struct ExecutorEnvironment::Impl
 
     static int lListFiles(lua_State* state)
     {
-        if (debuggerInCallback())
+        if (useRealFiles(state))
         {
             const auto real = workspaceFile(state, 1);
             lua_newtable(state);
@@ -2863,6 +3117,27 @@ struct ExecutorEnvironment::Impl
         return 1;
     }
 
+    // setnamecallmethod(name) -- rewrite the method a __namecall is dispatching,
+    // from inside a hook on __namecall. The name lives in `L->namecall`, which is
+    // what lua_namecallatom reads and what every __namecall handler dispatches
+    // on, so replacing it redirects the call: read "New", write "Destroy", and
+    // the original handler runs Destroy. The string is interned, and the GC
+    // marks L->namecall, so it stays alive for the rest of the dispatch.
+    static int lSetNamecallMethod(lua_State* state)
+    {
+        size_t length = 0;
+        const char* name = luaL_checklstring(state, 1, &length);
+        // Only meaningful during a namecall. The VM does not clear the field
+        // after dispatch, so this catches a call made before any namecall has
+        // happened but not one made after an earlier dispatch -- there is no
+        // flag to read for that. Writing it then is harmless: the next NAMECALL
+        // overwrites it before anything dispatches on it.
+        if (!state->namecall)
+            luaL_error(state, "setnamecallmethod: not in a __namecall");
+        state->namecall = luaS_newlstr(state, name, length);
+        return 0;
+    }
+
     static int lIsReadonly(lua_State* state)
     {
         if (!lua_istable(state, 1))
@@ -2947,8 +3222,11 @@ struct ExecutorEnvironment::Impl
             }
         }
         lua_pop(state, 1);
+        // outgoingUserAgent, not userAgent: in --executor mode a script that
+        // does not set its own User-Agent must get the EXECUTOR's, and
+        // userAgent() answers the Roblox client's regardless of form.
         if (!sawUserAgent)
-            request.headers.emplace_back("User-Agent", http::kDefaultUserAgent);
+            request.headers.emplace_back("User-Agent", http::outgoingUserAgent());
 
         const http::Response response = http::perform(request);
         if (!response.error.empty())
@@ -3118,6 +3396,11 @@ struct ExecutorEnvironment::Impl
 
 ExecutorEnvironment::Impl* ExecutorEnvironment::Impl::gHookOwner = nullptr;
 
+bool executorIsForwardedClosure(const void* function) noexcept
+{
+    return function != nullptr && function == gForwardClosureFunction;
+}
+
 ExecutorEnvironment::ExecutorEnvironment(
     lua_State* globalState,
     CompileCallback compile,
@@ -3130,7 +3413,14 @@ ExecutorEnvironment::ExecutorEnvironment(
 {
     impl_->debugger = std::make_unique<Debugger>(globalState, std::move(compile));
     impl_->sandbox = sandbox;
+    // --no-sandbox is what an operator reaches for when they want the debugger
+    // to be able to write where they ask; before this it only froze globals and
+    // left every file write confined, which read as "--no-sandbox does nothing".
+    gWorkspaceUnconfined.store(!sandbox);
     impl_->exposeToGuest = exposeToGuest;
+    // The executor surface is the debugger's alone when it is not exposed to
+    // the guest, which is what makes real files safe to hand it.
+    gDebuggerOwnsFileSurface.store(!exposeToGuest);
     if (!debuggerScript.empty())
         impl_->debugger->setInitialCallbackPath(std::move(debuggerScript));
 }
@@ -3140,6 +3430,12 @@ ExecutorEnvironment::~ExecutorEnvironment() = default;
 void ExecutorEnvironment::install()
 {
     impl_->install();
+}
+
+void ExecutorEnvironment::setDebuggerCatching(bool enabled)
+{
+    if (impl_->debugger)
+        impl_->debugger->setCatching(enabled);
 }
 
 void ExecutorEnvironment::pushExecutorGlobals(lua_State* state)

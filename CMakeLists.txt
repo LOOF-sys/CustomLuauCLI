@@ -29,23 +29,16 @@ endif()
 
 if(CUSTOM_LUAU_STATIC_CRT)
     set(LUAU_STATIC_CRT ON CACHE BOOL "" FORCE)
-    set(MEDAL_STATIC_CRT ON CACHE BOOL "" FORCE)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 else()
     set(LUAU_STATIC_CRT OFF CACHE BOOL "" FORCE)
-    set(MEDAL_STATIC_CRT OFF CACHE BOOL "" FORCE)
 endif()
 
-# We embed Luau and Medal as libraries; their standalone applications/tests are unnecessary.
+# We embed Luau as a library; its standalone applications/tests are unnecessary.
 set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
 set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LUAU_BUILD_WEB OFF CACHE BOOL "" FORCE)
 set(LUAU_WERROR OFF CACHE BOOL "" FORCE)
-set(MEDAL_BUILD_CLI OFF CACHE BOOL "" FORCE)
-set(MEDAL_BUILD_SERVER OFF CACHE BOOL "" FORCE)
-set(MEDAL_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(MEDAL_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(MEDAL_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
 
 set(_local_luau "")
 if(LUAU_SOURCE_DIR)
@@ -75,6 +68,34 @@ else()
         "Luau source was not found. Set LUAU_SOURCE_DIR, place it in third_party/luau, "
         "or configure with CUSTOM_LUAU_FETCH=ON.")
 endif()
+
+# Content-Encoding support for --online. The request advertises deflate, gzip
+# and zstd because the real client's does, so all three have to be decodable --
+# advertising an encoding with no decoder means the first server that honours
+# it hands back a body of binary noise.
+FetchContent_Declare(
+    zlib
+    GIT_REPOSITORY https://github.com/madler/zlib.git
+    GIT_TAG v1.3.1
+    GIT_SHALLOW TRUE
+)
+set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(zlib)
+
+FetchContent_Declare(
+    zstd
+    GIT_REPOSITORY https://github.com/facebook/zstd.git
+    GIT_TAG v1.5.6
+    GIT_SHALLOW TRUE
+    SOURCE_SUBDIR build/cmake
+)
+set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
+set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(zstd)
 
 # Luau 0.731 intentionally refuses to build graph IR for functions with more
 # than 1,000 CFG blocks.  That defensive ceiling is far below the control-flow
@@ -331,15 +352,6 @@ target_include_directories(Luau.Bytecode BEFORE PUBLIC
 target_include_directories(Luau.Bytecode PRIVATE
     "${CUSTOM_LUAU_SOURCE_ROOT}/Bytecode/src")
 
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/medal-decompiler/CMakeLists.txt")
-    message(FATAL_ERROR "The vendored Medal decompiler is missing from third_party/medal-decompiler.")
-endif()
-add_subdirectory(
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/medal-decompiler"
-    "${CMAKE_BINARY_DIR}/_deps/medal-build"
-    EXCLUDE_FROM_ALL
-)
-
 set(CUSTOM_LUAU_SOURCES
     src/main.cpp
     src/LuauAssemblyFormatter.cpp
@@ -348,30 +360,15 @@ set(CUSTOM_LUAU_SOURCES
     src/CommandLine.hpp
     src/CompileOptionsView.hpp
     src/CompileSettings.hpp
-    src/LuaVmDevirtualizer.cpp
-    src/LuaVmDevirtualizer.hpp
     src/ExecutorEnvironment.cpp
     src/ExecutorEnvironment.hpp
-    src/HostLibrary.cpp
-    src/HostLibrary.hpp
-    src/LuauDisassembler.cpp
-    src/LuauDisassembler.hpp
-    src/LuauPureSymbolizer.cpp
-    src/LuauPureSymbolizer.hpp
-    src/LlvmLuauOptimizer.cpp
-    src/LlvmLuauOptimizer.hpp
     src/Digest.cpp
     src/Digest.hpp
     src/HttpClient.cpp
+    src/RawHttpTransport.cpp
     src/HttpClient.hpp
-    src/LlvmLuauBytecodeOptimizer.cpp
-    src/LlvmLuauBytecodeOptimizer.hpp
     src/LuauRuntime.cpp
     src/LuauRuntime.hpp
-    src/LuauSymbolizer.cpp
-    src/LuauSymbolizer.hpp
-    src/ReassemblyDecompiler.cpp
-    src/ReassemblyDecompiler.hpp
     src/RobloxDebugger.cpp
     src/RobloxDebugger.hpp
     src/RobloxEnvironment.cpp
@@ -389,17 +386,23 @@ set(CUSTOM_LUAU_SOURCES
 
 add_executable(custom-luau ${CUSTOM_LUAU_SOURCES})
 
-set_target_properties(custom-luau PROPERTIES
-    OUTPUT_NAME "custom-luau"
-    VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-)
-
 target_link_libraries(custom-luau PRIVATE
     Luau.Bytecode
     Luau.Compiler
     Luau.VM
-    medal::decompiler
+    zlibstatic
+    libzstd_static
     ${CMAKE_DL_LIBS}
+)
+
+set_target_properties(custom-luau PROPERTIES
+    OUTPUT_NAME "custom-luau"
+    VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_include_directories(custom-luau PRIVATE
+    ${zlib_SOURCE_DIR}
+    ${zlib_BINARY_DIR}
+    ${zstd_SOURCE_DIR}/lib
 )
 
 if(WIN32)
@@ -409,8 +412,17 @@ if(WIN32)
         # timeBeginPeriod: without 1 ms timer resolution the scheduler's frame
         # sleep quantises to ~15.6 ms, so a 240 fps cap would really tick at 70.
         winmm
-        # Real HTTP for --online.
+        # Real HTTP for --online. WinHTTP is still used to parse URLs and as
+        # the HTTPS fallback; the request itself goes out over a raw socket so
+        # the header block can be written in the exact order a client sends it,
+        # which WinHTTP reorders and offers no way to control.
         winhttp
+        ws2_32
+        # Schannel, for TLS on the raw path.
+        secur32
+        crypt32
+        # System CSPRNG, for trace ids that are not predictable from each other.
+        bcrypt
     )
 endif()
 
@@ -421,13 +433,13 @@ target_compile_definitions(custom-luau PRIVATE
 )
 
 if(NOT EXISTS "${CUSTOM_LUAU_SOURCE_ROOT}/VM/src/lstate.h")
-    message(FATAL_ERROR "The symbolizer requires Luau private VM headers under VM/src (pinned design: Luau 0.731).")
+    message(FATAL_ERROR "The VM capture and debugger read private Luau VM headers under VM/src (pinned design: Luau 0.731).")
 endif()
 
 if(NOT LUAU_GIT_TAG STREQUAL "0.731")
     message(WARNING
-        "The symbolizer directly reads private Luau VM structures and was designed for 0.731. "
-        "A different LUAU_GIT_TAG or local checkout may require updates to LuauSymbolizer.cpp.")
+        "The VM capture and debugger read private Luau VM structures directly and were designed for 0.731. "
+        "A different LUAU_GIT_TAG or local checkout may require updates to VmCapture.cpp and RobloxDebugger.cpp.")
 endif()
 
 target_include_directories(custom-luau PRIVATE src)
@@ -484,48 +496,6 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
     set_target_properties(custom-luau-roblox-model-tests PROPERTIES FOLDER "Tests")
     add_test(NAME custom-luau-roblox-model COMMAND custom-luau-roblox-model-tests)
 
-    # Build the vendored decompiler's semantic regression suite as a root
-    # target so normal Visual Studio/CMake builds exercise loop-register,
-    # boolean-materialization, sparse-call-width, and CFG-structuring fixes.
-    add_executable(custom-luau-medal-correctness-tests
-        third_party/medal-decompiler/tests/tests.cpp
-    )
-    target_link_libraries(custom-luau-medal-correctness-tests PRIVATE medal::decompiler)
-    target_compile_options(custom-luau-medal-correctness-tests PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/W4>
-        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
-    )
-    set_target_properties(custom-luau-medal-correctness-tests PROPERTIES FOLDER "Tests")
-    add_test(NAME custom-luau-medal-correctness COMMAND custom-luau-medal-correctness-tests)
-
-    add_executable(custom-luau-reassembly-decompiler-tests
-        tests/reassembly_decompiler.cpp
-        src/LuauAssemblyFormatter.cpp
-        src/LuauAssemblyFormatter.hpp
-        src/LlvmLuauOptimizer.cpp
-        src/LlvmLuauOptimizer.hpp
-        src/LlvmLuauBytecodeOptimizer.cpp
-        src/LlvmLuauBytecodeOptimizer.hpp
-        src/ReassemblyDecompiler.cpp
-        src/ReassemblyDecompiler.hpp
-    )
-    target_include_directories(custom-luau-reassembly-decompiler-tests PRIVATE src)
-    target_include_directories(custom-luau-reassembly-decompiler-tests SYSTEM PRIVATE
-        "${CUSTOM_LUAU_SOURCE_ROOT}/VM/src"
-    )
-    target_link_libraries(custom-luau-reassembly-decompiler-tests PRIVATE
-        medal::decompiler
-        Luau.Bytecode
-        Luau.Compiler
-        Luau.VM
-    )
-    target_compile_options(custom-luau-reassembly-decompiler-tests PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/W4>
-        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
-    )
-    set_target_properties(custom-luau-reassembly-decompiler-tests PROPERTIES FOLDER "Tests")
-    add_test(NAME custom-luau-reassembly-decompiler COMMAND custom-luau-reassembly-decompiler-tests)
-
     add_executable(custom-luau-assembly-formatter-tests
         tests/luau_assembly_formatter.cpp
         src/LuauAssemblyFormatter.cpp
@@ -539,186 +509,6 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
     )
     set_target_properties(custom-luau-assembly-formatter-tests PROPERTIES FOLDER "Tests")
     add_test(NAME custom-luau-assembly-formatter COMMAND custom-luau-assembly-formatter-tests)
-
-    add_test(
-        NAME custom-luau-pure-symbolizer-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/pure_trace.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/pure-symbolizer-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/pure_symbolizer_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-reconstruction-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_reconstruction.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-reconstruction-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_reconstruction_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-closure-structure-runtime
-        COMMAND ${CMAKE_COMMAND}
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_closure_structure.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-closure-structure-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_closure_structure_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-indirect-native-runtime
-        COMMAND ${CMAKE_COMMAND}
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_indirect_native.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-indirect-native-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_indirect_native_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-same-frame-calls-runtime
-        COMMAND ${CMAKE_COMMAND}
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_same_frame_calls.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-same-frame-calls-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_same_frame_calls_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-aggregated-frames-runtime
-        COMMAND ${CMAKE_COMMAND}
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_aggregated_frames.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-aggregated-frames-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_aggregated_frames_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-instance-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_instance.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-instance-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_instance_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-advanced-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/advanced.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-advanced-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_advanced_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-branch-depth-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_branch_depth.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-branch-depth-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_branch_depth_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-table-slot-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DBYTECODE_EXECUTABLE=$<TARGET_FILE:custom-luau-reassembly-decompiler-tests>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_table_slot.lua"
-            "-DEXPECTED=table-slot-survived"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-table-slot-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_survivor_replay_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-namecall-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DBYTECODE_EXECUTABLE=$<TARGET_FILE:custom-luau-reassembly-decompiler-tests>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_namecall_arguments.lua"
-            "-DEXPECTED=autonomous-namecall"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-namecall-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_survivor_replay_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-namecall-side-effect-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DBYTECODE_EXECUTABLE=$<TARGET_FILE:custom-luau-reassembly-decompiler-tests>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_namecall_side_effect.lua"
-            "-DEXPECTED=namecall-side-effect-survived"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-namecall-side-effect-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_survivor_replay_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-operand-completion-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DBYTECODE_EXECUTABLE=$<TARGET_FILE:custom-luau-reassembly-decompiler-tests>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_operand_completion.lua"
-            "-DEXPECTED=operand-complete"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-operand-completion-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_survivor_replay_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-nested-table-return-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DBYTECODE_EXECUTABLE=$<TARGET_FILE:custom-luau-reassembly-decompiler-tests>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_nested_table_return.lua"
-            "-DEXPECTED=nested-table-return"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-nested-table-return-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_survivor_replay_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-autonomous-native-callback-error-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DBYTECODE_EXECUTABLE=$<TARGET_FILE:custom-luau-reassembly-decompiler-tests>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/autonomous_native_callback_error.lua"
-            "-DEXPECTED=native-callback-error-survived"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/autonomous-native-callback-error-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/autonomous_native_callback_error_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-vm-devirtualization-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ironbrew_style_vm.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/vm-devirtualization-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/vm_devirtualization_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-prometheus-devirtualization-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/prometheus_scalar_vm.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/prometheus-devirtualization-runtime-test"
-            "-DPROFILE=auto"
-            "-DDETECTED=prometheus"
-            "-DEXPECTED=prometheus-vm"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/vm_effect_devirtualization_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-luraph-devirtualization-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/luraph_cross_frame_vm.lua"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/luraph-devirtualization-runtime-test"
-            "-DPROFILE=luraph"
-            "-DDETECTED=luraph"
-            "-DEXPECTED=luraph-vm"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/vm_effect_devirtualization_runtime.cmake"
-    )
 
     add_test(
         NAME custom-luau-executor-unc-runtime
@@ -817,6 +607,32 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_target.luau"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_runtime.cmake"
+    )
+
+    # EnumItems must be singletons: an EnumItem used as a table key is looked up
+    # by RAW IDENTITY, so a fresh box per accessor makes the lookup miss while
+    # == still reports true. That combination is invisible to value comparison
+    # and was the root cause of the Luraph v15 divergence.
+    add_test(
+        NAME custom-luau-enum-identity-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/enum_identity.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/enum-identity-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/enum_identity_runtime.cmake"
+    )
+
+    # Datatype properties that must be FLOAT32, with the exact Studio values.
+    # These are folded into a decryption key by Luraph v15 loaders, so a single
+    # wrong ULP turns a whole sample into garbage -- and the difference is
+    # invisible to comparison under tolerance.
+    add_test(
+        NAME custom-luau-f32-surface-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/f32_surface.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/f32-surface-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/f32_surface_runtime.cmake"
     )
 endif()
 

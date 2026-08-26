@@ -8,8 +8,7 @@ Luau's defaults, `-O1 -g1`.
 There is one compile function and every path routes through it, so the settings
 apply to the script, `-e` expressions, REPL chunks, `--capture-prelude` and
 `--capture-epilogue`, anything the program builds with `loadstring`, the
-`--debugger` callback script, and `--disassemble` alike. A disassembly and a run
-of the same file therefore describe the same bytecode.
+and the `--debugger` callback script alike.
 
 ## Options
 
@@ -62,7 +61,7 @@ two-line script above, none at the default level.
 **`--type-info`.** Emits the bytecode type section that the native code
 generator uses to decide what to specialize. This CLI has no native backend, so
 the level only changes the emitted bytecode, not execution.
-A typed one-function script disassembles to 249 bytes at level 1 and 207 at
+A typed one-function script compiles to 249 bytes at level 1 and 207 at
 level 0 -- the difference is the type section, which nothing here reads.
 
 **`--mutable-globals`.** By default the compiler assumes a global that is only
@@ -75,10 +74,10 @@ For `local x = math.floor(1.5)`, the fused import becomes a real table read,
 while a global that was not named keeps its import:
 
 ```
-$ custom-luau --disassemble script.luau
+# default
 GETIMPORT R0 3 [math.floor]
 
-$ custom-luau --disassemble --mutable-globals math script.luau
+# with --mutable-globals math
 GETIMPORT R0 1 [math]
 GETTABLEKS R0 R0 K2 ['floor']
 ```
@@ -93,11 +92,13 @@ The same script emits one `FASTCALL` by default and none under
 
 ## Modes that change the defaults
 
-`--executor`, `--symbolize`, and `--devirtualize` switch the defaults to
-`-O0 -g2`, because all three correlate bytecode against source: `-O0` keeps the
-branches, constants, and local lifetimes that `-O1` may legally erase, and
-`-g2` keeps the names. An explicit `-O` or `-g` on the command line always
-wins, so the mode default never overrides a level that was asked for.
+`--executor` and `--debugger` raise the DEBUG default to `-g2`, because both
+expose local names and `-g1` drops them. Optimisation is NOT lowered: the
+default is `-O2` everywhere because that is what Roblox compiles with, and
+matching it takes priority over the introspection fidelity `-O0` would give.
+The cost is that a local the optimiser folded away is no longer visible to
+`debug.getstack`; pass `-O0` explicitly when a run needs it. An explicit `-O`
+or `-g` always wins over any mode default.
 
 This matters when comparing two runs. `--executor script.luau` and
 `--roblox script.luau` compile the same source to *different* bytecode, so

@@ -33,7 +33,7 @@ endfunction()
 require_output("hook-target-ok" "target did not run to completion")
 
 # xdebug.lock/unlock/islocked, including that a holder never sees its own lock.
-require_output("LOCK-OK" "the lock surface did not behave as documented")
+require_output("GUEST-CONCEAL-OK" "the guest's getconstants was not concealed to the original")
 
 # xdebug.hookfunc installs, and ishooked/isdbghooked both report it.
 require_output("HOOK-OK" "hookfunc/ishooked/isdbghooked did not agree")

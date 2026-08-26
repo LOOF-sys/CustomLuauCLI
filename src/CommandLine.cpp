@@ -1,6 +1,7 @@
 #include "CommandLine.hpp"
 
 #include <algorithm>
+#include <fstream>
 #include <charconv>
 #include <cstdint>
 #include <cctype>
@@ -194,110 +195,6 @@ std::vector<std::string_view> splitTuple(std::string_view text)
     return fields;
 }
 
-bool parseSymbolizeTuple(
-    std::string_view tuple,
-    SymbolizeTupleOptions& options,
-    std::string_view option,
-    std::string& error
-)
-{
-    const std::vector<std::string_view> fields = splitTuple(tuple);
-    if (fields.empty())
-    {
-        error = std::string(option) + " tuple must contain at least one value";
-        return false;
-    }
-    if (fields.size() > 4)
-    {
-        error = std::string(option) + " accepts at most 4 positional values";
-        return false;
-    }
-
-    auto parseBoolAt = [&](std::size_t index, bool& destination, std::string_view name) {
-        if (index >= fields.size())
-            return true;
-        if (fields[index].empty() || !parseBoolean(fields[index], destination))
-        {
-            error = std::string(option) + " field " + std::to_string(index + 1) + " (" +
-                std::string(name) + ") requires true or false";
-            return false;
-        }
-        return true;
-    };
-
-    if (!parseBoolAt(0, options.disassemble, "disassemble")) return false;
-    if (!parseBoolAt(1, options.finalFullAssemblyDecompile,
-            "final full assembly decompile")) return false;
-    if (!parseBoolAt(2, options.llvmEndOptimization,
-            "LLVM end optimization")) return false;
-    if (fields.size() > 3)
-    {
-        const std::string_view value = fields[3];
-        int depth = 0;
-        const auto [end, parseError] = std::from_chars(
-            value.data(), value.data() + value.size(), depth);
-        if (value.empty() || parseError != std::errc{} || end != value.data() + value.size() || depth < 0)
-        {
-            error = std::string(option) +
-                " field 4 (autonomous reconstruction depth) requires a non-negative integer";
-            return false;
-        }
-        options.autonomousReconstructionDepth = depth;
-    }
-
-    if (options.llvmEndOptimization && !options.finalFullAssemblyDecompile)
-    {
-        error = std::string(option) + " field 3 (LLVM end optimization) requires field 2 "
-            "(final full assembly decompile) to be true";
-        return false;
-    }
-    if (options.autonomousReconstructionDepth > 0 && !options.finalFullAssemblyDecompile)
-    {
-        error = std::string(option) + " field 4 (autonomous reconstruction depth) requires field 2 "
-            "(final full assembly decompile) to be true";
-        return false;
-    }
-
-    options.enabled = true;
-    return true;
-}
-
-bool parseDevirtualizationTuple(
-    std::string_view tuple,
-    DevirtualizationOptions& options,
-    std::string_view option,
-    std::string& error
-)
-{
-    const std::vector<std::string_view> fields = splitTuple(tuple);
-    if (fields.size() > 1)
-    {
-        error = std::string(option) + " accepts at most one profile value";
-        return false;
-    }
-
-    std::string profile = fields.empty() ? "auto" : std::string(trim(fields.front()));
-    std::transform(profile.begin(), profile.end(), profile.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
-    if (profile == "auto")
-        options.profile = LuaVmProfile::Auto;
-    else if (profile == "ironbrew" || profile == "ironbrew2" || profile == "ib2")
-        options.profile = LuaVmProfile::IronBrew2;
-    else if (profile == "luraph" || profile == "lph")
-        options.profile = LuaVmProfile::Luraph;
-    else if (profile == "prometheus")
-        options.profile = LuaVmProfile::Prometheus;
-    else
-    {
-        error = std::string(option) +
-            " profile must be auto, ironbrew2, luraph, or prometheus";
-        return false;
-    }
-    options.enabled = true;
-    return true;
-}
-
 bool hasScriptExtension(const std::string& path)
 {
     std::string extension = std::filesystem::path(path).extension().string();
@@ -341,77 +238,22 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         {
             result.options.interactive = true;
         }
-        else if (argument == "--disassemble")
+                                                else if (argument == "--roblox")
         {
-            result.options.disassemble = true;
-        }
-        else if (argument == "--symbolize" || argument.starts_with("--symbolize=") ||
-                 argument == "--symbolize-pure" || argument.starts_with("--symbolize-pure="))
-        {
-            if (result.options.symbolization.enabled)
+            // Optional context selector before the parent path:
+            //   --roblox <parent>            server Script (unchanged)
+            //   --roblox server <parent>     same, stated explicitly
+            //   --roblox local <parent>      LocalScript
+            if (i + 1 < argc)
             {
-                result.ok = false;
-                result.error = "--symbolize may only be supplied once";
-                return result;
+                const std::string_view next = argv[i + 1];
+                if (next == "local" || next == "server")
+                {
+                    result.options.robloxClientContext = next == "local";
+                    ++i;
+                }
             }
 
-            const bool pureAlias = argument == "--symbolize-pure" ||
-                argument.starts_with("--symbolize-pure=");
-            const std::string_view option = pureAlias ? "--symbolize-pure" : "--symbolize";
-            const std::string_view initial = argument == option
-                ? std::string_view{}
-                : argument.substr(option.size() + 1);
-            std::string tuple;
-            if (!collectBracketList(argc, argv, i, option, initial, tuple, result.error) ||
-                !parseSymbolizeTuple(tuple, result.options.symbolization, option, result.error))
-            {
-                result.ok = false;
-                return result;
-            }
-        }
-        else if (argument == "--devirtualize" || argument.starts_with("--devirtualize="))
-        {
-            if (result.options.devirtualization.enabled)
-            {
-                result.ok = false;
-                result.error = "--devirtualize may only be supplied once";
-                return result;
-            }
-
-            constexpr std::string_view option = "--devirtualize";
-            const std::string_view initial = argument == option
-                ? std::string_view{}
-                : argument.substr(option.size() + 1);
-            std::string tuple;
-            bool hasTuple = !initial.empty();
-            if (!hasTuple && i + 1 < argc)
-                hasTuple = std::string_view(argv[i + 1]).starts_with('[');
-            if (hasTuple && !collectBracketList(
-                    argc, argv, i, option, initial, tuple, result.error))
-            {
-                result.ok = false;
-                return result;
-            }
-            if (!parseDevirtualizationTuple(
-                    hasTuple ? std::string_view(tuple) : std::string_view{},
-                    result.options.devirtualization,
-                    option,
-                    result.error))
-            {
-                result.ok = false;
-                return result;
-            }
-        }
-        else if (argument == "--reassemble-pure")
-        {
-            result.options.reassemblePure = true;
-        }
-        else if (argument == "--backtrace")
-        {
-            result.options.symbolizeBacktrace = true;
-        }
-        else if (argument == "--roblox")
-        {
             std::string path;
             if (!consumeValue(argc, argv, i, argument, path, result.error))
             {
@@ -448,6 +290,10 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         {
             result.options.online = true;
         }
+        else if (argument == "--slow-wait")
+        {
+            result.options.slowWait = true;
+        }
         else if (argument == "--unsafe")
         {
             result.options.unsafe = true;
@@ -455,13 +301,22 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         else if (argument == "--debugger")
         {
             result.options.debugger = true;
-            // The callback script is optional: --debugger on its own just turns
-            // stepping on from the first instruction.
+            // The setup script is required: it is the whole of the debugger's
+            // configuration -- it runs once and registers handlers with
+            // xdebug.connect. Without it there is nothing to register and
+            // nothing to stop in.
             if (i + 1 < argc)
             {
                 const std::string_view next = argv[i + 1];
                 if (!next.empty() && next.front() != '-')
                     result.options.debuggerScript = std::string(argv[++i]);
+            }
+            if (result.options.debuggerScript.empty())
+            {
+                result.ok = false;
+                result.error = "--debugger requires a setup script: "
+                               "--debugger <script.luau>";
+                return result;
             }
         }
         else if (argument.starts_with("--debugger="))
@@ -530,14 +385,27 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         {
             result.options.capture.dumpValues = true;
         }
-        else if (argument == "--env-log")
+        else if (argument == "--envdump")
         {
+            // --envdump [max] [all-C true|false] [index|global|nested] [errors true|false]
+            //
+            // Every argument is optional and positional, in that order. Each is
+            // recognised by its own shape -- a number, a boolean, a mode word --
+            // so a later one can be given without the ones before it, and the
+            // two booleans are told apart by which side of the mode word they
+            // fall on.
             result.options.capture.envLog = true;
-            // The limit is optional: --env-log on its own logs everything.
-            if (i + 1 < argc)
+            result.options.capture.envLogErrors = true;
+            int slot = 1;
+            while (i + 1 < argc)
             {
                 const std::string_view next = argv[i + 1];
-                if (!next.empty() && next.find_first_not_of("0123456789") == std::string_view::npos)
+                const bool number =
+                    !next.empty() && next.find_first_not_of("0123456789") == std::string_view::npos;
+                const bool boolean = next == "true" || next == "false";
+                const bool mode = next == "index" || next == "global" || next == "nested";
+
+                if (number && slot <= 1)
                 {
                     std::uint64_t limit = 0;
                     if (!parseUnsigned(argument, std::string(argv[++i]), limit, result.error))
@@ -546,73 +414,51 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
                         return result;
                     }
                     result.options.capture.envLogMax = limit;
+                    slot = 2;
                 }
-            }
-            // Optional trailing "globals <true|false>": also record every
-            // global read that resolved to nil.
-            if (i + 2 < argc && std::string_view(argv[i + 1]) == "globals")
-            {
-                const std::string_view flag = argv[i + 2];
-                if (flag != "true" && flag != "false")
+                else if (boolean && slot <= 2)
                 {
-                    result.ok = false;
-                    result.error = "--env-log globals expects true or false";
-                    return result;
-                }
-                result.options.capture.envLogGlobals = flag == "true";
-                i += 2;
-            }
-            else if (i + 1 < argc)
-            {
-                const std::string_view flag = argv[i + 1];
-                // "all" turns on every kind of environment logging at once.
-                if (flag == "all")
-                {
-                    result.options.capture.envLogGlobals = true;
-                    result.options.capture.envLogTables = true;
+                    result.options.capture.envLog = next == "true";
                     ++i;
+                    slot = 3;
                 }
-                else if (flag == "true" || flag == "false")
+                else if (mode && slot <= 3)
                 {
-                    result.options.capture.envLogGlobals = flag == "true";
+                    if (next == "index")
+                        result.options.capture.envLogGlobals = true;
+                    else if (next == "global")
+                        result.options.capture.envLogAllGlobals = true;
+                    else
+                    {
+                        result.options.capture.envLogAllGlobals = true;
+                        result.options.capture.envLogTables = true;
+                    }
                     ++i;
+                    slot = 4;
                 }
-            }
-            // Third positional: log every read of a member of an environment
-            // table. Accepts a bare boolean or "tables <bool>".
-            if (i + 2 < argc && std::string_view(argv[i + 1]) == "tables")
-            {
-                const std::string_view flag = argv[i + 2];
-                if (flag != "true" && flag != "false")
+                else if (boolean && slot <= 4)
                 {
-                    result.ok = false;
-                    result.error = "--env-log tables expects true or false";
-                    return result;
-                }
-                result.options.capture.envLogTables = flag == "true";
-                i += 2;
-            }
-            else if (i + 1 < argc)
-            {
-                const std::string_view flag = argv[i + 1];
-                if (flag == "true" || flag == "false")
-                {
-                    result.options.capture.envLogTables = flag == "true";
+                    result.options.capture.envLogErrors = next == "true";
                     ++i;
+                    slot = 5;
+                }
+                else
+                {
+                    break;
                 }
             }
-        }
-        else if (argument.starts_with("--env-log="))
-        {
-            result.options.capture.envLog = true;
-            std::uint64_t limit = 0;
-            if (!parseUnsigned(argument, std::string(argument.substr(std::strlen("--env-log="))),
-                               limit, result.error))
+            // Turning call logging off while asking for nothing else would open
+            // a log and write only a summary; that is a mistake worth naming.
+            if (!result.options.capture.envLog && !result.options.capture.envLogGlobals
+                && !result.options.capture.envLogAllGlobals
+                && !result.options.capture.envLogTables)
             {
                 result.ok = false;
+                result.error = "--envdump false with no global mode logs nothing: "
+                               "give a mode (index, global or nested) or leave call "
+                               "logging on";
                 return result;
             }
-            result.options.capture.envLogMax = limit;
         }
         else if (argument == "--capture-sample")
         {
@@ -693,10 +539,6 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         else if (argument == "--spoof-source")
         {
             result.options.capture.spoofSource = true;
-        }
-        else if (argument == "--log-globals")
-        {
-            result.options.capture.logGlobals = true;
         }
         else if (argument == "--capture-watch")
         {
@@ -1004,33 +846,6 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
     if (result.options.showHelp || result.options.showVersion)
         return result;
 
-    const int symbolizerModeCount =
-        (result.options.symbolization.enabled ? 1 : 0) +
-        (result.options.devirtualization.enabled ? 1 : 0) +
-        (result.options.reassemblePure ? 1 : 0);
-    const bool symbolizerMode = symbolizerModeCount != 0;
-    if (symbolizerModeCount > 1)
-    {
-        result.ok = false;
-        result.error = "--symbolize, --devirtualize, and --reassemble-pure are alternate modes and cannot be combined";
-        return result;
-    }
-
-    if (result.options.disassemble && symbolizerMode)
-    {
-        result.ok = false;
-        result.error = "disassembly and symbolization modes cannot be combined";
-        return result;
-    }
-
-    if (result.options.symbolizeBacktrace &&
-        !result.options.reassemblePure)
-    {
-        result.ok = false;
-        result.error = "--backtrace requires --reassemble-pure";
-        return result;
-    }
-
     if (!result.options.roblox && !result.options.datamodelMounts.empty())
     {
         result.ok = false;
@@ -1045,64 +860,71 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         return result;
     }
 
-    if (result.options.disassemble || symbolizerMode)
-    {
-        const char* mode = result.options.disassemble
-            ? "--disassemble"
-            : (result.options.reassemblePure
-                ? "--reassemble-pure"
-                : (result.options.devirtualization.enabled ? "--devirtualize" : "--symbolize"));
-
-        if (result.options.executeCode)
-        {
-            result.ok = false;
-            result.error = std::string(mode) + " requires a script file and cannot be used with -e";
-            return result;
-        }
-
-        if (!result.options.scriptPath)
-        {
-            result.ok = false;
-            result.error = std::string(mode) + " requires a .lua or .luau script file";
-            return result;
-        }
-
-        if (!hasScriptExtension(*result.options.scriptPath))
-        {
-            result.ok = false;
-            result.error = std::string(mode) + " requires a .lua or .luau script file";
-            return result;
-        }
-
-        if (result.options.interactive)
-        {
-            result.ok = false;
-            result.error = std::string(mode) + " cannot be combined with --interactive";
-            return result;
-        }
-    }
-
-    if (result.options.disassemble && !result.options.scriptArguments.empty())
+    // The debugger lives inside the Roblox/executor environment, so --debugger
+    // on its own used to be accepted and then silently do nothing: the setup
+    // script never ran, nothing said why, and the run exited 0. A hook that
+    // "does not fire" and a debugger that was never loaded look identical from
+    // outside, which is expensive to diagnose. Say so instead.
+    if (result.options.debugger && !result.options.roblox && !result.options.executor)
     {
         result.ok = false;
-        result.error = "--disassemble does not execute the script and does not accept script arguments";
+        result.error = "--debugger requires --roblox <script-parent> or --executor: "
+                       "the debugger runs inside that environment";
         return result;
     }
 
-    // O0/-g2 keeps branches, constants and local lifetimes that O1 and O2 may
-    // legally erase, and keeps the names needed to recover locals. The executor
-    // environment is joined to that list because the introspection it exposes
-    // reads exactly what optimisation removes: at the default level
-    // `debug.getstack(1, 1)` could not see a local the compiler had folded away,
-    // so a script asking what is on its own stack got the wrong answer.
-    if (result.options.symbolization.enabled || result.options.devirtualization.enabled
-        || result.options.executor)
+    // An unreadable setup script was reported and then ignored, so the run
+    // continued undebugged and still exited 0. The user asked for a debugger;
+    // not getting one is a failure, not a warning.
+    if (result.options.debugger && !result.options.debuggerScript.empty())
     {
-        if (!result.options.compile.optimizationLevelExplicit)
-            result.options.compile.optimizationLevel = 0;
+        std::ifstream probe(result.options.debuggerScript, std::ios::binary);
+        if (!probe)
+        {
+            result.ok = false;
+            result.error = "--debugger cannot open setup script '"
+                         + result.options.debuggerScript + "'";
+            return result;
+        }
+    }
+
+    // -g2 keeps the names needed to recover locals, so these modes still raise
+    // the DEBUG level.
+    //
+    // *** THEY NO LONGER DROP TO -O0. *** They used to, and the reason was
+    // sound on its own terms: O0 keeps branches, constants and local lifetimes
+    // that O1 and O2 may legally erase, and the executor environment was joined
+    // to the list because `debug.getstack(1, 1)` could not see a local the
+    // compiler had folded away -- a script asking what is on its own stack got
+    // the wrong answer.
+    //
+    // The trade was made the other way deliberately: Roblox compiles at -O2, so
+    // matching it EVERYWHERE now takes priority over introspection fidelity.
+    // The cost is real and worth knowing: under --executor a local the
+    // optimiser folded away is no longer visible to debug.getstack, and a
+    // trivially-inlinable frame no longer appears on the stack. Pass -O0
+    // explicitly to get the old behaviour back for a run that needs it --
+    // optimizationLevelExplicit still wins over everything here.
+    if (result.options.executor)
+    {
         if (!result.options.compile.debugLevelExplicit)
             result.options.compile.debugLevel = 2;
     }
+
+    // --debugger advertises `context.locals`, `context.getlocals`/`setlocal`
+    // and `debug.getlocals`, and every one of them needs the local-name
+    // metadata that only -g2 emits. At the default level the registers are
+    // there in `context.registers` and correct, but every name is gone, so
+    // `locals` comes back empty on a frame that plainly has locals and the
+    // documented name-based examples cannot work. Debug data does not alter
+    // bytecode semantics.
+    //
+    // Optimisation is deliberately NOT lowered here. The debugger documents
+    // constant folding as a stop it cannot offer, so folding stays; quietly
+    // switching the guest to O0 would move a debugged run further from the
+    // real one than attaching the debugger already does.
+    if (result.options.debugger && !result.options.compile.debugLevelExplicit)
+        result.options.compile.debugLevel = 2;
 
     return result;
 }
@@ -1112,22 +934,15 @@ void printUsage(const char* executableName)
     std::cout
         << "Usage:\n"
         << "  " << executableName << " [options] [script.lua|script.luau] [-- args...]\n"
-        << "  " << executableName << " --disassemble <script.lua|script.luau>\n"
-        << "  " << executableName << " --symbolize [d,f,o,depth] <script.lua|script.luau> [-- args...]\n"
-        << "  " << executableName << " --devirtualize [auto|ironbrew2|luraph|prometheus] <script.lua|script.luau> [-- args...]\n"
-        << "  " << executableName << " --reassemble-pure [--backtrace] <script.lua|script.luau> [-- args...]\n"
-        << "  " << executableName << " --roblox <script-parent> [--datamodel file.rbxm parent]... <script.luau>\n"
+        << "  " << executableName << " --roblox [local|server] <script-parent> [--datamodel file.rbxm parent]... <script.luau>\n"
         << "  " << executableName << " --executor [--datamodel file.rbxm parent]... <script.luau>\n"
         << "  " << executableName << " [options] -e \"source\"\n\n"
         << "Options:\n"
         << "  -e, --execute <source>       Execute Luau source text.\n"
         << "  -i, --interactive            Enter the REPL after executing source.\n"
-        << "  --disassemble                Write bytecode-only Luau disassembly to disassembly.txt.\n"
-        << "  --symbolize [..]             Stream every instruction and reconstruct structured output at the end.\n"
-        << "  --devirtualize [profile]     Recover virtual instructions and vregs from a VM execution trace.\n"
-        << "  --reassemble-pure            Write annotation-free dynamic Luau assembly to reassembly.luauasm.\n"
-        << "  --backtrace                  Also export instruction snapshots to control-flow.txt.\n"
-        << "  --roblox <parent-path>       Enable the offline Roblox-style DataModel and create script under parent.\n"
+        << "  --roblox [local|server] <parent>  Enable the offline Roblox-style DataModel and create script under parent.\n"
+        << "                               local makes it a LocalScript (loadstring refuses, as on a client);\n"
+        << "                               server (default) makes it a Script.\n"
         << "  --datamodel <file> <parent>  Mount an .rbxm/.rbxmx model under parent; repeatable.\n"
         << "  --capture-dir <dir>          Directory for capture artefacts (default: the working directory).\n"
         << "  --capture-chunks             Write every compiled chunk to chunk-NNN.lua and index them in chunks.json.\n"
@@ -1138,10 +953,13 @@ void printUsage(const char* executableName)
         << "  --capture-watch              With --capture-profile, histogram the numeric upvalues and registers of the innermost frame.\n"
         << "  --spoof-lines[=N]            Report line N (default 1) for every instruction: debug.info, linedefined, traceback and error prefixes.\n"
         << "  --spoof-source               Flatten newlines/tabs in each chunk's source so short_src and getinfo.source hide formatting (implied by --spoof-lines).\n"
-        << "  --log-globals                Log every global the guest reads that resolves to nil, to globals.txt (via a transparent C __index).\n"
-        << "  --env-log [max] [g] [t]      Trace every C-function call and protected-call error to log.txt (omitted/0 = unlimited).\n"
-        << "                               Arg 2: true|false logs globals that resolved to nil, or \"all\" for every kind.\n"
-        << "                               Arg 3: true|false logs every read of an environment table member (xdebug excluded).\n"
+        << "  --envdump [max] [c] [m] [e]  Trace the environment to log.txt. max 0/omitted = unlimited; c=all C-closure\n"
+        << "                               calls true|false; m=globals index|global|nested; e=errors true|false.\n"
+        << "                               Every argument is optional and recognised by its own shape, so a later one\n"
+        << "                               can be given without the ones before it: --envdump nested is valid.\n"
+        << "                               WITHOUT a mode word NO globals are logged, only calls; --envdump 0 true nested true\n"
+        << "                               logs everything. index = reads that resolved to nil, global = every global read,\n"
+        << "                               nested = those plus reads of environment table members.\n"
         << "                               The debugger environment is excluded from all env logging.\n"
         << "  --capture-sample <n>         Every n interrupts, append pc/depth/registers/locals to samples.jsonl.\n"
         << "  --capture-sample-frames <n>  Frames recorded per sample, innermost first (default 1).\n"
@@ -1158,8 +976,8 @@ void printUsage(const char* executableName)
         << "  --run-instructions <n>       Stop the run after n interrupts with __budget__.\n"
         << "  --stop-on-chunk <bytes>      Stop as soon as a chunk this large is compiled, with __chunk_captured__.\n"
         << "  --executor                   Enable the offline executor sandbox; script is named 'script' with Parent=nil.\n"
-        << "  -O0, -O1, -O2               Compiler optimization level (default: 1; symbolize: 0).\n"
-        << "  -g0, -g1, -g2               Compiler debug-info level (default: 1; symbolize: 2).\n"
+        << "  -O0, -O1, -O2               Compiler optimization level (default: 2 everywhere, as Roblox).\n"
+        << "  -g0, -g1, -g2               Compiler debug-info level (default: 1; executor: 2).\n"
         << "  --coverage <0|1|2>          Code coverage instrumentation (default: 0; 1 statement, 2 statement+expression).\n"
         << "  --type-info <0|1>           Emit bytecode type information (default: 1).\n"
         << "  --vector-lib <name>         Extra vector library the compiler may constant-fold, e.g. Vector3.\n"
@@ -1171,28 +989,15 @@ void printUsage(const char* executableName)
         << "  --disable-builtins <a,b,..> Library functions kept as real calls instead of fastcalls (\"name\" or \"lib.name\"). Repeatable.\n"
         << "  --online                     Allow real network requests (HttpService, game:HttpGet, request).\n"
         << "  --unsafe                     Enable executor debug routines that can corrupt the VM (debug.setproto).\n"
+        << "  --slow-wait                  Give wait() and task.wait() their measured Roblox durations\n"
+           "                               (34.2ms and 17.1ms) instead of resuming as soon as possible.\n"
+
         << "  --debugger [file]            Single-step from the first instruction; [file] is the stop callback script.\n"
         << "  --sandbox                    Enable the Luau sandbox.\n"
-        << "  --no-sandbox                 Disable sandbox setup for trusted scripts only.\n"
+        << "  --no-sandbox                 Disable sandbox setup; also lets debugger file writes leave ./workspace.\n"
         << "  --version                    Print application and Luau source versions.\n"
         << "  -h, --help                   Show this help.\n\n"
-        << "--symbolize positional tuple (trailing values may be omitted; defaults are false,false,false,0):\n"
-        << "  1 d  disassemble the final execution stream             true|false\n"
-        << "  2 f  decompile the final structured program             true|false\n"
-        << "  3 o  run LLVM O2 at the end before publication          true|false (requires field 2)\n"
-        << "  4 depth  autonomous reconstruction branching depth      0|positive integer (requires field 2)\n\n"
-        << "--devirtualize profile (optional; default auto):\n"
-        << "  auto        detect a supported interpreter from runtime table/register behavior\n"
-        << "  ironbrew2   require an IronBrew-style instruction stream and table-backed vregs\n"
-        << "  luraph      recover cross-frame table-vreg effects from call-threaded handlers\n"
-        << "  prometheus  recover a scalar-register flattened dispatcher\n\n"
-        << "Example:\n"
-        << "  " << executableName
-        << " --symbolize [true,true,true,1] sample.luau\n"
-        << "  " << executableName
-        << " --devirtualize [auto] obfuscated.luau\n\n"
-        << "The Roblox and executor modes are local emulations. They do not attach to or modify a Roblox client.\n"
-        << "In --symbolize and --devirtualize modes, Escape cancels execution and immediately finalizes requested artifacts.\n";
+        << "The Roblox and executor modes are local emulations. They do not attach to or modify a Roblox client.\n";
 }
 
 void printVersion()

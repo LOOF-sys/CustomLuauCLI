@@ -231,8 +231,6 @@ struct VmCapture::Impl
 
     // Value dumps ----------------------------------------------------------
     std::ofstream dumpOut;
-    std::ofstream globalsOut;
-    std::unordered_set<std::string> globalsSeen;
     std::uint64_t dumpSequence = 0;
 
     // Run guards -----------------------------------------------------------
@@ -265,14 +263,19 @@ struct VmCapture::Impl
     std::uint64_t envEntries = 0;
     std::uint64_t envErrors = 0;
     std::uint64_t envGlobalMisses = 0;
+    std::uint64_t envGlobalReads = 0;
     std::uint64_t envTableAccesses = 0;
     bool envLogBreak[4] = {false, false, false, false};
-    // xdebug.envlog's fourth argument. Off keeps the channel active --
+    // Off keeps the channel active --
     // counters advance and break still fires -- without writing to log.txt.
     bool envLogToFile = true;
     // The two environment hooks are metatable surgery; installing either
     // twice would wrap it twice.
     bool globalHookInstalled = false;
+    // Environment tables by identity, with the name they are reached under.
+    // Populated by reading the chain, never by writing to it.
+    std::unordered_map<void*, std::string> envTables;
+    bool envTablesCollected = false;
     bool tableHookInstalled = false;
     std::string lastEnvError;
     // Which C functions the environment exported, captured before the script
@@ -294,11 +297,92 @@ struct VmCapture::Impl
         CallInfo* ci = nullptr;
         int resultRegister = 0;
         int wanted = 0;
+        // Both captured when the call is logged, not when the line is finally
+        // written. A call that never returns is flushed when some outer frame
+        // completes, which can be thousands of calls later -- reading either of
+        // these at that point describes the flush, not the call.
+        std::uint64_t total = 0;
+        std::uint64_t entryNumber = 0;
         std::string name;
         std::string text;
     };
     std::vector<EnvPending> envPending;
     std::string envLineBuffer;
+
+    // Every log line is buffered and released in call order.
+    //
+    // Lines are PRODUCED out of order by construction: a call's line is not
+    // finished until its result arrives, and a call abandoned by an error is
+    // not known to be abandoned until some outer frame completes -- thousands
+    // of calls later in a stack overflow. Writing as-you-go therefore scattered
+    // those entries far from their own position.
+    //
+    // `position` is the entry number a line belongs after; `sequence` keeps
+    // lines emitted at the same position in the order they were produced. A
+    // line can be released once no still-outstanding call could produce a lower
+    // position -- that is the front of envPending, which is ordered by
+    // construction.
+    struct EnvOutLine
+    {
+        std::uint64_t position = 0;
+        std::uint64_t sequence = 0;
+        std::string text;
+    };
+    std::vector<EnvOutLine> envOutBuffer;
+    std::uint64_t envOutSequence = 0;
+
+    // The path an object was handed out under, learned as the program fetches
+    // it. The census can name every TABLE it walked, but userdata cannot be
+    // enumerated -- Enum and Enum.KeyCode are both userdata here -- so the only
+    // way to know that a particular object is Enum.KeyCode is to watch the
+    // fetch that produced it. Without this a hoisted `local e = Enum.KeyCode`
+    // could only be named by its type, and `e.A` read as `Enum.A`: a member
+    // that does not exist on Enum, naming the wrong table.
+    //
+    // The value is taken from the destination register on the NEXT instruction,
+    // raw, so no metamethod runs and the program cannot see it happen.
+    std::unordered_map<const void*, std::string> objectPaths;
+    int pathFetchRegister = -1;
+    CallInfo* pathFetchCi = nullptr;
+    std::string pathFetchPath;
+
+    // Closures the environment minted, learned by watching what a member read
+    // on an environment object produced.
+    //
+    // This closes a bypass. Types like CFrame, Random and RBXScriptSignal build
+    // a FRESH closure on every __index instead of caching one per name the way
+    // Instances do, so such a closure is in no export map and the call guard --
+    // which exists to reject closures the script built with newcclosure --
+    // rejected it too. A script could therefore hoist any environment method
+    //     local f = cf.ToEulerAnglesXYZ
+    //     f(cf)
+    // and every call through `f` was invisible, while the colon form was logged.
+    //
+    // The value is read from the destination register on the NEXT instruction:
+    // the fetch has happened by then and the register is read raw, so nothing
+    // here runs a metamethod the script could observe.
+    std::unordered_set<const void*> envMintedClosures;
+    int memberFetchRegister = -1;
+    CallInfo* memberFetchCi = nullptr;
+
+    // A FASTCALL is provisional. Luau runs a supported builtin inline and jumps
+    // over the GETIMPORT+CALL that follows; when the builtin table does not
+    // support the call it FALLS THROUGH to that ordinary path instead. Logging
+    // the FASTCALL immediately counted both, inflating every running total by a
+    // factor that varies per function. The record is held until the next
+    // instruction says which way it went.
+    bool fastcallPending = false;
+    CallInfo* fastcallCi = nullptr;
+    const Instruction* fastcallResume = nullptr;
+    Proto* fastcallProto = nullptr;
+    int fastcallPcOffset = 0;
+    std::string fastcallName;
+    // Rendered at the FASTCALL, before the builtin runs: the arguments are
+    // already in place -- that is how the builtin receives them -- and by the
+    // time the call is committed they have been overwritten by the result.
+    std::string fastcallArgs;
+    int fastcallResultRegister = -1;
+    int fastcallResults = 0;
 
     std::ofstream samplesOut;
     std::uint64_t samplesWritten = 0;
@@ -399,11 +483,6 @@ VmCapture::VmCapture(CaptureConfig config)
                             std::ios::binary | std::ios::trunc);
         if (!impl_->dumpOut)
             diagnostics_.push_back("cannot write dump.jsonl");
-    }
-    if (config_.logGlobals)
-    {
-        impl_->globalsOut.open(config_.directory / "globals.txt",
-                               std::ios::binary | std::ios::trunc);
     }
 }
 
@@ -909,104 +988,19 @@ void VmCapture::applyLineSpoof(lua_State* state, int index)
     spoofProtoLines(state, cl->l.p, config_.spoofLine, config_.spoofSource, seen);
 }
 
-bool VmCapture::wantsGlobalLog() const noexcept { return config_.logGlobals; }
 
 bool VmCapture::wantsEnvGlobalLog() const noexcept
 {
-    // Independent of the call channel: xdebug.envlog can turn this on in a
-    // run that never asked for call tracing.
-    return config_.envLogGlobals;
+    // Independent of the call channel: a run may ask for global reads without
+    // asking for call tracing.
+    return config_.envLogGlobals || config_.envLogAllGlobals;
 }
 
 
-void VmCapture::logGlobalMiss(const char* name, std::size_t len)
-{
-    if (!impl_->globalsOut || !name || len == 0)
-        return;
-    std::string key(name, len);
-    if (!impl_->globalsSeen.insert(key).second)
-        return;
-    impl_->globalsOut.write(key.data(), static_cast<std::streamsize>(key.size()));
-    impl_->globalsOut.put(0x0a);
-    impl_->globalsOut.flush();
-}
 
-namespace
-{
-int lGlobalLogIndex(lua_State* state)
-{
-    // Reached only when every table in the environment chain missed, so this is
-    // the nil the program is about to see.
-    if (lua_type(state, 2) == LUA_TSTRING)
-    {
-        VmCapture* capture = captureFromState(state);
-        if (capture)
-        {
-            std::size_t len = 0;
-            const char* key = lua_tolstring(state, 2, &len);
-            if (capture->wantsGlobalLog())
-                capture->logGlobalMiss(key, len);
-            if (capture->wantsEnvGlobalLog())
-                capture->noteEnvironmentGlobalMiss(state, key, len);
-        }
-    }
-    lua_pushnil(state);
-    return 1;
-}
-} // namespace
 
-void vmCaptureInstallGlobalLog(lua_State* state)
-{
-    VmCapture* capture = captureFromState(state);
-    // Installed whenever any global logging could be turned on, including later
-    // by xdebug.envlog: the hook cannot be added retroactively.
-    if (!capture || (!capture->wantsGlobalLog() && !capture->wantsEnvLog() &&
-                     !capture->wantsEnvGlobalLog()))
-        return;
-    if (!capture->markGlobalHookInstalled())
-        return;
 
-    // Hooked onto the END of the __index chain rather than its head. Replacing
-    // the first link with a C function makes the whole environment invisible to
-    // anything that walks the chain -- the debugger's environment snapshot and
-    // the env log's own collector both follow __index only while it is a table.
-    // At the tail there is nothing left to enumerate, and a lookup only arrives
-    // there when every table above it missed.
-    const int base = lua_gettop(state);
-    lua_pushvalue(state, LUA_GLOBALSINDEX);
-    for (int depth = 0; depth < 8; ++depth)
-    {
-        if (!lua_getmetatable(state, -1))
-            break;
-        lua_getfield(state, -1, "__index");
-        lua_remove(state, -2);
-        if (!lua_istable(state, -1))
-        {
-            lua_pop(state, 1);
-            break;
-        }
-    }
-
-    if (!lua_istable(state, -1))
-    {
-        lua_settop(state, base);
-        return;
-    }
-
-    const int tail = lua_gettop(state);
-    const bool wasReadonly = lua_getreadonly(state, tail) != 0;
-    if (wasReadonly)
-        lua_setreadonly(state, tail, false);
-    lua_newtable(state);
-    lua_pushcclosure(state, &lGlobalLogIndex, "__index", 0);
-    lua_setfield(state, -2, "__index");
-    lua_setmetatable(state, tail);
-    if (wasReadonly)
-        lua_setreadonly(state, tail, true);
-    lua_settop(state, base);
-}
-
-// Set while a capture with --env-log exists. A global rather than a registry
+// Set while a capture with --envdump exists. A global rather than a registry
 // lookup because the raise path is on the error path of every environment
 // call and must cost nothing when the option is off.
 bool gEnvErrorsWanted = false;
@@ -1023,6 +1017,142 @@ void vmCaptureNoteEnvironmentError(lua_State* state, const char* message)
     lua_pop(state, 1);
     if (p)
         static_cast<VmCapture*>(p)->noteEnvironmentError(state, message);
+}
+
+// Tables the environment exported at T0. A file-scope set rather than per
+// VmCapture: the call log is consulted from a hot path and this is read once
+// per NAMECALL.
+std::unordered_set<const void*> gIntegratedTables;
+// The names too, for the write side: overwriting a name the environment
+// exported is tampering, while the program assigning its own global is not.
+std::unordered_set<std::string> gIntegratedNames;
+// Every object the environment exported, by address: tables, functions and
+// userdata alike. Membership is identity, so an alias gives the same answer.
+std::unordered_set<const void*> gIntegratedObjects;
+// ...and the name each table was exported under, so a write into one can say
+// `string.rep` rather than `?.rep`. The pair is known during the same walk;
+// environmentTableName only knows tables it has been asked about elsewhere.
+std::unordered_map<const void*, std::string> gIntegratedTableNames;
+bool gIntegratedTablesCaptured = false;
+
+void vmCaptureIntegratedTables(lua_State* thread)
+{
+    if (!thread || gIntegratedTablesCaptured)
+        return;
+    gIntegratedTablesCaptured = true;
+
+    // A census of the environment BY POINTER, not by name.
+    //
+    // A pointer is the object's identity; a name is one of many ways to reach
+    // it. Keying on names meant every alias had to be anticipated -- `local d =
+    // debug; d.info(...)` reaches the same table through a name the census
+    // never saw -- and every missed alias was silent. Every Lua object has an
+    // address and the environment is fully formed at this instant, so recording
+    // the address of everything reachable makes a miss impossible instead of
+    // merely unlikely.
+    //
+    // The walk is exhaustive rather than depth-limited. The previous version
+    // stopped one level below the environment chain, which left Enum.KeyCode
+    // and every other nested table untracked. A visited set makes exhaustive
+    // terminate despite _G._G == _G and the cycles between library tables.
+    //
+    // A table the program CLONES -- table.clone(debug) -- is deliberately out
+    // of scope: the clone is a new object at a new address and is the program's
+    // own data. Its contents are still the environment's functions, and calls
+    // to those are caught by the call path, which admits every C closure that
+    // is not a newcclosure fake. Nothing is lost by not chasing copies.
+    //
+    // Every read is raw: lua_next ignores __pairs, lua_getmetatable is not
+    // stopped by __metatable, and __index is fetched with lua_rawget rather
+    // than lua_getfield. No metamethod runs, so the program cannot observe the
+    // census happening.
+    const int base = lua_gettop(thread);
+
+    // Scratch list of tables still to expand. Holding them in a Lua table keeps
+    // them anchored against collection for the length of the walk.
+    lua_newtable(thread);
+    const int scratch = lua_gettop(thread);
+
+    if (lua_isfunction(thread, 1))
+        lua_getfenv(thread, 1); // the chunk's own environment; nothing runs yet
+    else
+        lua_pushvalue(thread, LUA_GLOBALSINDEX);
+    const int chain = lua_gettop(thread);
+
+    std::unordered_set<const void*> seen;
+    std::vector<std::string> pendingPaths;
+    int pending = 0;
+
+    // `parentPath` is how the table being expanded is reached, so a nested
+    // table is named by its whole path -- Enum.KeyCode, not KeyCode, and not
+    // the parent's name. Breadth-first plus first-write-wins means each object
+    // keeps the SHORTEST path to it, so `table` does not become `_G.table`.
+    const auto expand = [&](int slot, bool topLevel, const std::string& parentPath) {
+        lua_pushnil(thread);
+        while (lua_next(thread, slot) != 0)
+        {
+            const char* keyName =
+                lua_type(thread, -2) == LUA_TSTRING ? lua_tostring(thread, -2) : nullptr;
+            if (topLevel && keyName)
+                gIntegratedNames.insert(keyName);
+            const std::string path = keyName
+                ? (parentPath.empty() ? std::string(keyName) : parentPath + "." + keyName)
+                : parentPath;
+
+            const int valueType = lua_type(thread, -1);
+            if (valueType == LUA_TTABLE || valueType == LUA_TFUNCTION
+                || valueType == LUA_TUSERDATA)
+            {
+                if (const void* address = lua_topointer(thread, -1))
+                {
+                    gIntegratedObjects.insert(address);
+                    if (valueType == LUA_TTABLE)
+                    {
+                        gIntegratedTables.insert(address);
+                        if (keyName)
+                            gIntegratedTableNames.emplace(address, path);
+                        if (seen.insert(address).second)
+                        {
+                            lua_pushvalue(thread, -1); // a copy for the scratch list
+                            lua_rawseti(thread, scratch, ++pending);
+                            pendingPaths.push_back(path);
+                        }
+                    }
+                }
+            }
+            lua_pop(thread, 1);
+        }
+    };
+
+    // The environment itself, then whatever its metatable chain resolves to.
+    for (int depth = 0; depth < 8 && lua_istable(thread, chain); ++depth)
+    {
+        if (const void* address = lua_topointer(thread, chain))
+        {
+            gIntegratedObjects.insert(address);
+            gIntegratedTables.insert(address);
+            seen.insert(address);
+        }
+        expand(chain, true, std::string());
+        if (!lua_getmetatable(thread, chain))
+            break;
+        lua_pushliteral(thread, "__index");
+        lua_rawget(thread, -2);
+        lua_remove(thread, -2);
+        lua_replace(thread, chain);
+    }
+
+    // Then everything those tables referenced, to exhaustion. `pending` grows
+    // as the walk discovers more, which is why the bound is re-read each pass.
+    for (int index = 1; index <= pending; ++index)
+    {
+        lua_rawgeti(thread, scratch, index);
+        if (lua_istable(thread, -1))
+            expand(lua_gettop(thread), false, pendingPaths[static_cast<std::size_t>(index) - 1]);
+        lua_pop(thread, 1);
+    }
+
+    lua_settop(thread, base);
 }
 
 void vmCaptureSpoofLines(lua_State* state, int index)
@@ -1213,12 +1343,149 @@ void appendEnvValue(std::string& out, const TValue* v)
     }
     default:
     {
+        // *** A C CLOSURE AND A LUA CLOSURE USED TO RENDER IDENTICALLY. ***
+        // Both came out as "function: 0x...", which cost a real investigation:
+        // reading xpcall(function: 0x..., function: 0x...) off this log, it is
+        // impossible to tell whether the callee was the guest's own Lua closure
+        // or an environment C function -- and that distinction is exactly what
+        // decides whether the call is visible to a LOP_CALL-derived tracer. It
+        // was read as "a Lua function, so nothing is hidden", when 55 of the
+        // sample's 59 protected calls were passing C functions.
+        //
+        // A C closure now carries its name, so the two are distinguishable at a
+        // glance and the name is greppable.
+        if (ttisfunction(v))
+        {
+            const Closure* fn = clvalue(v);
+            char address[96];
+            if (fn && fn->isC)
+            {
+                const char* debugname = fn->c.debugname;
+                std::snprintf(address, sizeof(address), "function: %p [C:%s]",
+                              static_cast<const void*>(fn),
+                              debugname && *debugname ? debugname : "?");
+            }
+            else
+            {
+                std::snprintf(address, sizeof(address), "function: %p",
+                              static_cast<const void*>(fn));
+            }
+            out += address;
+            return;
+        }
         char address[40];
         std::snprintf(address, sizeof(address), "%s: %p", lua_typename(nullptr, ttype(v)),
                       iscollectable(v) ? static_cast<const void*>(gcvalue(v)) : nullptr);
         out += address;
         return;
     }
+    }
+}
+
+// Defined further down; declared here so the error path can format values.
+void appendTValue(std::string& out, const TValue* v);
+
+// What the failing operation was actually working on.
+//
+// raiseLuaError reports before it unwinds, so the C function that is about to
+// throw still has its own arguments on the stack: for a method call slot 1 is
+// the receiver and the rest are what the caller passed. Without them the log
+// says an error happened and where, but not what was checked -- which is the
+// question the reader has.
+//
+// Values are read as raw TValues. lua_tolstring would coerce the slot in place
+// and those slots belong to the guest.
+// argumentsLive says whether the raiser's own arguments are still on the
+// stack. They are at the raise (raiseLuaError reports before it throws) and
+// they are NOT once the error is in flight: by then the slot holds the error
+// MESSAGE, and printing that as "params: (1)" invents an argument the caller
+// never passed. The function's identity survives either way, so that is all
+// the protected-call path reports.
+void appendEnvErrorOperands(std::string& out, lua_State* state, bool argumentsLive)
+{
+    if (state->ci == state->base_ci || !ttisfunction(state->ci->func))
+        return;
+    const Closure* raiser = clvalue(state->ci->func);
+    if (!raiser || !raiser->isC)
+        return; // only the environment's own C functions raise through here
+
+    // A raiser with nothing on its stack was called with no arguments. Saying
+    // so beats printing nothing, which reads the same as "not reported" and
+    // leaves the reader unable to tell the two apart.
+    if (!argumentsLive)
+    {
+        if (raiser->c.debugname)
+        {
+            out += "\n      in      : ";
+            out += raiser->c.debugname;
+        }
+        return;
+    }
+
+    const int count = static_cast<int>(state->top - state->base);
+    if (count <= 0)
+    {
+        if (raiser->c.debugname)
+        {
+            out += "\n      in      : ";
+            out += raiser->c.debugname;
+        }
+        out += "\n      params  : (none)";
+        return;
+    }
+    constexpr int kMaxOperands = 8;
+    const int shown = count < kMaxOperands ? count : kMaxOperands;
+
+    if (raiser->c.debugname)
+    {
+        out += "\n      in      : ";
+        out += raiser->c.debugname;
+    }
+
+    // Slot 1 is the receiver only for a method call. Instance.new("Bad") is a
+    // plain function, so its slot 1 is the first argument and reporting it as
+    // the object would name the wrong thing. A table or userdata there is
+    // something an operation is performed ON; anything else is an argument.
+    const int firstType = ttype(state->base);
+    const bool haveReceiver = firstType == LUA_TTABLE || firstType == LUA_TUSERDATA;
+    const int firstParam = haveReceiver ? 1 : 0;
+
+    if (haveReceiver)
+    {
+        out += "\n      object  : ";
+        appendEnvValue(out, state->base);
+        out += "  [";
+        out += luaL_typename(state, 1);
+        out += "]";
+    }
+
+    if (shown <= firstParam)
+    {
+        // A receiver and nothing else -- e.g. Enum.Material:FromName(). Silence
+        // here would read the same as "operands not reported".
+        out += "\n      params  : (none)";
+    }
+    if (shown > firstParam)
+    {
+        out += "\n      params  : ";
+        for (int index = firstParam; index < shown; ++index)
+        {
+            if (index > firstParam)
+                out += " , ";
+            out += "(";
+            out += std::to_string(index + 1);
+            out += ") ";
+            appendEnvValue(out, state->base + index);
+            out += "  [";
+            out += luaL_typename(state, index + 1);
+            out += "]";
+        }
+        if (count > shown)
+        {
+            out += " , ... ";
+            out += std::to_string(count - shown);
+            out += " more";
+        }
     }
 }
 
@@ -1289,6 +1556,9 @@ namespace roblox
 // Defined in RobloxDebugger.cpp. The debugger's own activity is excluded
 // from the environment log.
 bool debuggerInCallback() noexcept;
+// Defined in ExecutorEnvironment.cpp; declared here rather than pulling that
+// header in, to keep this translation unit's include graph as it was.
+bool executorIsForwardedClosure(const void* function) noexcept;
 void debuggerBreakNow(lua_State* state, const char* label) noexcept;
 }
 
@@ -1305,9 +1575,21 @@ void VmCapture::snapshotEnvironment(lua_State* state)
         std::to_string(impl_->envFunctions.size()) + " environment functions");
 }
 
+namespace
+{
+// Constant string at a prototype index, or nullptr when it is not a string.
+const TString* constantString(const Proto* proto, int index)
+{
+    if (!proto || index < 0 || index >= proto->sizek)
+        return nullptr;
+    const TValue* value = &proto->k[index];
+    return ttisstring(value) ? tsvalue(value) : nullptr;
+}
+} // namespace
+
 void VmCapture::onEnvStep(lua_State* state)
 {
-    if (!config_.envLog || !state || roblox::debuggerInCallback())
+    if (!wantsAnyEnvLog() || !state || roblox::debuggerInCallback())
         return;
     // Note: no early return on the limit here. Results of calls already logged
     // still have to be picked up, or the last entry never gets its return value.
@@ -1330,6 +1612,12 @@ void VmCapture::onEnvStep(lua_State* state)
     // so reaching a frame again means every call made from it has returned.
     // Anything still pending in a deeper frame belongs to a call that never came
     // back -- it errored -- and is written out saying so rather than dropped.
+    // Collected first and written in call order below. envPending is a stack,
+    // so popping it yields the deepest call first -- and when a stack overflow
+    // unwinds many frames at once, that wrote abandoned entries thousands of
+    // lines away from where they belong, out of order among themselves. The
+    // entry number is the call order and is restored here.
+    std::vector<Impl::EnvPending> ready;
     while (!impl_->envPending.empty())
     {
         Impl::EnvPending& pending = impl_->envPending.back();
@@ -1365,20 +1653,508 @@ void VmCapture::onEnvStep(lua_State* state)
             pending.text += "  -> <did not return>";
         }
         pending.text += "  [total ";
-        pending.text += std::to_string(impl_->envCounts[pending.name]);
+        pending.text += std::to_string(pending.total);
         pending.text += "]\n";
-        impl_->envOut.write(pending.text.data(),
-                            static_cast<std::streamsize>(pending.text.size()));
+        ready.push_back(std::move(pending));
         impl_->envPending.pop_back();
         if (completed)
             break;
+    }
+    if (!ready.empty())
+    {
+        std::sort(ready.begin(), ready.end(),
+            [](const Impl::EnvPending& a, const Impl::EnvPending& b) {
+                return a.entryNumber < b.entryNumber;
+            });
+        for (const Impl::EnvPending& entry : ready)
+            emitEnvLine(std::move(entry.text), entry.entryNumber);
     }
     if (impl_->envEntries % 128 == 0)
         impl_->envOut.flush();
 
     const Instruction instruction = *pc;
     const int opcode = LUAU_INSN_OP(instruction);
+
+    // The object fetched on the previous instruction has landed; remember the
+    // path it came from so a later read on it can be named exactly.
+    if (impl_->pathFetchRegister >= 0)
+    {
+        const int reg = impl_->pathFetchRegister;
+        CallInfo* owner = impl_->pathFetchCi;
+        std::string path = std::move(impl_->pathFetchPath);
+        impl_->pathFetchRegister = -1;
+        impl_->pathFetchCi = nullptr;
+        impl_->pathFetchPath.clear();
+        if (owner == ci && !path.empty())
+        {
+            const StkId slot = ci->base + reg;
+            if (slot < ci->top && iscollectable(slot)
+                && impl_->objectPaths.size() < (1u << 16))
+                impl_->objectPaths.emplace(static_cast<const void*>(gcvalue(slot)),
+                                           std::move(path));
+        }
+    }
+
+    // Settle the previous FASTCALL now that the VM has shown which path it took.
+    if (impl_->fastcallPending)
+    {
+        // Only a resolution in the SAME frame can speak for it. A bail that
+        // calls out lands in the callee, and an error inside an xpcall handler
+        // unwinds past the frame entirely -- either way the next instruction
+        // belongs to someone else and saying "consumed" there logged a builtin
+        // that the ordinary path was also about to log.
+        const bool sameFrame = ci == impl_->fastcallCi;
+        const bool consumed = sameFrame && pc != impl_->fastcallResume;
+        impl_->fastcallPending = false;
+        if (consumed)
+        {
+            const std::string name = impl_->fastcallName;
+            const std::uint64_t total = ++impl_->envCounts[name];
+            ++impl_->envEntries;
+            if (impl_->envLogBreak[1])
+                roblox::debuggerBreakNow(state, name.c_str());
+
+            std::string line = "#";
+            line += std::to_string(impl_->envEntries);
+            line += "  ";
+            appendEnvSite(line, impl_->fastcallProto, impl_->fastcallPcOffset);
+            line += "  ";
+            line += name;
+            line += "(";
+            line += impl_->fastcallArgs;
+            line += ")";
+            // The builtin left its results in the same register window it took
+            // its arguments from, and this is the first instruction after it
+            // ran, so they are still there.
+            if (impl_->fastcallResultRegister >= 0)
+            {
+                const StkId ra = ci->base + impl_->fastcallResultRegister;
+                if (impl_->fastcallResults < 0)
+                {
+                    line += "  -> (multret)";
+                }
+                else if (impl_->fastcallResults == 0)
+                {
+                    line += "  -> ()";
+                }
+                else
+                {
+                    line += "  -> ";
+                    for (int index = 0; index < impl_->fastcallResults; ++index)
+                    {
+                        const StkId slot = ra + index;
+                        if (slot >= ci->top)
+                            break;
+                        if (index > 0)
+                            line += ", ";
+                        appendEnvValue(line, slot);
+                    }
+                }
+            }
+            line += "  [builtin]  [total ";
+            line += std::to_string(total);
+            line += "]";
+            line.push_back('\n');
+            if (impl_->envLogToFile && impl_->envOut.is_open())
+            {
+                emitEnvLine(std::move(line), impl_->envEntries);
+            }
+        }
+        // Bailed: dropped on purpose. The GETIMPORT+CALL it fell through to is
+        // about to be logged by the ordinary path, and counting both is the
+        // defect this exists to prevent.
+    }
+
+    // Global reads and environment member reads are decoded straight out of the
+    // instruction stream. They used to be collected by replacing the guest's
+    // library tables with metatable proxies, which changed what the guest could
+    // observe -- pairs() saw an empty table, getmetatable() saw a proxy, and the
+    // read path gained a Lua-visible __index. Reading the opcode costs the guest
+    // nothing and cannot be seen at all.
+    if (opcode == LOP_GETGLOBAL)
+    {
+        if (const TString* name = constantString(proto, static_cast<int>(pc[1])))
+        {
+            noteEnvironmentGlobalRead(state, getstr(name), name->len);
+            // The global itself lands in the destination register, so its name
+            // is that object's path. Without this the ROOT of a hoisted chain
+            // could only be named by type: `local es = Enum` then `es.KeyCode`
+            // read as Enums.KeyCode, and `local w = game` as Instance.Name.
+            impl_->pathFetchRegister = LUAU_INSN_A(instruction);
+            impl_->pathFetchCi = ci;
+            impl_->pathFetchPath.assign(getstr(name), name->len);
+        }
+        return;
+    }
+    // The write side. VmCapture decoded only reads -- GETGLOBAL, GETTABLEKS,
+    // GETIMPORT, NAMECALL -- so a script REPLACING part of the environment left
+    // no trace at all. For a tool whose job is watching hostile code that is the
+    // more interesting half: `print = myPrint` or `string.rep = f` is tampering,
+    // and it was invisible.
+    //
+    // Only names and tables the environment exported at T0 are reported. A
+    // program assigning its own global is its own business and would bury the
+    // signal, which is the same rule the globals monitor settled on.
+    if (opcode == LOP_SETGLOBAL)
+    {
+        if (const TString* key = constantString(proto, static_cast<int>(pc[1])))
+        {
+            const std::string name(getstr(key), key->len);
+            if (gIntegratedTablesCaptured && gIntegratedNames.count(name) != 0)
+            {
+                std::string site;
+                appendEnvSite(site, proto, static_cast<int>(pc - proto->code));
+                noteEnvironmentWrite(state, site, name);
+            }
+        }
+        return;
+    }
+    if (opcode == LOP_SETTABLEKS)
+    {
+        const StkId owner = ci->base + LUAU_INSN_B(instruction);
+        if (owner < ci->top && ttistable(owner) && gIntegratedTablesCaptured
+            && gIntegratedTables.count(hvalue(owner)) != 0)
+        {
+            if (const TString* key = constantString(proto, static_cast<int>(pc[1])))
+            {
+                std::string site;
+                appendEnvSite(site, proto, static_cast<int>(pc - proto->code));
+                std::string ownerName;
+                if (const auto found = gIntegratedTableNames.find(hvalue(owner));
+                    found != gIntegratedTableNames.end())
+                    ownerName = found->second;
+                else if (const char* known = environmentTableName(hvalue(owner)))
+                    ownerName = known;
+                else
+                    ownerName = "?";
+                noteEnvironmentWrite(state, site,
+                    ownerName + "." + std::string(getstr(key), key->len));
+            }
+        }
+        return;
+    }
+    if (opcode == LOP_GETTABLEKS)
+    {
+        const StkId table = ci->base + LUAU_INSN_B(instruction);
+        if (table < ci->top && ttistable(table))
+        {
+            if (const TString* key = constantString(proto, static_cast<int>(pc[1])))
+                noteEnvironmentMemberRead(state, hvalue(table), getstr(key), key->len);
+        }
+        else if (table < ci->top && ttisuserdata(table))
+        {
+            // Lua cannot fabricate userdata: any userdata receiver came from the
+            // host, so a member read on one is an environment access by
+            // construction. Instances ARE userdata, so testing only ttistable
+            // made every property read on the Roblox object graph invisible --
+            // game.Workspace, part.Parent, player.Character left no trace, and
+            // only FAILED reads surfaced, through the error channel. A sample
+            // reading a property it expects to exist was unobservable.
+            if (const TString* key = constantString(proto, static_cast<int>(pc[1])))
+            {
+                // luaL_typename resolves __type with a raw metatable read, so
+                // the owner reads Instance / Random / RBXScriptSignal rather
+                // than a bare "userdata", and no metamethod runs.
+                lua_checkstack(state, 1);
+                setobj2s(state, state->top, table);
+                state->top++;
+                // The path this object was handed out under, if it was seen
+                // being fetched; its type otherwise, which is all that is known
+                // for an object the program got some other way.
+                const char* owner = luaL_typename(state, -1);
+                if (const auto known =
+                        impl_->objectPaths.find(static_cast<const void*>(gcvalue(table)));
+                    known != impl_->objectPaths.end())
+                    owner = known->second.c_str();
+                const std::size_t ownerLen = owner ? std::strlen(owner) : 0;
+                if (owner && ownerLen > 0)
+                {
+                    noteEnvironmentImportRead(state, owner, ownerLen, getstr(key), key->len);
+                    impl_->pathFetchRegister = LUAU_INSN_A(instruction);
+                    impl_->pathFetchCi = ci;
+                    impl_->pathFetchPath =
+                        std::string(owner) + "." + std::string(getstr(key), key->len);
+                }
+                lua_pop(state, 1);
+            }
+        }
+        return;
+    }
+    if (opcode == LOP_GETIMPORT)
+    {
+        // The fused form: aux packs a count and up to three constant indices,
+        // so `string.format` arrives as one instruction with no GETGLOBAL and no
+        // GETTABLEKS. A proxy could never see this at all -- at -O1 the import
+        // is resolved once and cached, so the table is never indexed again.
+        const std::uint32_t aux = pc[1];
+        const int count = static_cast<int>(aux >> 30);
+        const int ids[3] = {static_cast<int>((aux >> 20) & 1023),
+                            static_cast<int>((aux >> 10) & 1023),
+                            static_cast<int>(aux & 1023)};
+        if (count >= 1)
+            if (const TString* root = constantString(proto, ids[0]))
+            {
+                noteEnvironmentGlobalRead(state, getstr(root), root->len);
+                if (count == 1)
+                {
+                    impl_->pathFetchRegister = LUAU_INSN_A(instruction);
+                    impl_->pathFetchCi = ci;
+                    impl_->pathFetchPath.assign(getstr(root), root->len);
+                }
+                // The owner accumulates. Reporting the ROOT for every member --
+                // which is what stood here -- turned Enum.KeyCode.A into the
+                // pair (Enum.KeyCode, Enum.A): the second names a member that
+                // does not exist on Enum and hides which table was really
+                // indexed. Two-part imports like string.format were unaffected,
+                // which is why it went unnoticed.
+                std::string owner(getstr(root), root->len);
+                for (int index = 1; index < count && index < 3; ++index)
+                    if (const TString* member = constantString(proto, ids[index]))
+                    {
+                        noteEnvironmentImportRead(state, owner.c_str(), owner.size(),
+                                                  getstr(member), member->len);
+                        owner += ".";
+                        owner.append(getstr(member), member->len);
+                        // The last member of the import is what lands in the
+                        // register, so that is the object this path names.
+                        impl_->pathFetchRegister = LUAU_INSN_A(instruction);
+                        impl_->pathFetchCi = ci;
+                        impl_->pathFetchPath = owner;
+                    }
+            }
+        return;
+    }
+
+    // A call the compiler lowered to a builtin. FASTCALL runs the builtin inline
+    // and jumps over the ordinary GETIMPORT+CALL that follows, so that CALL
+    // never executes and decoding CALL alone missed every builtin call --
+    // string.sub, buffer.writeu8, math.floor. The id is operand A in every form.
+    if (config_.envLog
+        && (opcode == LOP_FASTCALL || opcode == LOP_FASTCALL1 || opcode == LOP_FASTCALL2
+            || opcode == LOP_FASTCALL2K || opcode == LOP_FASTCALL3))
+    {
+        if (config_.envLogMax > 0 && impl_->envEntries >= config_.envLogMax)
+            return;
+        const char* builtin = luauBuiltinName(LUAU_INSN_A(instruction));
+        if (!builtin)
+            return;
+        // Recorded, not emitted. On success the VM resumes at pc + C + 1,
+        // past the GETIMPORT+CALL it skipped; on a bail it continues into them
+        // and the ordinary call path logs the same call WITH its arguments and
+        // result, which is the better record of the two. The next instruction
+        // decides which one survives.
+        impl_->fastcallPending = true;
+        // The BAIL address, not the resume address: LOP_FASTCALL does
+        // `insn = *pc++` before anything else, so on success it lands at
+        // pc + skip + 2 -- an off-by-one that is easy to get wrong and that
+        // silently discards every successful builtin. On a bail it simply
+        // continues at pc + 1, which needs no arithmetic and cannot drift.
+        // The instruction AFTER this one, which is where a bail continues.
+        // FASTCALL is one word but FASTCALL2/2K/3 carry an AUX word, so a fixed
+        // +1 committed every bailed two-word form -- bit32.arshift inside an
+        // xpcall handler was logged by the builtin path AND by the ordinary
+        // GETIMPORT+CALL it fell through to. getOpLength is the VM's own answer.
+        impl_->fastcallResume =
+            pc + Luau::getOpLength(static_cast<LuauOpcode>(LUAU_INSN_OP(instruction)));
+        impl_->fastcallCi = ci;
+        impl_->fastcallProto = proto;
+        impl_->fastcallPcOffset = static_cast<int>(pc - proto->code);
+        impl_->fastcallName = builtin;
+
+        // Luau executes the builtin inline and jumps over the GETIMPORT+CALL
+        // that follows, so the tracer never saw an argument list and wrote a
+        // bare "(...)": every math, bit32 and string call by a script that does
+        // not defeat import folding was logged as content-free. The guarded
+        // CALL carries the register window -- the VM itself reads it from there
+        // -- so the arguments can be rendered here and the results after.
+        impl_->fastcallArgs.clear();
+        impl_->fastcallResultRegister = -1;
+        impl_->fastcallResults = 0;
+        {
+            const Instruction* scan = pc
+                + Luau::getOpLength(static_cast<LuauOpcode>(LUAU_INSN_OP(instruction)));
+            for (int hop = 0; hop < 5; ++hop)
+            {
+                const int scanOp = LUAU_INSN_OP(*scan);
+                if (scanOp == LOP_CALL)
+                {
+                    const int resultRegister = LUAU_INSN_A(*scan);
+                    const StkId ra = ci->base + resultRegister;
+                    // Where the arguments live depends on the variant. Only
+                    // the plain FASTCALL has them staged in the call window;
+                    // the fused forms pass them straight from their own
+                    // operands and the window still holds whatever was there
+                    // before -- reading it gave bit32.bxor(12, "Instance")
+                    // for bit32.bxor(12, 10).
+                    const std::uint32_t aux = *(pc + 1);
+                    const auto addReg = [&](int reg) {
+                        const StkId slot = ci->base + reg;
+                        if (slot >= ci->top)
+                            return;
+                        if (!impl_->fastcallArgs.empty())
+                            impl_->fastcallArgs += ", ";
+                        appendEnvValue(impl_->fastcallArgs, slot);
+                    };
+                    const auto addConstant = [&](int index) {
+                        if (!impl_->fastcallArgs.empty())
+                            impl_->fastcallArgs += ", ";
+                        appendEnvValue(impl_->fastcallArgs, &proto->k[index]);
+                    };
+                    switch (opcode)
+                    {
+                    case LOP_FASTCALL1:
+                        addReg(LUAU_INSN_B(instruction));
+                        break;
+                    case LOP_FASTCALL2:
+                        addReg(LUAU_INSN_B(instruction));
+                        addReg(static_cast<int>(aux));
+                        break;
+                    case LOP_FASTCALL2K:
+                        addReg(LUAU_INSN_B(instruction));
+                        addConstant(static_cast<int>(aux));
+                        break;
+                    case LOP_FASTCALL3:
+                        addReg(LUAU_INSN_B(instruction));
+                        addReg(LUAU_INSN_AUX_A(aux));
+                        addReg(LUAU_INSN_AUX_B(aux));
+                        break;
+                    default:
+                    {
+                        const int declared = LUAU_INSN_B(*scan) - 1;
+                        const int count = declared >= 0
+                            ? declared
+                            : static_cast<int>(state->top - ra - 1);
+                        for (int index = 0; index < count; ++index)
+                        {
+                            const StkId slot = ra + 1 + index;
+                            if (slot >= ci->top)
+                                break;
+                            if (index > 0)
+                                impl_->fastcallArgs += ", ";
+                            appendEnvValue(impl_->fastcallArgs, slot);
+                        }
+                        break;
+                    }
+                    }
+                    impl_->fastcallResultRegister = resultRegister;
+                    impl_->fastcallResults = LUAU_INSN_C(*scan) - 1;
+                    break;
+                }
+                scan += Luau::getOpLength(static_cast<LuauOpcode>(scanOp));
+            }
+        }
+        return;
+    }
+
+    // obj:Method() is NAMECALL immediately followed by CALL, and the VM falls
+    // through from one into the other without returning to the dispatch loop
+    // ("intentional fallthrough to CALL" in lvmexecute.cpp). The hook is never
+    // invoked for that CALL, so decoding CALL alone missed every method call a
+    // script makes -- game:Destroy(), part:IsA(), and the whole Instance method
+    // surface were invisible here. The method is named at the NAMECALL but not
+    // yet resolved, so this reports the call by receiver type and method name.
+    if (opcode == LOP_NAMECALL && config_.envLog)
+    {
+        if (config_.envLogMax > 0 && impl_->envEntries >= config_.envLogMax)
+            return;
+        const TString* method = constantString(proto, static_cast<int>(pc[1]));
+        const StkId object = ci->base + LUAU_INSN_B(instruction);
+        if (!method || object >= ci->top)
+            return;
+
+        // A method on a table the PROGRAM built is its own code, not the
+        // environment surface this log exists to describe.
+        //
+        // This branch was added for the Instance methods -- game:Destroy(),
+        // part:IsA() -- whose receivers are userdata and are untouched here. A
+        // plain table receiver that was not part of the environment at T0 is
+        // the program's own object, and on an obfuscated sample that is the
+        // overwhelming majority of the log: 388,568 of 1,780,050 lines, tens of
+        // thousands apiece for names like zO and hO that are its VM dispatch.
+        //
+        // Filtering on the METHOD does not work here: the lookup that would
+        // resolve it is a rawget, and a dispatch table supplies its methods
+        // through a metatable, so the method resolves to nothing. The receiver
+        // is what answers.
+        if (ttistable(object) && gIntegratedTablesCaptured && !gIntegratedTables.empty()
+            && gIntegratedTables.count(hvalue(object)) == 0)
+            return;
+
+        // Logged as the ordinary call it is: the method name, with the receiver
+        // as the first argument, exactly as `Method(obj)` would be recorded.
+        std::string name(getstr(method), method->len);
+        const std::uint64_t total = ++impl_->envCounts[name];
+        ++impl_->envEntries;
+        if (impl_->envLogBreak[1])
+            roblox::debuggerBreakNow(state, name.c_str());
+
+        // *** THE ARGUMENTS ARE IN PLACE HERE, AND THIS USED TO CLAIM THEY
+        // WERE NOT. *** What stood here rendered every namecall as
+        //     rep("A", ...)  [namecall]
+        // on the stated grounds that only the receiver existed yet. That is
+        // wrong: Luau REQUIRES a NAMECALL to be immediately followed by its
+        // CALL, so the call site has already evaluated the arguments into the
+        // registers above the frame, and the fused CALL's B field says how many
+        // there are. The debugger's namecall watch has always read them this
+        // way; only this logger elided them.
+        //
+        // The cost of the elision was not cosmetic. It made an argument list
+        // that EXISTS look like one that could not be seen, and a reader
+        // grepping the log for a value it contained found nothing -- which is
+        // how a namecall to a C function got misfiled as a second logger blind
+        // spot. Same category as the pcall gap below: an absence in the log
+        // that does not mean an absence in the run.
+        //
+        // NAMECALL is two words, so the fused CALL is at pc[2].
+        const int calleeRegister = LUAU_INSN_A(instruction);
+        const Instruction fused = pc[2];
+        const int fusedB = LUAU_INSN_B(fused);
+        // B counts the callee and the receiver among its arguments. B == 0 is
+        // variadic and has no static count, but the multret expression that
+        // produced the arguments already set top to the end of them, and this
+        // runs before NAMECALL touches anything.
+        const int extraArguments = fusedB > 1
+            ? fusedB - 2
+            : (fusedB == 0 ? std::max(0,
+                   static_cast<int>(state->top - state->base) - (calleeRegister + 2))
+                           : 0);
+
+        Impl::EnvPending entry;
+        std::string& line = entry.text;
+        line += "#";
+        line += std::to_string(impl_->envEntries);
+        line += "  ";
+        appendEnvSite(line, proto, static_cast<int>(pc - proto->code));
+        line += "  ";
+        line += name;
+        line += "(";
+        appendEnvValue(line, object);
+        for (int index = 0; index < extraArguments; ++index)
+        {
+            const StkId slot = ci->base + calleeRegister + 2 + index;
+            if (slot >= ci->top || slot >= state->top)
+                break;
+            line += ", ";
+            appendEnvValue(line, slot);
+        }
+        line += ")  [namecall]";
+
+        // The result lands in the callee's register once the fused CALL
+        // returns, exactly as it does for a direct call, so it can be settled
+        // the same way. Namecalls used to carry no result at all.
+        entry.ci = ci;
+        entry.resultRegister = calleeRegister;
+        entry.wanted = LUAU_INSN_C(fused) > 0 ? LUAU_INSN_C(fused) - 1 : -1;
+        entry.name = name;
+        entry.total = total;
+        entry.entryNumber = impl_->envEntries;
+        impl_->envPending.push_back(std::move(entry));
+        return;
+    }
+
     if (opcode != LOP_CALL)
+        return;
+    if (!config_.envLog)
         return;
 
     const int functionRegister = LUAU_INSN_A(instruction);
@@ -1390,28 +2166,46 @@ void VmCapture::onEnvStep(lua_State* state)
         return;
     Closure* target = clvalue(callee);
     if (!target->isC)
-        return; // Lua callees are the script's own code, not the environment
+        return; // a Lua callee is the script's own code
 
-    // Only what the environment exported. A C closure the script built itself --
-    // through newcclosure, say -- is its own code and is not an environment
-    // interaction.
-    // Exact closure identity first, so closures sharing a lua_CFunction keep
-    // their own names; fall back to the C function for the closures the
-    // environment rebuilds on every access.
-    const std::string* exported = nullptr;
-    if (const auto byClosure = impl_->envClosures.find(target);
-        byClosure != impl_->envClosures.end())
-    {
-        exported = &byClosure->second;
-    }
-    else if (const auto byFunction =
-                 impl_->envFunctions.find(reinterpret_cast<const void*>(target->c.f));
-             byFunction != impl_->envFunctions.end())
-    {
-        exported = &byFunction->second;
-    }
-    if (!exported)
+    // Every C closure call is environment surface, with ONE exclusion: the fake
+    // C closures newcclosure builds to make a Lua function look native. That
+    // wrapper is the only way a script can manufacture a C closure, so it is
+    // the only thing this has to reject, and it is one pointer comparison.
+    //
+    // What stood here tried to PROVE each callee belonged to the environment --
+    // by closure identity, then by C function pointer, then by scanning the
+    // Instance method-name cache with lua_next on every call that missed the
+    // first two -- and DROPPED anything it could not attribute. Attribution is
+    // a naming problem; using it as an admission test meant any type that mints
+    // a fresh closure per __index (CFrame, Random, RBXScriptSignal) vanished
+    // from the log the moment its method was hoisted:
+    //     local f = cf.ToEulerAnglesXYZ
+    //     f(cf)                            -- was never logged
+    // Each such type needed its own special case, and a missing one was silent.
+    // Inverting the test removes the whole category, and the per-call registry
+    // scan with it.
+    if (roblox::executorIsForwardedClosure(reinterpret_cast<const void*>(target->c.f)))
         return;
+
+    // Naming, best effort. Never a filter: an unnamed call is still a call, and
+    // reporting it as "?" beats not reporting it.
+    // Factored into a lambda because the pcall/xpcall unwrap below has to name
+    // closures the LOP_CALL path never sees.
+    const auto nameOf = [this](Closure* fn) -> std::string {
+        if (const auto byClosure = impl_->envClosures.find(fn);
+            byClosure != impl_->envClosures.end())
+            return byClosure->second;
+        if (const auto byFunction =
+                impl_->envFunctions.find(reinterpret_cast<const void*>(fn->c.f));
+            byFunction != impl_->envFunctions.end())
+            return byFunction->second;
+        // The name the environment gave the closure when it built it.
+        return fn->c.debugname ? fn->c.debugname : "?";
+    };
+
+    std::string methodName = nameOf(target);
+    const std::string* exported = &methodName;
 
     if (config_.envLogMax > 0 && impl_->envEntries >= config_.envLogMax)
         return;
@@ -1444,7 +2238,6 @@ void VmCapture::onEnvStep(lua_State* state)
         appendEnvValue(line, slot);
     }
     line += ")";
-    (void)total;
 
     // The results land in the same registers once the call returns; pick them up
     // on the next step that reaches this frame.
@@ -1452,7 +2245,373 @@ void VmCapture::onEnvStep(lua_State* state)
     entry.resultRegister = functionRegister;
     entry.wanted = resultField > 0 ? resultField - 1 : -1;
     entry.name = name;
+    entry.total = total;
+    entry.entryNumber = impl_->envEntries;
     impl_->envPending.push_back(std::move(entry));
+
+    // *** pcall AND xpcall DISPATCH THEIR CALLEE INSIDE C, NOT THROUGH
+    // LOP_CALL, SO THIS LOGGER NEVER SAW IT. ***
+    //
+    //     pcall(Instance.new, "BoolValue")     <- the Instance.new call was
+    //                                             ABSENT from the log
+    //     pcall(function() Instance.new(...) end)  <- logged, because the Lua
+    //                                             closure runs bytecode and its
+    //                                             LOP_CALL is visible
+    //
+    // The pcall itself was always logged, carrying the callee as an ARGUMENT --
+    // which is what made this so easy to miss: the log looked populated. But a
+    // call that happened and is absent from the log is indistinguishable from a
+    // call that never happened, and an audit that concluded "the sample never
+    // touches X" from an envdump was unsound while this existed. That is the
+    // same failure mode that produced the FromName retraction.
+    //
+    // Handled here rather than by hooking every C entry point: pcall's callee is
+    // sitting on the stack at the moment the pcall is logged, so one unwrap
+    // catches it. The loop is for NESTING -- pcall(pcall, f, ...) -- where each
+    // level dispatches the next inside C as well.
+    //
+    // RESIDUAL, AND DELIBERATELY NOT PAPERED OVER: any OTHER C function that
+    // calls a C callback internally has the same shape (table.sort with a C
+    // comparator, gsub with a C replacement). Those take a Lua function in every
+    // case measured so far, and inventing an unwrap per builtin without a
+    // reported case would be guessing. Only pcall/xpcall are unwrapped.
+    const auto isProtectedCall = [](const std::string& fn) {
+        // Luau registers pcall's C function under the name ypcall.
+        return fn == "pcall" || fn == "ypcall" || fn == "xpcall";
+    };
+    if (!isProtectedCall(name))
+        return;
+
+    std::string outer = name;
+    StkId slot = callee + 1;              // the protected callee
+    // How many values the CURRENT protected call received. Bounding the render
+    // by ci->top instead of this printed the callee itself as a trailing
+    // argument -- pcall(Instance.new, "BoolValue") came out as
+    // Instance.new("BoolValue", function: ...).
+    int remaining = arguments;
+    while (isProtectedCall(outer))
+    {
+        if (remaining <= 0 || slot >= ci->top || slot >= state->top
+            || !ttisfunction(slot))
+            break;
+        Closure* inner = clvalue(slot);
+        // xpcall(f, handler, ...) puts the handler between the callee and its
+        // arguments; pcall(f, ...) does not.
+        const int consumed = outer == "xpcall" ? 2 : 1;
+        StkId innerArgs = slot + consumed;
+        const int innerCount = remaining - consumed;
+        if (innerCount < 0)
+            break;
+        if (!inner->isC)
+            break;    // a Lua callee runs bytecode, so its own calls are visible
+        if (roblox::executorIsForwardedClosure(reinterpret_cast<const void*>(inner->c.f)))
+            break;
+        if (config_.envLogMax > 0 && impl_->envEntries >= config_.envLogMax)
+            break;
+
+        const std::string innerName = nameOf(inner);
+        const std::uint64_t innerTotal = ++impl_->envCounts[innerName];
+        ++impl_->envEntries;
+
+        std::string text;
+        text += "#";
+        text += std::to_string(impl_->envEntries);
+        text += "  ";
+        appendEnvSite(text, proto, static_cast<int>(pc - proto->code));
+        text += "  ";
+        text += innerName;
+        text += "(";
+        for (int index = 0; index < innerCount; ++index)
+        {
+            const StkId argument = innerArgs + index;
+            if (argument >= ci->top || argument >= state->top)
+                break;
+            if (index > 0)
+                text += ", ";
+            appendEnvValue(text, argument);
+        }
+        text += ")";
+        // The result is genuinely not observable from here -- it is consumed by
+        // pcall inside C and never lands in a register this frame. Saying so
+        // beats printing an empty tuple that reads as "returned nothing".
+        text += "  -> (dispatched by ";
+        text += outer;
+        text += ", result not observable)  [total ";
+        text += std::to_string(innerTotal);
+        text += "]";
+        text.push_back('\n');
+        emitEnvLine(std::move(text), impl_->envEntries);
+
+        if (impl_->envLogBreak[1])
+            roblox::debuggerBreakNow(state, innerName.c_str());
+
+        outer = innerName;
+        slot = innerArgs;
+        remaining = innerCount;
+    }
+}
+
+bool VmCapture::wantsAnyEnvLog() const noexcept
+{
+    return config_.envLog || config_.envLogGlobals || config_.envLogAllGlobals
+        || config_.envLogTables;
+}
+
+// Which tables belong to the environment, by identity. Collected once by
+// walking the global chain and RECORDING pointers -- nothing is written, so the
+// guest cannot tell the walk happened. _G, shared and xdebug are excluded for
+// the same reasons as before: the first two are the script's own storage and
+// the third is the debugger's.
+bool VmCapture::isEnvironmentTable(lua_State* state, void* table)
+{
+    if (!table)
+        return false;
+    // When the census exists it is the answer -- it is exhaustive, so a table
+    // it does not hold is the program's. The lazy walk below is only for runs
+    // that never took one.
+    if (gIntegratedTablesCaptured)
+        return gIntegratedTables.count(table) != 0;
+    if (!impl_->envTablesCollected)
+    {
+        impl_->envTablesCollected = true;
+        const int base = lua_gettop(state);
+        lua_pushvalue(state, LUA_GLOBALSINDEX);
+        for (int depth = 0; depth < 8 && lua_istable(state, -1); ++depth)
+        {
+            const int level = lua_gettop(state);
+            impl_->envTables.emplace(const_cast<void*>(lua_topointer(state, level)), "_ENV");
+            lua_pushnil(state);
+            while (lua_next(state, level) != 0)
+            {
+                if (lua_istable(state, -1) && lua_type(state, -2) == LUA_TSTRING)
+                {
+                    const char* name = lua_tostring(state, -2);
+                    const bool excluded = std::strcmp(name, "_G") == 0 ||
+                        std::strcmp(name, "shared") == 0 || std::strcmp(name, "xdebug") == 0;
+                    if (!excluded)
+                        impl_->envTables.emplace(
+                            const_cast<void*>(lua_topointer(state, -1)), name);
+                }
+                lua_pop(state, 1);
+            }
+            if (!lua_getmetatable(state, level))
+                break;
+            lua_getfield(state, -1, "__index");
+            lua_remove(state, -2);
+        }
+        lua_settop(state, base);
+    }
+    return impl_->envTables.count(table) != 0;
+}
+
+// A global read. "index" reports only the ones that resolve to nil; "global"
+// and "nested" report every one. The lookup is a plain table walk over a chain
+// this host keeps free of C metamethods, so it runs no guest code.
+// The name of a Luau builtin by its bytecode id, so a call the compiler
+// lowered to a FASTCALL can be reported like any other. Generated from the
+// LuauBuiltinFunction enum: the id is the enum's own ordinal.
+const char* const kBuiltinNames[] = {
+    "", "assert", "math.abs", "math.acos",
+    "math.asin", "math.atan2", "math.atan", "math.ceil",
+    "math.cosh", "math.cos", "math.deg", "math.exp",
+    "math.floor", "math.fmod", "math.frexp", "math.ldexp",
+    "math.log10", "math.log", "math.max", "math.min",
+    "math.modf", "math.pow", "math.rad", "math.sinh",
+    "math.sin", "math.sqrt", "math.tanh", "math.tan",
+    "bit32.arshift", "bit32.band", "bit32.bnot", "bit32.bor",
+    "bit32.bxor", "bit32.btest", "bit32.extract", "bit32.lrotate",
+    "bit32.lshift", "bit32.replace", "bit32.rrotate", "bit32.rshift",
+    "type", "string.byte", "string.char", "string.len",
+    "typeof", "string.sub", "math.clamp", "math.sign",
+    "math.round", "rawset", "rawget", "rawequal",
+    "table.insert", "table.unpack", "vector", "bit32.countlz",
+    "bit32.countrz", "select", "rawlen", "bit32.extractk",
+    "getmetatable", "setmetatable", "tonumber", "tostring",
+    "bit32.byteswap", "buffer.readi8", "buffer.readu8", "buffer.writeu8",
+    "buffer.readi16", "buffer.readu16", "buffer.writeu16", "buffer.readi32",
+    "buffer.readu32", "buffer.writeu32", "buffer.readf32", "buffer.writef32",
+    "buffer.readf64", "buffer.writef64", "vector.magnitude", "vector.normalize",
+    "vector.cross", "vector.dot", "vector.floor", "vector.ceil",
+    "vector.abs", "vector.sign", "vector.clamp", "vector.min",
+    "vector.max", "math.lerp", "vector.lerp", "math.isnan",
+    "math.isinf", "math.isfinite", "integer_create", "integer_tonumber",
+    "integer_neg", "integer_add", "integer_sub", "integer_mul",
+    "integer_div", "integer_min", "integer_max", "integer_rem",
+    "integer_idiv", "integer_udiv", "integer_urem", "integer_mod",
+    "integer_clamp", "integer_band", "integer_bor", "integer_bnot",
+    "integer_bxor", "integer_lt", "integer_le", "integer_ult",
+    "integer_ule", "integer_gt", "integer_ge", "integer_ugt",
+    "integer_uge", "integer_lshift", "integer_rshift", "integer_arshift",
+    "integer_lrotate", "integer_rrotate", "integer_extract", "integer_btest",
+    "integer_countrz", "integer_countlz", "integer_bswap", "buffer.readinteger",
+    "buffer.writeinteger",
+};
+
+const char* luauBuiltinName(int id)
+{
+    if (id <= 0 || id >= static_cast<int>(sizeof(kBuiltinNames) / sizeof(kBuiltinNames[0])))
+        return nullptr;
+    const char* name = kBuiltinNames[id];
+    return (name && name[0]) ? name : nullptr;
+}
+
+
+void VmCapture::noteEnvironmentGlobalRead(lua_State* state, const char* name, std::size_t len)
+{
+    if (!wantsEnvGlobalLog() || !name || len == 0)
+        return;
+    const int base = lua_gettop(state);
+    lua_getfield(state, LUA_GLOBALSINDEX, name);
+    const bool missing = lua_isnil(state, -1);
+    lua_settop(state, base);
+    if (missing)
+    {
+        noteEnvironmentGlobalMiss(state, name, len);
+        return;
+    }
+    if (config_.envLogAllGlobals)
+        noteEnvironmentGlobalHit(state, name, len);
+}
+
+// A global read that resolved. Only "global" and "nested" record these; a miss
+// is reported by noteEnvironmentGlobalMiss, which says so in its own words.
+void VmCapture::noteEnvironmentGlobalHit(lua_State* state, const char* name, std::size_t len)
+{
+    if (!config_.envLogAllGlobals || roblox::debuggerInCallback())
+        return;
+    if (config_.envLogMax > 0 && impl_->envEntries >= config_.envLogMax)
+        return;
+    if (!impl_->envLogToFile || !impl_->envOut.is_open())
+    {
+        ++impl_->envGlobalReads;
+        return;
+    }
+
+    std::string line = "=  GLOBAL READ  ";
+    bool sited = false;
+    for (CallInfo* ci = state->ci; ci > state->base_ci && !sited; --ci)
+    {
+        if (!ttisfunction(ci->func))
+            continue;
+        Closure* frame = clvalue(ci->func);
+        if (frame->isC || !frame->l.p)
+            continue;
+        appendEnvSite(line, frame->l.p, pcRel(ci->savedpc, frame->l.p));
+        sited = true;
+    }
+    if (!sited)
+        line += "?";
+    line += "  :  ";
+    line.append(name, len);
+    line.push_back('\n');
+    emitEnvLine(std::move(line), impl_->envEntries);
+    ++impl_->envGlobalReads;
+    ++impl_->envEntries;
+    if ((impl_->envEntries & 127) == 0)
+        impl_->envOut.flush();
+}
+
+const char* VmCapture::environmentTableName(void* table) const
+{
+    // The T0 census first: it walks the whole graph and knows each table by its
+    // full path. impl_->envTables is the older, chain-only map and survives
+    // only for runs where no census was taken.
+    if (const auto named = gIntegratedTableNames.find(table);
+        named != gIntegratedTableNames.end())
+        return named->second.c_str();
+    const auto found = impl_->envTables.find(table);
+    return found == impl_->envTables.end() ? "?" : found->second.c_str();
+}
+
+// A write into the environment, reported in the same shape as a read so the two
+// sit together in the log and diff against each other.
+// Buffer one log line at `position`, then release whatever is now safe.
+void VmCapture::emitEnvLine(std::string text, std::uint64_t position)
+{
+    if (!impl_->envLogToFile || !impl_->envOut.is_open())
+        return;
+    Impl::EnvOutLine line;
+    line.position = position;
+    line.sequence = ++impl_->envOutSequence;
+    line.text = std::move(text);
+    impl_->envOutBuffer.push_back(std::move(line));
+    drainEnvLines(false);
+}
+
+// Release every buffered line that no outstanding call can precede. `all`
+// forces the buffer out regardless, for the end of the run.
+void VmCapture::drainEnvLines(bool all)
+{
+    if (impl_->envOutBuffer.empty() || !impl_->envOut.is_open())
+        return;
+
+    // The oldest call still awaiting a result. Anything at or after its
+    // position may still be preceded by it, so it has to wait.
+    std::uint64_t barrier = ~std::uint64_t{0};
+    if (!all && !impl_->envPending.empty())
+        barrier = impl_->envPending.front().entryNumber;
+
+    // A pathological run must not buy ordering with unbounded memory.
+    constexpr std::size_t kMaxHeld = 1u << 16;
+    if (impl_->envOutBuffer.size() > kMaxHeld)
+        barrier = ~std::uint64_t{0};
+
+    if (barrier != ~std::uint64_t{0}
+        && std::none_of(impl_->envOutBuffer.begin(), impl_->envOutBuffer.end(),
+            [barrier](const Impl::EnvOutLine& line) { return line.position < barrier; }))
+        return;
+
+    std::sort(impl_->envOutBuffer.begin(), impl_->envOutBuffer.end(),
+        [](const Impl::EnvOutLine& a, const Impl::EnvOutLine& b) {
+            return a.position != b.position ? a.position < b.position : a.sequence < b.sequence;
+        });
+
+    std::size_t written = 0;
+    for (const Impl::EnvOutLine& line : impl_->envOutBuffer)
+    {
+        if (line.position >= barrier)
+            break;
+        impl_->envOut.write(line.text.data(), static_cast<std::streamsize>(line.text.size()));
+        ++written;
+    }
+    impl_->envOutBuffer.erase(impl_->envOutBuffer.begin(),
+                              impl_->envOutBuffer.begin() + static_cast<std::ptrdiff_t>(written));
+    impl_->envOut.flush();
+}
+
+void VmCapture::noteEnvironmentWrite(lua_State* state, const std::string& site,
+                                     const std::string& target)
+{
+    if (!wantsAnyEnvLog() || roblox::debuggerInCallback())
+        return;
+    if (!impl_->envLogToFile || !impl_->envOut.is_open())
+        return;
+    if (config_.envLogMax > 0 && impl_->envEntries >= config_.envLogMax)
+        return;
+    (void)state;
+    std::string line = "~  WRITE  ";
+    line += site;
+    line += "  :  ";
+    line += target;
+    line.push_back('\n');
+    emitEnvLine(std::move(line), impl_->envEntries);
+}
+
+void VmCapture::noteEnvironmentMemberRead(lua_State* state, void* table, const char* key, std::size_t len)
+{
+    if (!wantsEnvTableLog() || !key || len == 0)
+        return;
+    if (!isEnvironmentTable(state, table))
+        return;
+    noteEnvironmentTableAccess(state, environmentTableName(table), key, len);
+}
+
+void VmCapture::noteEnvironmentImportRead(lua_State* state, const char* owner, std::size_t ownerLen,
+                                          const char* key, std::size_t len)
+{
+    if (!wantsEnvTableLog() || !owner || ownerLen == 0 || !key || len == 0)
+        return;
+    noteEnvironmentTableAccess(state, owner, key, len);
 }
 
 void VmCapture::noteEnvironmentGlobalMiss(lua_State* state, const char* name, std::size_t len)
@@ -1490,31 +2649,14 @@ void VmCapture::noteEnvironmentGlobalMiss(lua_State* state, const char* name, st
     line.append(name, len);
     line.push_back('\n');
     if (impl_->envLogToFile)
-        impl_->envOut.write(line.data(), static_cast<std::streamsize>(line.size()));
-    impl_->envOut.flush();
+        emitEnvLine(std::move(line), impl_->envEntries);
     ++impl_->envGlobalMisses;
-}
-
-bool VmCapture::markGlobalHookInstalled()
-{
-    if (impl_->globalHookInstalled)
-        return false;
-    impl_->globalHookInstalled = true;
-    return true;
-}
-
-bool VmCapture::markTableHookInstalled()
-{
-    if (impl_->tableHookInstalled)
-        return false;
-    impl_->tableHookInstalled = true;
-    return true;
 }
 
 void VmCapture::configureEnvLog(int channel, bool enabled, std::uint64_t max, bool brk,
                                 bool toFile)
 {
-    // --env-log opens the log up front; a run that only turns it on later has
+    // --envdump opens the log up front; a run that only turns it on later has
     // to open it here, or every entry would be written to a closed stream.
     if (enabled && toFile && !impl_->envOut.is_open())
     {
@@ -1545,7 +2687,8 @@ void VmCapture::configureEnvLog(int channel, bool enabled, std::uint64_t max, bo
     // file logging off, or turning every channel off, closes it: with the file
     // silent the only consumer left is the debugger's break.
     const bool anyChannel =
-        config_.envLog || config_.envLogGlobals || config_.envLogTables;
+        config_.envLog || config_.envLogGlobals || config_.envLogAllGlobals
+        || config_.envLogTables;
     if ((!toFile || !anyChannel) && impl_->envOut.is_open())
     {
         impl_->envOut.flush();
@@ -1601,14 +2744,13 @@ void VmCapture::noteEnvironmentTableAccess(lua_State* state, const char* owner,
     line.append(key, len);
     line.push_back(0x0a);
     if (impl_->envLogToFile)
-        impl_->envOut.write(line.data(), static_cast<std::streamsize>(line.size()));
-    impl_->envOut.flush();
+        emitEnvLine(std::move(line), impl_->envEntries);
     ++impl_->envTableAccesses;
 }
 
 void VmCapture::noteEnvironmentError(lua_State* state, const char* message)
 {
-    if (!config_.envLog || !impl_->envOut.is_open() || !message ||
+    if (!config_.envLogErrors || !wantsAnyEnvLog() || !impl_->envOut.is_open() || !message ||
         roblox::debuggerInCallback())
         return;
 
@@ -1634,17 +2776,24 @@ void VmCapture::noteEnvironmentError(lua_State* state, const char* message)
         line += "?";
     line += "  :  ";
     line += shortenPaths(message);
+    // The operands come after the message so the first line still reads as one
+    // grep-able summary; the detail is indented under it.
+    appendEnvErrorOperands(line, state, true);
     line.push_back('\n');
     if (impl_->envLogToFile)
-        impl_->envOut.write(line.data(), static_cast<std::streamsize>(line.size()));
-    impl_->envOut.flush();
+        emitEnvLine(std::move(line), impl_->envEntries);
     ++impl_->envErrors;
 }
 
 void VmCapture::writeEnvSummary(bool ok, std::string_view runError)
 {
-    if (!config_.envLog || !impl_->envOut.is_open())
+    if (!wantsAnyEnvLog() || !impl_->envOut.is_open())
         return;
+
+    // The run is over, so nothing can precede what is still held: release it
+    // all before the summary, or a call abandoned at the very end would be
+    // dropped instead of merely late.
+    drainEnvLines(true);
 
     // How the run itself ended. debugprotectederror only fires for errors under
     // pcall/xpcall, so without this an unprotected error -- the one that
@@ -1681,9 +2830,13 @@ void VmCapture::writeEnvSummary(bool ok, std::string_view runError)
         out += " (limit reached; later calls were not logged)";
     out.push_back('\n');
     out += "protected-call errors logged: " + std::to_string(impl_->envErrors) + "\n";
-    if (config_.envLogGlobals)
+    if (config_.envLogGlobals || config_.envLogAllGlobals)
     {
         out += "global misses logged: " + std::to_string(impl_->envGlobalMisses) + "\n";
+    }
+    if (config_.envLogAllGlobals)
+    {
+        out += "global reads logged: " + std::to_string(impl_->envGlobalReads) + "\n";
     }
     if (config_.envLogTables)
     {
@@ -1709,7 +2862,9 @@ void VmCapture::startRun()
             std::chrono::milliseconds(static_cast<long long>(config_.runSeconds * 1000.0));
     }
     impl_->interrupts = 0;
-    if (config_.envLog && !impl_->envOut.is_open())
+    // Any channel writes to the log, not just call tracing: --envdump false
+    // with a global mode asks for globals alone, and must still get a file.
+    if (wantsAnyEnvLog() && !impl_->envOut.is_open())
     {
         impl_->envOut.open(config_.directory / "log.txt", std::ios::binary | std::ios::trunc);
         if (!impl_->envOut)
@@ -1888,7 +3043,9 @@ void VmCapture::onProtectedError(lua_State* state)
     // An error swallowed by pcall/xpcall is invisible from the script's own
     // output, which is exactly why a build uses one. Record it alongside the
     // calls so the trace shows what failed as well as what ran.
-    if (config_.envLog && impl_->envOut.is_open())
+    // Error logging is its own switch: a dump that traces only globals still
+    // records what a pcall swallowed, unless told not to.
+    if (config_.envLogErrors && wantsAnyEnvLog() && impl_->envOut.is_open())
     {
         std::string line = "!  ERROR under protected call  ";
         bool sited = false;
@@ -1919,10 +3076,17 @@ void VmCapture::onProtectedError(lua_State* state)
             line += lua_typename(state, lua_type(state, -1));
             line += ">";
         }
+        // debugprotectederror fires at the raise, BEFORE the stack unwinds to
+        // the pcall, so the raising C function is still state->ci and its
+        // arguments are still live. That matters most here: the library probes
+        // a build harvests go through luaL_argerror rather than the
+        // environment's own raise, so this is the only place their identity is
+        // recoverable -- and "missing argument #1" with no function named is
+        // exactly the line a reader cannot act on.
+        appendEnvErrorOperands(line, state, false);
         line.push_back('\n');
         if (impl_->envLogToFile)
-        impl_->envOut.write(line.data(), static_cast<std::streamsize>(line.size()));
-        impl_->envOut.flush();
+        emitEnvLine(std::move(line), impl_->envEntries);
         ++impl_->envErrors;
     }
 
@@ -2970,94 +4134,6 @@ void VmCapture::finish(lua_State* state, bool ok, std::string_view error)
     }
 }
 
-namespace
-{
-// Every read of a member of an environment table. The table keeps its identity
-// -- `string` is still the same object, so getmetatable("").__index == string
-// still holds -- and its members are moved to a shadow table reached through
-// __index, which is what makes an ordinary hit like string.rep observable at
-// all. A raw hit fires no metamethod.
-// __newindex for a shadowed table. Reads come from the shadow, so writes have
-// to go there too: rawsetting on the hollow table would leave the member the
-// guest actually reads untouched, and assigning nil would not remove it.
-int lTableLogNewIndex(lua_State* state)
-{
-    lua_pushvalue(state, lua_upvalueindex(1)); // the shadow
-    lua_pushvalue(state, 2);
-    lua_pushvalue(state, 3);
-    lua_rawset(state, -3);
-    lua_pop(state, 1);
-    return 0;
-}
-
-int lTableLogIndex(lua_State* state)
-{
-    // upvalue 1: the shadow holding the real members.
-    // upvalue 2: the table's name, for the log line.
-    if (lua_type(state, 2) == LUA_TSTRING)
-    {
-        VmCapture* capture = captureFromState(state);
-        if (capture && capture->wantsEnvTableLog())
-        {
-            std::size_t len = 0;
-            const char* key = lua_tolstring(state, 2, &len);
-            const char* owner = lua_tostring(state, lua_upvalueindex(2));
-            capture->noteEnvironmentTableAccess(state, owner, key, len);
-        }
-    }
-    lua_pushvalue(state, lua_upvalueindex(1));
-    lua_pushvalue(state, 2);
-    lua_gettable(state, -2);
-    return 1;
-}
-
-// Hollow out one environment table into a shadow and route reads through the
-// logger. Returns false when the table cannot be reshaped.
-bool shadowEnvironmentTable(lua_State* state, int table, const char* name)
-{
-    const bool wasReadonly = lua_getreadonly(state, table) != 0;
-    if (wasReadonly)
-        lua_setreadonly(state, table, false);
-
-    lua_newtable(state);
-    const int shadow = lua_gettop(state);
-
-    lua_pushnil(state);
-    while (lua_next(state, table) != 0)
-    {
-        lua_pushvalue(state, -2);
-        lua_pushvalue(state, -2);
-        lua_rawset(state, shadow);
-        lua_pop(state, 1);
-    }
-
-    // Clear the original now that the shadow holds everything, so every read
-    // misses and reaches __index.
-    lua_pushnil(state);
-    while (lua_next(state, shadow) != 0)
-    {
-        lua_pushvalue(state, -2);
-        lua_pushnil(state);
-        lua_rawset(state, table);
-        lua_pop(state, 1);
-    }
-
-    lua_newtable(state);
-    lua_pushvalue(state, shadow);
-    lua_pushstring(state, name);
-    lua_pushcclosure(state, &lTableLogIndex, "__index", 2);
-    lua_setfield(state, -2, "__index");
-    lua_pushvalue(state, shadow);
-    lua_pushcclosure(state, &lTableLogNewIndex, "__newindex", 1);
-    lua_setfield(state, -2, "__newindex");
-    lua_setmetatable(state, table);
-
-    lua_pop(state, 1); // the shadow; the closure holds it now
-    if (wasReadonly)
-        lua_setreadonly(state, table, true);
-    return true;
-}
-} // namespace
 
 bool vmCaptureConfigureEnvLog(lua_State* state, int channel, bool enabled,
                               std::uint64_t max, bool brk, bool toFile)
@@ -3066,55 +4142,5 @@ bool vmCaptureConfigureEnvLog(lua_State* state, int channel, bool enabled,
     if (!capture || channel < 1 || channel > 3)
         return false;
     capture->configureEnvLog(channel, enabled, max, brk, toFile);
-    // A run that never passed --env-log has no hooks yet; add them now.
-    vmCaptureInstallTableLog(state);
-    vmCaptureInstallGlobalLog(state);
     return true;
 }
-
-void vmCaptureInstallTableLog(lua_State* state)
-{
-    VmCapture* capture = captureFromState(state);
-    // Same reasoning: the shadowing has to exist before xdebug.envlog can
-    // switch channel 3 on.
-    if (!capture || (!capture->wantsEnvLog() && !capture->wantsEnvTableLog()))
-        return;
-    if (!capture->markTableHookInstalled())
-        return;
-
-    // Walk the environment's __index chain and reshape every table-valued
-    // The thread already holds the chunk and its arguments, so the stack is
-    // restored to exactly where it started rather than cleared.
-    const int base = lua_gettop(state);
-    lua_pushvalue(state, LUA_GLOBALSINDEX);
-    for (int depth = 0; depth < 8 && lua_istable(state, -1); ++depth)
-    {
-        const int level = lua_gettop(state);
-        lua_pushnil(state);
-        while (lua_next(state, level) != 0)
-        {
-            if (lua_istable(state, -1) && lua_type(state, -2) == LUA_TSTRING)
-            {
-                const char* name = lua_tostring(state, -2);
-                // _G and shared are a script's own storage, and xdebug is the
-                // debugger's own surface: instrumenting it would log the
-                // debugger inspecting the program it is debugging.
-                const bool excluded =
-                    std::strcmp(name, "_G") == 0 || std::strcmp(name, "shared") == 0 ||
-                    std::strcmp(name, "xdebug") == 0;
-                if (!excluded && !lua_getmetatable(state, -1))
-                    shadowEnvironmentTable(state, lua_gettop(state), name);
-                else if (!excluded)
-                    lua_pop(state, 1); // it already has a metatable; leave it alone
-            }
-            lua_pop(state, 1);
-        }
-
-        if (!lua_getmetatable(state, level))
-            break;
-        lua_getfield(state, -1, "__index");
-        lua_remove(state, -2);
-    }
-    lua_settop(state, base);
-}
-

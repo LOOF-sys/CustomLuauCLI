@@ -24,17 +24,24 @@ struct lua_State;
 // Free-standing so any load site can call it: `loadstring` lives in the
 // Roblox environment, which holds no reference to the capture.
 void vmCaptureSpoofLines(lua_State* state, int index);
-// If the active capture asked for it, wrap the current thread's global
-// __index with a C logger. Call after the environment is installed.
-void vmCaptureInstallGlobalLog(lua_State* state);
-void vmCaptureInstallTableLog(lua_State* state);
-// xdebug.envlog: turn one env-log channel on or off while the program runs.
+// The name of a Luau builtin by its bytecode id -- "string.sub" for the id a
+// FASTCALL carries -- so a call the compiler lowered to a builtin can be
+// reported like any other. Null for an id that names nothing.
+const char* luauBuiltinName(int id);
+// Turn one --envdump channel on or off while the program runs.
 // channel 1 = calls, 2 = missing globals, 3 = environment table reads.
 // `brk` makes each logged event of that channel stop the debugger.
 bool vmCaptureConfigureEnvLog(lua_State* state, int channel, bool enabled,
                               std::uint64_t max, bool brk, bool toFile);
 
-// Report an error the environment is about to raise, for --env-log.
+// Capture the tables the environment exports, immediately before the program's
+// first instruction. The --envdump call log uses it to tell a method on an
+// environment object from a method on one the program built. Independent of the
+// debugger: --envdump is used on its own, and gating this behind an active
+// debugger left the log unfiltered in exactly the runs that need it most.
+void vmCaptureIntegratedTables(lua_State* thread);
+
+// Report an error the environment is about to raise, for --envdump.
 //
 // The VM's own protected-error callback is skipped when the error comes from
 // inside a C function -- it is gated on the thread being yieldable, and a C
@@ -43,7 +50,7 @@ bool vmCaptureConfigureEnvLog(lua_State* state, int channel, bool enabled,
 // which is what the log is for. Called before the error is thrown, because
 // afterwards the stack has already been unwound.
 void vmCaptureNoteEnvironmentError(lua_State* state, const char* message);
-// Cheap guard so the raise path formats nothing when --env-log is off.
+// Cheap guard so the raise path formats nothing when --envdump is off.
 [[nodiscard]] bool vmCaptureWantsEnvironmentErrors();
 
 // --spoof-lines rewrites a prototype's line table in place, so the real lines
@@ -65,8 +72,8 @@ struct CaptureConfig
         return chunks || strings || heap || dumpValues || frames || errors ||
             stackProfileMs > 0 ||
             !substitutionMap.empty() || !preludePath.empty() ||
-            !epiloguePath.empty() || !inputs.empty() || watch || spoofLine > 0 || spoofSource || logGlobals ||
-            sampleInterval > 0 || envLog ||
+            !epiloguePath.empty() || !inputs.empty() || watch || spoofLine > 0 || spoofSource ||
+            sampleInterval > 0 || envLog || envLogGlobals || envLogAllGlobals || envLogTables ||
             traceUpvalue >= 0 ||
             !statusPath.empty() || runSeconds > 0.0 || runInstructions > 0;
     }
@@ -164,17 +171,20 @@ struct CaptureConfig
     // Flatten newlines/tabs in each spoofed prototype's source string,
     // so short_src and debug.getinfo(f).source do not reveal formatting.
     bool spoofSource = false;
-    // Log every global the guest reads that resolves to nil, to
-    // globals.txt -- names what the environment is still missing.
-    bool logGlobals = false;
-    // --env-log's second argument. Records every global read that resolved
-    // to nil into the environment log, with the site that read it. Unlike
-    // logGlobals this does not de-duplicate: how often a name is probed is
-    // itself the interesting part.
+    // --envdump's "index" mode. Records every global read that resolved to nil
+    // into the environment log, with the site that read it. Repeats are not
+    // collapsed: how often a name is probed is itself the interesting part.
     bool envLogGlobals = false;
-    // --env-log's third argument. Logs every read of a member of an
-    // environment table -- string.rep, debug.info, table.concat. xdebug is
-    // excluded: it is the debugger's own surface.
+    // --envdump's "global" mode. Records every global read, not only the ones
+    // that resolved to nil -- what the program reached for, whether or not the
+    // environment had it.
+    bool envLogAllGlobals = false;
+    // Whether protected-call errors are written into the log. On by default:
+    // an error a pcall swallows is usually the reason for looking at all.
+    bool envLogErrors = true;
+    // --envdump's "nested" mode. Logs every read of a member of an environment
+    // table -- string.rep, debug.info, table.concat. xdebug is excluded: it is
+    // the debugger's own surface.
     bool envLogTables = false;
     // Ring-buffer the innermost Lua closure's Nth upvalue at every
     // interrupt. Negative disables it.
@@ -253,18 +263,29 @@ public:
     int luaNote(lua_State* state);
     int luaGc(lua_State* state);
     // Records one missed global name. Public for the C __index thunk.
-    void logGlobalMiss(const char* name, std::size_t len);
-    [[nodiscard]] bool wantsGlobalLog() const noexcept;
     [[nodiscard]] bool wantsEnvGlobalLog() const noexcept;
     [[nodiscard]] bool wantsEnvTableLog() const noexcept;
     void configureEnvLog(int channel, bool enabled, std::uint64_t max, bool brk,
                          bool toFile);
     // False when the hook is already in place, so it is not wrapped twice.
-    [[nodiscard]] bool markGlobalHookInstalled();
-    [[nodiscard]] bool markTableHookInstalled();
     void noteEnvironmentTableAccess(lua_State* state, const char* owner,
                                     const char* key, std::size_t len);
     void noteEnvironmentGlobalMiss(lua_State* state, const char* name, std::size_t len);
+    void noteEnvironmentGlobalHit(lua_State* state, const char* name, std::size_t len);
+    // Decoded straight from the instruction stream; nothing is installed in
+    // the guest environment for these.
+    void noteEnvironmentGlobalRead(lua_State* state, const char* name, std::size_t len);
+    void emitEnvLine(std::string text, std::uint64_t position);
+    void drainEnvLines(bool all);
+
+    // The site is rendered by the caller: this header stays free of VM types.
+    void noteEnvironmentWrite(lua_State* state, const std::string& site, const std::string& target);
+    void noteEnvironmentMemberRead(lua_State* state, void* table, const char* key, std::size_t len);
+    void noteEnvironmentImportRead(lua_State* state, const char* owner, std::size_t ownerLen,
+                                   const char* key, std::size_t len);
+    [[nodiscard]] bool wantsAnyEnvLog() const noexcept;
+    [[nodiscard]] bool isEnvironmentTable(lua_State* state, void* table);
+    [[nodiscard]] const char* environmentTableName(void* table) const;
 
     [[nodiscard]] const std::vector<std::string>& diagnostics() const noexcept { return diagnostics_; }
 

@@ -1,6 +1,9 @@
-print("Hello from embedded Luau!")
-print("Host version:", host.version())
-print("Luau source version:", host.luauVersion())
-print("Platform:", host.platform())
-print("2 + 3 through C++:", host.add(2, 3))
-host.log("This message came through a C++ host binding.")
+-- A minimal script for the plain (non-Roblox) mode.
+print("Hello from Luau!")
+print("2 + 3 =", 2 + 3)
+
+local squares = {}
+for value = 1, 5 do
+    squares[value] = value * value
+end
+print("squares:", table.concat(squares, ", "))

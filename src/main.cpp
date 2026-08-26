@@ -1,9 +1,13 @@
 #include "CommandLine.hpp"
 #include "HttpClient.hpp"
-#include "LuauDisassembler.hpp"
 #include "LuauRuntime.hpp"
+#include "RobloxDebugger.hpp"
 #include "lua.h"
 
+#include <pmmintrin.h>
+#include <xmmintrin.h>
+
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -158,126 +162,44 @@ void runRepl(LuauRuntime& runtime)
     }
 }
 
-void printPrimarySymbolizerArtifact(const CommandLineOptions& options, bool partial, std::ostream& stream)
-{
-    if (!options.reassemblePure)
-        return;
-
-    std::filesystem::path path;
-    std::string_view completeMessage;
-    std::string_view partialMessage;
-
-    path = "reassembly.luauasm";
-    completeMessage = "Wrote annotation-free Luau reassembly to ";
-    partialMessage = "Partial annotation-free Luau reassembly: ";
-
-    if (fileExists(path))
-        stream << (partial ? partialMessage : completeMessage)
-               << std::filesystem::absolute(path).string() << '\n';
-}
-
-void printDecompilerArtifact(const CommandLineOptions& options, const LuauRuntime& runtime, bool partial)
-{
-    const bool requested = options.symbolization.enabled &&
-        options.symbolization.finalFullAssemblyDecompile;
-    if (!requested)
-        return;
-
-    const std::filesystem::path assemblyPath = "autonomous-reconstruction.luauasm";
-    const std::filesystem::path decompiledPath = "decompiled.lua";
-    const int dependencyDepth = options.symbolization.autonomousReconstructionDepth;
-
-    if (dependencyDepth > 0 && fileExists(assemblyPath))
-    {
-        const char* message = partial ? "Partial autonomous dependency slice: "
-                                      : "Wrote autonomous dependency slice to ";
-        std::cout << message
-                  << std::filesystem::absolute(assemblyPath).string()
-                  << '\n';
-    }
-
-    if (runtime.decompiledArtifactAvailable() && fileExists(decompiledPath))
-    {
-        const char* message = dependencyDepth > 0
-            ? (partial ? "Partial autonomous reconstruction: "
-                       : "Wrote autonomous reconstruction to ")
-            : (partial ? "Partial structured decompilation: "
-                       : "Wrote structured decompilation to ");
-        std::cout << message
-                  << std::filesystem::absolute(decompiledPath).string() << '\n';
-    }
-
-    if (!runtime.decompileError().empty())
-        std::cerr << "error: live decompiler: " << runtime.decompileError() << '\n';
-
-    for (const std::string& diagnostic : runtime.decompilerDiagnostics())
-        std::cerr << "decompiler: " << diagnostic << '\n';
-}
-
-void printPureSymbolizerArtifacts(
-    const CommandLineOptions& options,
-    const LuauRuntime& runtime,
-    bool partial,
-    std::ostream& stream
-)
-{
-    if (!options.symbolization.enabled)
-        return;
-
-    const std::filesystem::path tracePath = "symbolization-pure.bin";
-    if (runtime.pureTraceArtifactAvailable() && fileExists(tracePath))
-    {
-        stream << (partial ? "Partial packed pure execution trace: " : "Wrote packed pure execution trace to ")
-               << std::filesystem::absolute(tracePath).string()
-               << " (" << runtime.pureInstructionCount() << " instruction"
-               << (runtime.pureInstructionCount() == 1 ? "" : "s") << ")\n";
-    }
-
-    if (options.symbolization.enabled && options.symbolization.disassemble &&
-        runtime.pureDisassemblyArtifactAvailable() &&
-        fileExists("symbolization-pure.luauasm"))
-    {
-        stream << (partial ? "Partial pure execution disassembly: " : "Wrote pure execution disassembly to ")
-               << std::filesystem::absolute("symbolization-pure.luauasm").string() << '\n';
-    }
-
-    if (!runtime.pureArtifactError().empty())
-        std::cerr << "warning: pure symbolizer: " << runtime.pureArtifactError() << '\n';
-}
-
-void printDevirtualizationArtifacts(const CommandLineOptions& options,
-    const LuauRuntime& runtime, bool partial, std::ostream& stream)
-{
-    if (!options.devirtualization.enabled)
-        return;
-    if (runtime.devirtualizationArtifactAvailable())
-    {
-        stream << (partial ? "Partial VM devirtualization: " : "Wrote VM devirtualization to ")
-               << std::filesystem::absolute("devirtualized.lua").string() << '\n'
-               << "Wrote VM semantic IR to "
-               << std::filesystem::absolute("devirtualization.ir").string() << '\n'
-               << "Wrote VM detection report to "
-               << std::filesystem::absolute("devirtualization-report.txt").string() << '\n';
-    }
-    if (!runtime.devirtualizationError().empty())
-        std::cerr << "error: VM devirtualizer: " << runtime.devirtualizationError() << '\n';
-    for (const std::string& diagnostic : runtime.devirtualizationDiagnostics())
-        std::cerr << "devirtualizer: " << diagnostic << '\n';
-}
-
-void printBacktraceArtifact(const CommandLineOptions& options, bool partial, std::ostream& stream)
-{
-    if (!options.symbolizeBacktrace || !fileExists("control-flow.txt"))
-        return;
-
-    stream << (partial ? "Partial control-flow backtrace: " : "Wrote Luau control-flow backtrace to ")
-           << std::filesystem::absolute("control-flow.txt").string() << '\n';
-}
-
 } // namespace
+
+// Roblox runs its float maths with FLUSH-TO-ZERO and DENORMALS-ARE-ZERO set,
+// as game engines built with fast-math do. The visible consequence, measured
+// against a client: writing 1e-45 into a buffer float32 stores ZERO there,
+// while a host that keeps denormals stores 1.4012984643e-45 -- the smallest
+// float32 subnormal. That is a one-line tell for anything that round-trips a
+// tiny float, and the buffer library is upstream Luau, so the fix belongs in
+// the FP environment rather than in a patched dependency.
+//
+// Set once, before any script runs. Both bits matter: FTZ flushes a result that
+// would be subnormal, DAZ treats a subnormal operand as zero on the way in.
+void matchRobloxFloatingPointMode()
+{
+#if defined(_MM_SET_FLUSH_ZERO_MODE)
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+#endif
+#if defined(_MM_SET_DENORMALS_ZERO_MODE)
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+#endif
+}
+
+// Tell a connect("monitor", cb, "error") registration that the run is over.
+// Called after the result is fully built, so nothing a handler does can change
+// what the run reported.
+void notifyDebuggerRunFinished(const ExecutionResult& result)
+{
+    if (roblox::Debugger* debugger = roblox::Debugger::active();
+        debugger && debugger->catching())
+    {
+        debugger->onRunFinished(result.ok ? "" : result.error.c_str());
+    }
+}
 
 int main(int argc, char** argv)
 {
+    matchRobloxFloatingPointMode();
+
     const CommandLineParseResult parsed = parseCommandLine(argc, argv);
     if (!parsed.ok)
     {
@@ -287,10 +209,6 @@ int main(int argc, char** argv)
     }
 
     const CommandLineOptions& options = parsed.options;
-    const bool reconstructionMode =
-        options.symbolization.enabled || options.devirtualization.enabled;
-    const bool symbolizerMode = reconstructionMode || options.reassemblePure;
-
     if (options.showHelp)
     {
         printUsage(argv[0]);
@@ -305,138 +223,37 @@ int main(int argc, char** argv)
 
     try
     {
-        if (options.disassemble)
-        {
-            std::string readError;
-            const std::filesystem::path scriptPath = *options.scriptPath;
-            const std::optional<std::string> source = readTextFile(scriptPath, readError);
-            if (!source)
-            {
-                std::cerr << "error: " << readError << '\n';
-                return 1;
-            }
-
-            DisassemblyConfig disassemblyConfig;
-            disassemblyConfig.compile = options.compile;
-            disassemblyConfig.includeSourceAnnotations = false;
-
-            const DisassemblyResult disassembly = disassembleLuau(*source, disassemblyConfig);
-            if (!disassembly.ok)
-            {
-                std::cerr << "error: " << disassembly.error << '\n';
-                return 1;
-            }
-
-            const std::filesystem::path outputPath = "disassembly.txt";
-            std::string writeError;
-            if (!writeTextFile(outputPath, disassembly.text, writeError))
-            {
-                std::cerr << "error: " << writeError << '\n';
-                return 1;
-            }
-
-            std::cout << "Wrote Luau disassembly to "
-                      << std::filesystem::absolute(outputPath).string() << '\n';
-            return 0;
-        }
-
         RuntimeConfig runtimeConfig;
         runtimeConfig.sandbox = options.sandbox;
         runtimeConfig.compile = options.compile;
+
+        // Instance-valued globals must not be folded into import constants.
+        //
+        // The compiler resolves `game.Changed` -- any `game.X` -- once at load
+        // and caches it, so every later read answers the same object. Roblox
+        // does not: each read goes through __index, which is why a real client
+        // hands back a fresh RBXScriptSignal every time and this host handed
+        // back the same one at -O1 and above. The same folding would serve a
+        // stale answer for any property that changes during the run, so this
+        // applies to every mode, not only to a debugged one.
+        for (const char* name : {"game", "workspace", "Workspace", "script", "plugin",
+                                 "shared", "_G"})
+            if (std::find(runtimeConfig.compile.mutableGlobals.begin(),
+                    runtimeConfig.compile.mutableGlobals.end(), name)
+                == runtimeConfig.compile.mutableGlobals.end())
+                runtimeConfig.compile.mutableGlobals.emplace_back(name);
+
         runtimeConfig.maxInterrupts = 0;
-        runtimeConfig.cancelOnEscape = reconstructionMode;
-        runtimeConfig.symbolize = options.reassemblePure || options.devirtualization.enabled;
-        runtimeConfig.symbolizePure = options.symbolization.enabled;
-        runtimeConfig.autonomousBranchDepth =
-            options.symbolization.autonomousReconstructionDepth;
-        runtimeConfig.decompileAsScriptRuns = options.symbolization.enabled &&
-            options.symbolization.finalFullAssemblyDecompile;
-        runtimeConfig.segmentedDecompilation = false;
-        runtimeConfig.autoOptimize = options.symbolization.enabled &&
-            options.symbolization.llvmEndOptimization;
-        runtimeConfig.devirtualize = options.devirtualization.enabled;
-        runtimeConfig.devirtualizationProfile = options.devirtualization.profile;
-        runtimeConfig.decompileOutputPath = "decompiled.lua";
-        runtimeConfig.autonomousAssemblyOutputPath = "autonomous-reconstruction.luauasm";
-
-        runtimeConfig.pureSymbolizer.writeDisassembly = options.symbolization.enabled &&
-            options.symbolization.disassemble;
-        runtimeConfig.pureSymbolizer.decompileFinalAssembly =
-            runtimeConfig.decompileAsScriptRuns;
-        runtimeConfig.pureSymbolizer.llvmEndOptimization = runtimeConfig.autoOptimize;
-        runtimeConfig.pureSymbolizer.traceOutputPath = "symbolization-pure.bin";
-        runtimeConfig.pureSymbolizer.disassemblyOutputPath =
-            "symbolization-pure.luauasm";
-
-        runtimeConfig.symbolizer.outputPath = "symbolization.txt";
-        runtimeConfig.symbolizer.logAllInstructions = false;
-        runtimeConfig.symbolizer.requirePureTransfers = true;
-        runtimeConfig.symbolizer.writeBacktrace = options.symbolizeBacktrace;
-        runtimeConfig.symbolizer.pairSymbolize = false;
-        runtimeConfig.symbolizer.includeFullContext = false;
-        runtimeConfig.symbolizer.trackRegisterHistory =
-            runtimeConfig.autonomousBranchDepth > 0 || options.devirtualization.enabled;
-        runtimeConfig.symbolizer.autonomousBranchDepth = options.devirtualization.enabled
-            ? 1
-            : runtimeConfig.autonomousBranchDepth;
-        runtimeConfig.symbolizer.autonomousAnalysisOnly = options.devirtualization.enabled;
-        runtimeConfig.symbolizer.virtualMachineAnalysisOnly = options.devirtualization.enabled;
-        runtimeConfig.symbolizer.writeTextTrace = false;
-        runtimeConfig.symbolizer.writeReassembly = false;
-        runtimeConfig.symbolizer.captureReassembly = false;
-        runtimeConfig.symbolizer.captureFullDecompilation = false;
-        runtimeConfig.symbolizer.captureFullDecompileValues = false;
-        runtimeConfig.symbolizer.captureSegmentedDecompilation = false;
-        runtimeConfig.symbolizer.includeDecompilerComments = false;
-        runtimeConfig.symbolizer.writePureReassembly = options.reassemblePure;
-        runtimeConfig.symbolizer.maxEvents = 0;
-        runtimeConfig.symbolizer.invalidateLocalsAfter = 0;
-        runtimeConfig.symbolizer.tableVregTime = 0;
-        runtimeConfig.symbolizer.vregLearning = false;
-        runtimeConfig.symbolizer.vregOutputReinforcement = 0;
-        runtimeConfig.symbolizer.transferLimit = 0;
-        runtimeConfig.symbolizer.vregTime = 0;
-        runtimeConfig.symbolizer.symbolizeVariableCreation = 0;
-        runtimeConfig.symbolizer.mathSymbolization = false;
-        if (const auto floor = unsignedEnvironmentVariable(
-                "CUSTOM_LUAU_AUTONOMOUS_SPILL_FLOOR_BYTES"))
-        {
-            runtimeConfig.symbolizer.autonomousSpillFreeMemoryFloor = *floor;
-        }
-
-        if (reconstructionMode)
-        {
-            std::error_code ignored;
-            if (options.devirtualization.enabled)
-            {
-                for (const char* artifact : {
-                         "devirtualized.lua",
-                         "devirtualized.luauc",
-                         "devirtualization.ir",
-                         "devirtualization-report.txt",
-                     })
-                {
-                    std::filesystem::remove(artifact, ignored);
-                    ignored.clear();
-                }
-            }
-            else
-            {
-                std::filesystem::remove("symbolization-pure.luauasm", ignored);
-                if (!runtimeConfig.decompileAsScriptRuns)
-                {
-                    ignored.clear();
-                    std::filesystem::remove("decompiled.lua", ignored);
-                }
-                ignored.clear();
-                std::filesystem::remove("autonomous-reconstruction.luauasm", ignored);
-            }
-        }
-
         runtimeConfig.capture = options.capture;
         runtimeConfig.roblox.enabled = options.roblox;
         runtimeConfig.roblox.executor = options.executor;
         runtimeConfig.roblox.unsafe = options.unsafe;
+        runtimeConfig.roblox.clientContext = options.robloxClientContext;
+        // Stopping on every error, pcall-swallowed included, is now asked for
+        // by the setup script: connect("monitor", cb, "error"). The debugger
+        // turns error catching on when such a registration exists.
+        runtimeConfig.roblox.catchErrors = false;
+        runtimeConfig.roblox.slowWait = options.slowWait;
         runtimeConfig.roblox.sandbox = runtimeConfig.sandbox;
         runtimeConfig.roblox.debugger = options.debugger;
         runtimeConfig.roblox.debuggerScript = options.debuggerScript;
@@ -449,16 +266,26 @@ int main(int argc, char** argv)
             });
         }
 
-        if (symbolizerMode && !options.sandbox)
-            std::cerr << "warning: symbolization/reassembly is executing with sandboxing disabled; only use trusted input\n";
         if (options.executor)
             std::cerr << "note: --executor is an offline compatibility environment; it does not attach to or inject into Roblox\n";
 
         // Network access stays off unless --online is given, so an untrusted or
         // obfuscated script cannot fetch a remote payload just by being run.
         http::setOnlineEnabled(options.online);
+        // An executor run defaults to the executor request shape -- different
+        // headers, a different order, Connection: close -- because that is what a
+        // server sees from one. It is only the DEFAULT: a debugger script can still
+        // call xdebug.setrequestform("roblox"), and that runs after this point.
+        if (options.executor)
+            http::setRequestForm(http::RequestForm::Executor);
         if (options.online)
-            std::cerr << "warning: --online allows real network requests, sent as \"" << http::kDefaultUserAgent << "\"\n";
+        {
+            const bool executorForm = http::requestForm() == http::RequestForm::Executor;
+            std::cerr << "warning: --online allows real network requests, sent as \""
+                      << http::outgoingUserAgent()
+                      << "\" (" << (executorForm ? "executor" : "roblox")
+                      << " request form)\n";
+        }
 
         LuauRuntime runtime(std::move(runtimeConfig));
         for (const std::string& warning : runtime.robloxWarnings())
@@ -481,6 +308,7 @@ int main(int argc, char** argv)
             executionCancelled = result.cancelled;
             if (!result.ok)
                 std::cerr << result.error << '\n';
+            notifyDebuggerRunFinished(result);
         }
         else if (options.scriptPath)
         {
@@ -505,36 +333,10 @@ int main(int argc, char** argv)
             executionCancelled = result.cancelled;
             if (!result.ok)
                 std::cerr << result.error << '\n';
+            notifyDebuggerRunFinished(result);
         }
 
-        if (symbolizerMode && executedSource)
-        {
-            printPrimarySymbolizerArtifact(options, executionFailed, executionFailed ? std::cerr : std::cout);
-            printPureSymbolizerArtifacts(options, runtime, executionFailed, executionFailed ? std::cerr : std::cout);
-            printBacktraceArtifact(options, executionFailed, executionFailed ? std::cerr : std::cout);
-            printDecompilerArtifact(options, runtime, executionFailed);
-            printDevirtualizationArtifacts(
-                options, runtime, executionFailed,
-                executionFailed ? std::cerr : std::cout);
-        }
-
-        const bool decompilationRequested = executedSource &&
-            options.symbolization.enabled &&
-            options.symbolization.finalFullAssemblyDecompile;
-        const bool decompilationFailed = decompilationRequested &&
-            (!runtime.decompiledArtifactAvailable() ||
-                !runtime.decompileError().empty());
-        if (decompilationFailed && runtime.decompileError().empty())
-            std::cerr << "error: requested decompilation artifact was not published\n";
-
-        const bool devirtualizationFailed = executedSource &&
-            options.devirtualization.enabled &&
-            (!runtime.devirtualizationArtifactAvailable() ||
-                !runtime.devirtualizationError().empty());
-        if (devirtualizationFailed && runtime.devirtualizationError().empty())
-            std::cerr << "error: requested VM devirtualization artifact was not published\n";
-
-        if (executionFailed || decompilationFailed || devirtualizationFailed)
+        if (executionFailed)
             return executionCancelled ? 130 : 1;
 
         if (options.interactive || !executedSource)

@@ -109,14 +109,14 @@ hand keeps all but the last few records.
 
 ## Tracing environment calls
 
-`--env-log [max]` is the call-level counterpart to sampling: instead of a
+`--envdump` is the call-level counterpart to sampling: instead of a
 periodic snapshot of registers, it records every call the script makes into the
 environment -- with its call site, arguments, results and a running total --
 along with every error raised under `pcall`/`xpcall`, including the ones the
 script swallows.
 
 ```powershell
-.\custom-luau.exe --executor --env-log --capture-dir .\work .\sample.lua
+.\custom-luau.exe --executor --envdump --capture-dir .\work .\sample.lua
 ```
 
 It costs more than sampling, because decoding calls needs the stepping

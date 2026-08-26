@@ -9,6 +9,11 @@ struct lua_State;
 
 namespace roblox
 {
+// Whether a C function pointer is the trampoline newcclosure installs to make a
+// Lua function look native. That wrapper is the ONLY way a script can produce a
+// C closure, so it is the only thing a call log has to exclude.
+[[nodiscard]] bool executorIsForwardedClosure(const void* function) noexcept;
+
 // Safe, local compatibility surface for scripts that expect the Unified
 // Naming Convention executor API. It deliberately provides no host process,
 // network, input-injection, clipboard, or unrestricted filesystem access.
@@ -44,6 +49,10 @@ public:
     // Push the executor's own _G, the table a script sees as the global _G.
     // Roblox's stays reachable as getrenv()._G.
     void pushExecutorGlobals(lua_State* state);
+
+    // Stop on every error, pcall-swallowed included. Asked for by a setup
+    // script's connect("monitor", callback, "error") registration.
+    void setDebuggerCatching(bool enabled);
 
     void publishToRenv(const char* name, int reference);
 

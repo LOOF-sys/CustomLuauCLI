@@ -11,8 +11,17 @@ endif()
 file(REMOVE_RECURSE "${WORK_DIR}")
 file(MAKE_DIRECTORY "${WORK_DIR}")
 
+# -O0 is pinned HERE, and only here. The shipped default is -O2 because Roblox
+# compiles at -O2, but a handful of these checks assert that debug.setlocal and
+# debug.setstack WRITES are observable from inside the frame they wrote to --
+# and at -O2 the compiler constant-folds the subsequent read, so the write lands
+# in the stack slot and the source-level read never looks at it again. That is
+# legal optimisation rather than a broken API: the reads all still pass at -O2,
+# only the write-then-observe pairs cannot work. Pinning the level keeps the
+# introspection contract under test instead of deleting the assertions; the -O2
+# default is covered by the debug.info level probes.
 if(MODE STREQUAL "executor")
-    set(mode_arguments --executor)
+    set(mode_arguments --executor -O0)
 elseif(MODE STREQUAL "plain")
     set(mode_arguments)
 else()

@@ -46,6 +46,13 @@ struct EnvironmentConfig
     // Luau file run at every debugger stop.
     std::string debuggerScript;
     std::string scriptParent = "game.Workspace";
+    // --roblox local: the script is a LocalScript, and loadstring refuses to
+    // run the way it does on a Roblox client.
+    bool clientContext = false;
+    // --envdump
+    bool catchErrors = false;
+    // --slow-wait
+    bool slowWait = false;
     std::vector<EnvironmentMount> mounts;
 };
 
@@ -61,6 +68,11 @@ public:
     Environment& operator=(const Environment&) = delete;
 
     [[nodiscard]] bool initialize(std::vector<std::string>& warnings, std::string& error);
+    // What Roblox would call this script: the parent's full name plus the
+    // file's base name, or just "script" for a client context. Used as the
+    // chunk name so errors read Workspace.s:3: rather than C:/path/s.lua:3:.
+    [[nodiscard]] std::string scriptChunkName(std::string_view fileChunkName) const;
+
     [[nodiscard]] bool prepareScript(
         lua_State* thread,
         std::string_view source,
@@ -95,9 +107,9 @@ public:
     [[nodiscard]] const DataModel& dataModel() const noexcept;
     [[nodiscard]] bool executorMode() const noexcept;
     // Identity of the Luau metatable attached to offline Roblox Instance
-    // userdata.  The symbolizer compares this with Udata::metatable so it can
-    // distinguish Instances from Vector3, signals, connections, and other
-    // userdata without calling metamethods from the debug hook.
+    // userdata.  A debug-hook consumer compares this with Udata::metatable so
+    // it can distinguish Instances from Vector3, signals, connections, and
+    // other userdata without calling metamethods from the hook.
     [[nodiscard]] const void* instanceMetatableIdentity() const noexcept;
 
 private:

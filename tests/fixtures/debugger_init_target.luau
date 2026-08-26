@@ -1,17 +1,8 @@
 --!nolint
--- Arms nothing itself: every breakpoint comes from the init callback.
+-- Arms nothing itself: every handler comes from the setup script.
 
-local config = { mode = "safe" }
-config.mode = "fast"
-local seen = config.mode
-
-armedGlobal = 7
-neverWatched = 9      -- removed during init, so this must not stop
-
-local function onLine()
-    local marker = true    -- line 12
-    return marker
-end
-onLine()
+armedGlobal = 7          -- a global write; the watch stops on it
+local seen = armedGlobal -- a global read; the "access" watch stops on it too
+neverWatched = 9         -- its watch was disconnected, so this must not stop
 
 print("init-target-ok")

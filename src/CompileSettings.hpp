@@ -10,7 +10,22 @@ struct CompileSettings
 {
     // 0 no optimization, 1 baseline (keeps the bytecode debuggable), 2 adds
     // inlining and other transforms that make source correlation lossy.
-    int optimizationLevel = 1;
+    //
+    // *** 2, BECAUSE ROBLOX COMPILES SCRIPTS AT -O2. *** This defaulted to 1,
+    // and the difference is directly observable to a guest that walks its own
+    // call stack: at -O1 a trivially-inlinable function keeps a frame that does
+    // not exist on Roblox.
+    //
+    //                  host -O1          host -O2 and Roblox
+    //     level(3)     lvl2 (line 100)   the chunk (line 1)
+    //     level(4)     lvl1 (line 101)   nil
+    //
+    // Measured on a client and reproduced here: -O2 matches at every level.
+    // --executor raises the DEBUG level to 2 (see CommandLine.cpp) but no
+    // longer lowers optimisation: matching Roblox takes priority over the
+    // introspection fidelity -O0 used to give it. Pass -O0 explicitly when a
+    // run needs to read locals the optimiser folded away.
+    int optimizationLevel = 2;
     // 0 none, 1 line info and function names, 2 adds local and upvalue names.
     int debugLevel = 1;
     // Type information for the native backend. 1 emits it for every module.

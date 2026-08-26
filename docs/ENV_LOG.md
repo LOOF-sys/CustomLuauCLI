@@ -1,15 +1,49 @@
 # The environment log
 
-`--env-log [max] [globals true|false]` records every call a script makes into
-the environment, and every error raised under a protected call, to `log.txt`.
-With `globals true` it also records every global read that resolved to `nil`.
+`--envdump` records what a script does to its environment -- calls, global
+reads, and errors raised under a protected call -- to `log.txt`.
 
 ```powershell
-.\custom-luau.exe --executor --env-log --capture-dir .\work .\sample.lua
+.\custom-luau.exe --executor --envdump --capture-dir .\work .\sample.lua
 ```
 
-`max` caps how many calls are recorded; omitted or `0` records the whole run.
-Errors are always recorded, cap or not.
+Four optional arguments, positional, in this order:
+
+| # | Argument | Values | Default |
+|---|---|---|---|
+| 1 | entry cap | a number; `0` or omitted = the whole run | `0` |
+| 2 | log every C-closure call | `true` / `false` | `true` |
+| 3 | global reads | `index` / `global` / `nested` | none |
+| 4 | log protected-call errors | `true` / `false` | `true` |
+
+The global modes are:
+
+- **`index`** -- only reads that resolved to `nil`. What the program asked for
+  and the environment did not have.
+- **`global`** -- every global read, resolved or not.
+- **`nested`** -- every global read, plus reads of members of environment tables
+  (`string.rep`, `table.concat`).
+
+Each argument is recognised by its own shape -- a number, a boolean, a mode
+word -- so a later one can be given without the ones before it, and the two
+booleans are told apart by which side of the mode word they sit on:
+
+```powershell
+.\custom-luau.exe --executor --envdump 1000 true nested true  .\sample.lua
+.\custom-luau.exe --executor --envdump false global           .\sample.lua  # globals only
+.\custom-luau.exe --executor --envdump nested                 .\sample.lua
+```
+
+The four channels are independent: `--envdump false global` traces globals and
+errors with no call log, and `--envdump 0 true index false` traces calls and
+misses with no errors. Turning calls off with no global mode logs nothing and is
+rejected rather than silently producing an empty file. The cap counts entries;
+errors are recorded whether or not it has been reached.
+
+This replaces `--env-log` and `--errlog`. Stopping the debugger on every error
+-- what `--errlog` did -- is now asked for from the setup script with
+`xdebug.connect("monitor", callback, "error")`; see
+[DEBUGGER.md](DEBUGGER.md#connect-and-disconnect).
 
 - [What it is for](#what-it-is-for)
 - [The output](#the-output)
@@ -165,11 +199,11 @@ up in practice, but the boundary is real: this is not a claim of total coverage.
 
 ## Missing globals
 
-`--env-log [max] globals true` additionally records every global a script reads
+`--envdump 0 true index true` additionally records every global a script reads
 that resolves to `nil`, with the site that read it:
 
 ```powershell
-.\custom-luau.exe --executor --env-log 0 globals true --capture-dir .\work .\sample.lua
+.\custom-luau.exe --executor --envdump 0 globals true --capture-dir .\work .\sample.lua
 ```
 
 ```
@@ -178,9 +212,8 @@ that resolves to `nil`, with the site that read it:
 ?  GLOBAL MISS  sample.lua:3 pc=22  :  missingOne
 ```
 
-`globals` is optional and follows the cap, so `--env-log`, `--env-log 0`,
-`--env-log 0 globals false` and `--env-log 5 globals true` are all valid. Any
-value other than `true` or `false` is rejected.
+`global` and `nested` report resolved reads as well, on `=  GLOBAL READ` lines,
+and the summary counts them separately.
 
 Misses are **not** de-duplicated. The same name read three times is logged three
 times, because how often a build probes for a name -- and from which line -- is
@@ -196,21 +229,30 @@ provide. A probe for a name that is absent is invisible otherwise: the read
 returns `nil`, the build takes its other branch, and nothing is called, so
 nothing else in the log records it.
 
-### Switching it on from a debugger callback
+### The debugger equivalent
 
-`xdebug.envlog(channel, on, mode)` turns any of these channels on or off
-while the program runs, and can raise a debugger stop on each event instead
-of -- or as well as -- writing it. It works without `--env-log`. See
-[DEBUGGER.md](DEBUGGER.md#xdebugenvlog).
+`--envdump` writes a file. To act on the same events in Lua instead -- with the
+full context of each one, and control over what happens next -- register a
+monitor from a `--debugger` setup script:
 
-### Versus `--log-globals`
+```lua
+xdebug.connect("monitor", function(context, reason) ... end, "calls", ...)
+xdebug.connect("monitor", function(context, reason) ... end, "globals", "invalid")
+xdebug.connect("monitor", function(context, reason) ... end, "error")
+```
 
-`--log-globals` answers a different question and writes elsewhere. It records
-each missing name **once**, to `globals.txt`, with no line numbers -- a list of
-what the environment is still missing. Use it to close gaps in the environment;
-use `--env-log globals true` to watch a specific run probe for names.
+These are decoded from the same instruction stream this log uses, so they see
+the same events, including the imported accesses a metatable-based scheme cannot
+observe. They need no `--envdump`. Attaching `--debugger` also compiles the guest
+with library globals declared mutable, so calls to builtins are not folded into
+fastcalls and stay visible here too. See
+[DEBUGGER.md](DEBUGGER.md#connect-and-disconnect).
 
-Both may be enabled together; they do not interfere.
+(The older `xdebug.envlog(channel, on, mode)` call is gone; these replaced it.)
+
+(`--log-globals` is gone too. It wrote each missing name once to `globals.txt`,
+and `--envdump`'s `index` mode reports the same names with the site that read
+each one, so there was nothing left for it to answer.)
 
 ## Reading the output
 
@@ -245,8 +287,8 @@ call per iteration:
 | Mode | Time | Relative |
 |---|---|---|
 | No logging | 0.018s | 1.0x |
-| `--env-log`, 200k calls logged | 0.117s | 6.4x |
-| `--env-log 1000` | 0.033s | 1.8x |
+| `--envdump`, 200k calls logged | 0.117s | 6.4x |
+| `--envdump` | 0.033s | 1.8x |
 
 The cap is the lever. Once it is reached nothing further is formatted or
 written and the cost falls back towards the bare stepping floor, while errors
@@ -254,7 +296,7 @@ keep being recorded.
 
 ## Limits
 
-- **The cap counts calls, not errors.** `--env-log 1000` stops recording calls
+- **The cap counts calls, not errors.** `--envdump` stops recording calls
   after a thousand; every protected-call error is still recorded.
 - **Output is flushed every 128 entries**, and immediately on every error, so a
   run stopped by `--run-seconds` or by hand keeps all but the last few calls.
