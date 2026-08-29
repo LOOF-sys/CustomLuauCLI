@@ -2,6 +2,22 @@ if(NOT DEFINED EXECUTABLE OR NOT DEFINED SOURCE OR NOT DEFINED WORK_DIR)
     message(FATAL_ERROR "EXECUTABLE, SOURCE, and WORK_DIR are required")
 endif()
 
+
+# A missing fixture otherwise fails with NO output at all -- ctest reports the test
+# red and prints four blank lines, which is indistinguishable from a real
+# regression. These files are referenced by CMakeLists.txt; if any are untracked
+# and a clean checkout drops them, this message is what tells you so.
+foreach(_required SOURCE )
+    if(DEFINED ${_required} AND NOT EXISTS "${${_required}}")
+        message(FATAL_ERROR
+            "${_required} does not exist:
+  ${${_required}}
+"
+            "This test's fixture is missing. If this is a fresh checkout, the file "
+            "is referenced by CMakeLists.txt but may not be tracked by git.")
+    endif()
+endforeach()
+
 file(REMOVE_RECURSE "${WORK_DIR}")
 file(MAKE_DIRECTORY "${WORK_DIR}")
 
@@ -40,6 +56,45 @@ endforeach()
 # own locals, so their presence also proves the pc-scoped filtering ran.
 require_sample("\"l\":" "no local-name map was written")
 require_sample("registers" "the dispatcher's locals were not resolved")
+
+# Upvalues. The dispatcher in the fixture is a closure over its own pc and
+# accumulator -- the shape a VM interpreter has, and the reason this field
+# exists: registers alone cannot say where such a program is executing.
+require_sample("\"u\":" "no upvalue array was written")
+
+# *** The values must be DEREFERENCED, not the upvalue objects. *** An upvalue
+# whose scope is still live is OPEN: the slot holds a UPVAL pointing at the
+# stack. Emitted raw it serialises as {"o":...,"tt":16}, so every upvalue of a
+# running interpreter -- exactly the case this is for -- would come back an
+# opaque pointer and the field would be useless while still looking populated.
+# tt 16 is LUA_TUPVAL; seeing one here means the deref was lost.
+if(samples MATCHES "\"tt\":16")
+    message(FATAL_ERROR
+        "sampler: an upvalue was reported as a raw UPVAL object (tt 16) instead of "
+        "the value it points at, so open upvalues are no longer dereferenced\n${samples}")
+endif()
+
+# *** NaN AND THE INFINITIES MUST NOT BE WRITTEN RAW. *** "%.17g" spells them
+# -nan(ind) / inf / -inf on MSVC, none of which is JSON, so ONE such value in a
+# live slot makes the whole record unparseable -- and silently: the capture
+# writes happily and only the reader falls over. Measured on a real sample: 284
+# of ~5,000 records were lost this way. The fixture parks all three in registers
+# and upvalues, so this is exercised on every run.
+foreach(tagged "{\"$n\":\"nan\"}" "{\"$n\":\"inf\"}" "{\"$n\":\"-inf\"}")
+    string(FIND "${samples}" "${tagged}" taggedFound)
+    if(taggedFound EQUAL -1)
+        message(FATAL_ERROR
+            "sampler: ${tagged} is missing, so a non-finite number is either not "
+            "reaching the record or is no longer tagged\n${samples}")
+    endif()
+endforeach()
+# The raw spellings must appear NOWHERE. nan(ind) is the MSVC form; the bare
+# words are matched with their JSON punctuation so ordinary text cannot trip it.
+if(samples MATCHES "nan\\(ind\\)" OR samples MATCHES "[,%[]-?inf[,%]]")
+    message(FATAL_ERROR
+        "sampler: a non-finite number was written in its raw C form, which is not "
+        "valid JSON and breaks every consumer of samples.jsonl\n${samples}")
+endif()
 
 # The pc must name a real instruction, so its line must be a real source line.
 # A negative line would mean the pc was resolved against the wrong index -- the

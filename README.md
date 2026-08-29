@@ -83,6 +83,12 @@ real register slots and so require a live frame outright.
 
 Full reference, including the `sethook` caveat: [docs/DEBUGGER.md](docs/DEBUGGER.md#the-debug-library-additions).
 
+For **every** global `--executor` adds -- all 104 of them, each tagged REAL,
+MODELLED or STUB so you can tell a real implementation from a stub that only
+exists to stop a nil call -- see
+[docs/EXECUTOR_API.md](docs/EXECUTOR_API.md). Read it before trusting
+`crypt.*` or `lz4compress`, which are not what their names suggest.
+
 `debug.sethook` is emulated on the Luau VM's single-step callback, which has one
 consequence worth knowing: `luau_execute` picks its stepping dispatch loop when
 it is entered, so a hook starts firing at the next entry into the interpreter —

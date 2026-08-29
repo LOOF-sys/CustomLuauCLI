@@ -409,19 +409,49 @@ void Scheduler::fire(const std::string& key, const std::function<int(lua_State*)
     }
 }
 
+namespace
+{
+// A queued thread that can never run again: closed with coroutine.close, or
+// finished, or dead from an error. Luau reports a NEVER-STARTED thread (what
+// task.delay creates) as suspended, so this does not mistake one for dead.
+bool threadIsDead(lua_State* globalState, lua_State* thread)
+{
+    if (!globalState || !thread)
+        return true;
+    const int status = lua_costatus(globalState, thread);
+    return status == LUA_COFIN || status == LUA_COERR;
+}
+} // namespace
+
+// *** A DEAD THREAD IS NOT PENDING WORK. *** coroutine.close (and task.cancel)
+// leave the entry in the queue, so the scheduler used to keep the process alive
+// for the whole of a cancelled task.delay and only discover the thread was dead
+// when the deadline finally arrived -- printing "cannot resume dead coroutine"
+// after the wait rather than skipping it. Measured: a guest that does
+//     local t = task.delay(480, f); coroutine.close(t)
+// held the run open for 480 s with nothing to run, and a real obfuscated sample
+// does exactly that, which is why it looked like an infinite loop.
+// Filtering here rather than at the resume site is what makes the run END:
+// hasPendingWork() is the predicate the host drains on.
 bool Scheduler::hasPendingWork() const
 {
-    return !impl_->suspended.empty() || !impl_->deferred.empty();
+    for (const auto& [thread, task] : impl_->suspended)
+        if (!threadIsDead(impl_->globalState, thread))
+            return true;
+    for (const TaskPtr& task : impl_->deferred)
+        if (task && !threadIsDead(impl_->globalState, task->thread))
+            return true;
+    return false;
 }
 
 bool Scheduler::hasPendingTimers() const
 {
-    if (!impl_->deferred.empty())
-        return true;
+    for (const TaskPtr& task : impl_->deferred)
+        if (task && !threadIsDead(impl_->globalState, task->thread))
+            return true;
     for (const auto& [thread, task] : impl_->suspended)
     {
-        (void)thread;
-        if (task->wake != Wake::Signal)
+        if (task->wake != Wake::Signal && !threadIsDead(impl_->globalState, thread))
             return true;
     }
     return false;
@@ -432,8 +462,9 @@ double Scheduler::nextDeadline() const
     double earliest = -1.0;
     for (const auto& [thread, task] : impl_->suspended)
     {
-        (void)thread;
         if (task->wake == Wake::Signal)
+            continue;
+        if (threadIsDead(impl_->globalState, thread))
             continue;
         if (earliest < 0.0 || task->resumeAt < earliest)
             earliest = task->resumeAt;
@@ -444,6 +475,41 @@ double Scheduler::nextDeadline() const
 std::size_t Scheduler::suspendedCount() const
 {
     return impl_->suspended.size() + impl_->deferred.size();
+}
+
+std::vector<Scheduler::PendingThread> Scheduler::pendingThreads() const
+{
+    std::vector<PendingThread> pending;
+    pending.reserve(impl_->suspended.size() + impl_->deferred.size());
+    for (const auto& [thread, task] : impl_->suspended)
+    {
+        // Dead threads are not pending work (see hasPendingWork), so they must
+        // not appear here either -- reporting a cancelled task.delay as pending
+        // would point the reader at work that will never run.
+        if (!task || task->dead || threadIsDead(impl_->globalState, thread))
+            continue;
+        PendingThread entry;
+        entry.thread = thread;
+        entry.reason = task->wake == Wake::Signal ? "signal" : "timer";
+        if (task->wake == Wake::Signal)
+            entry.signalKey = task->signalKey;
+        else
+        {
+            entry.resumeAt = task->resumeAt;
+            entry.waitStarted = task->waitStarted;
+        }
+        pending.push_back(std::move(entry));
+    }
+    for (const TaskPtr& task : impl_->deferred)
+    {
+        if (!task || task->dead || threadIsDead(impl_->globalState, task->thread))
+            continue;
+        PendingThread entry;
+        entry.thread = task->thread;
+        entry.reason = "deferred";
+        pending.push_back(std::move(entry));
+    }
+    return pending;
 }
 
 void Scheduler::step()

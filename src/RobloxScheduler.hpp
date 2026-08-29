@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 struct lua_State;
 typedef int (*lua_Continuation)(lua_State* L, int status);
@@ -100,6 +101,26 @@ public:
     // script blocked on an event that can never arrive offline says so instead
     // of vanishing.
     [[nodiscard]] std::size_t suspendedCount() const;
+
+    // Why a still-queued thread has not run, for the capture's frame dump. When
+    // a run ends on a deadline the interesting state is here rather than on the
+    // main thread: the script itself has usually returned, and what keeps the
+    // process alive is a coroutine parked in task.wait, a delayed callback, or a
+    // signal:Wait() for an event that cannot arrive offline. Reporting the count
+    // alone -- which is all suspendedCount() does -- cannot tell those apart.
+    struct PendingThread
+    {
+        lua_State* thread = nullptr;
+        // "timer", "signal", or "deferred".
+        const char* reason = "";
+        // Timer only: scheduler-clock deadline, and when the wait began. Both
+        // are 0 for the other kinds.
+        double resumeAt = 0.0;
+        double waitStarted = 0.0;
+        // Signal only: the key it is blocked on.
+        std::string signalKey;
+    };
+    [[nodiscard]] std::vector<PendingThread> pendingThreads() const;
 
 private:
     struct Impl;

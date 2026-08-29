@@ -381,6 +381,11 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         {
             result.options.capture.heap = true;
         }
+        else if (argument == "--envdump-guest")
+        {
+            result.options.capture.envLog = true;
+            result.options.capture.envLogGuestCalls = true;
+        }
         else if (argument == "--capture-values")
         {
             result.options.capture.dumpValues = true;
@@ -552,6 +557,16 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         {
             result.options.capture.frames = true;
         }
+        else if (argument == "--path2d-substitute")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.capture.path2dSubstitute = value;
+        }
         else if (argument == "--capture-substitute")
         {
             std::string value;
@@ -626,6 +641,36 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
                 return result;
             }
             if (!parseUnsigned(argument, value, result.options.capture.stringLimit,
+                               result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+        }
+        else if (argument == "--capture-buffer-sweep")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            if (!parseUnsigned(argument, value, result.options.capture.bufferSweepInterrupts,
+                               result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+        }
+        else if (argument == "--capture-buffer-limit")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            if (!parseUnsigned(argument, value, result.options.capture.bufferLimit,
                                result.error))
             {
                 result.ok = false;
@@ -947,8 +992,13 @@ void printUsage(const char* executableName)
         << "  --capture-dir <dir>          Directory for capture artefacts (default: the working directory).\n"
         << "  --capture-chunks             Write every compiled chunk to chunk-NNN.lua and index them in chunks.json.\n"
         << "  --capture-strings            Write every string the interpreter interns to strings.txt.\n"
-        << "  --capture-heap               Write every live table to heap.jsonl when the run ends.\n"
+        << "  --capture-heap               Write every live table and buffer to heap.jsonl when the run ends.\n"
+        << "  --envdump-guest              Also log the guest calling its own Lua closures (implies --envdump).\n"
         << "  --capture-frames             On a stop, serialise every live frame (registers, upvalues) to frames-N.json.\n"
+        << "                               A \"stop\" is the capture halting a RUNNING script: --run-seconds deadline,\n"
+        << "                               --run-instructions budget, a watch, or a debugger stop. A script that simply\n"
+        << "                               RUNS TO COMPLETION is not a stop -- there are no live frames left to dump --\n"
+        << "                               so no frames-N.json is written, which is not a failure.\n"
         << "  --capture-errors             Record errors raised inside protected calls to errors.txt, before they are swallowed.\n"
         << "  --capture-watch              With --capture-profile, histogram the numeric upvalues and registers of the innermost frame.\n"
         << "  --spoof-lines[=N]            Report line N (default 1) for every instruction: debug.info, linedefined, traceback and error prefixes.\n"
@@ -961,17 +1011,19 @@ void printUsage(const char* executableName)
         << "                               logs everything. index = reads that resolved to nil, global = every global read,\n"
         << "                               nested = those plus reads of environment table members.\n"
         << "                               The debugger environment is excluded from all env logging.\n"
-        << "  --capture-sample <n>         Every n interrupts, append pc/depth/registers/locals to samples.jsonl.\n"
+        << "  --capture-sample <n>         Every n interrupts, append pc/depth/registers/upvalues/locals to samples.jsonl.\n"
         << "  --capture-sample-frames <n>  Frames recorded per sample, innermost first (default 1).\n"
         << "  --capture-trace <n>          Ring-buffer the innermost Lua closure's nth upvalue at every interrupt, to trace.txt.\n"
         << "  --capture-values             Expose __cap_dump/__cap_note/__cap_strings to the script; records go to dump.jsonl.\n"
         << "  --capture-substitute <map>   JSON of sha256 -> replacement file; a matching chunk compiles from the replacement.\n"
+        << "  --path2d-substitute <map>    Text map of Path2D query -> captured return value; a matching query answers it verbatim.\n"
         << "  --capture-prelude <file>     Run this Luau file in the script environment before the script.\n"
         << "  --capture-epilogue <file>    Run this Luau file on the same thread after the script stops, however it stopped.\n"
         << "  --capture-input <file>       Read a file from disk into the global __cap_input list; repeatable.\n"
         << "  --capture-status <file>      Write a machine-readable outcome (ran_ok, error, counts) as JSON.\n"
         << "  --capture-profile <ms>       Sample the Lua call stack this often and write profile.txt.\n"
         << "  --capture-string-limit <n>   Stop the string sweep after n distinct strings (default 4000000).\n"
+        << "  --capture-buffer-limit <n>   Write at most n bytes of each buffer to heap.jsonl (default unlimited).\n"
         << "  --run-seconds <n>            Stop the run after n seconds with __deadline__.\n"
         << "  --run-instructions <n>       Stop the run after n interrupts with __budget__.\n"
         << "  --stop-on-chunk <bytes>      Stop as soon as a chunk this large is compiled, with __chunk_captured__.\n"

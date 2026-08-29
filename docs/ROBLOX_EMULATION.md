@@ -18,6 +18,48 @@ The compatibility layer includes common methods such as child/ancestor searches,
 
 Implemented value userdata includes `Vector2`, `Vector3`, `Color3`, `UDim`, `UDim2`, `CFrame`, `Rect`, `NumberRange`, and interned `EnumItem` values. Common constructors, arithmetic, indexing, string conversion, and selected methods are provided.
 
+#### Components are stored as float32
+
+Every scalar component of these datatypes is stored at **float32** width, as on a
+client, and the narrowing happens at construction. This is confirmed by capture
+(RBX_63) for `UDim`, `UDim2`, `Rect`, `Color3` and `CFrame`, and this host
+reproduces all of them:
+
+```lua
+UDim.new(1.1).Scale     --> 1.1000000238418579
+UDim2.new(1.1).X.Scale  --> 1.1000000238418579
+Color3.new(0.3).R       --> 0.30000001192092896
+```
+
+**This matters for any offline modelling of a UDim2.** A scale of `0.1` is stored
+as `0.10000000149011612`, so resolving a `UDim2` to pixels must narrow the scale
+*before* multiplying by the parent size:
+
+```
+r(r(0.1) * 173) + 7  -->  24.30000114440918     correct
+r(0.1  * 173) + 7    -->  24.299999237060547    one ULP wrong
+```
+
+Shapes whose scales are dyadic (`0.25`, `0.1875`, `0.0625`) are exactly
+representable and hide the difference entirely, which is how this stayed unnoticed
+through a long run of Path2D work.
+
+`UDim.Offset` is an **int32**, and this host's handling of non-integer and
+out-of-range values is **measured**, not assumed: it truncates toward zero and
+returns `-2147483648` for overflow, infinity and NaN, matching a client on all
+fifteen rows of a half-integer ladder from -3.5 to +3.5 plus the overflow and
+non-finite cases.
+
+The negative half-integers are what settle it. A single value at 2.5 cannot
+distinguish truncation from round-half-even — both answer 2. `-3.5` and `-1.5`
+are where the two part company, and a client truncates on both:
+
+| value | Roblox | truncate | half-away | half-even |
+| --- | --- | --- | --- | --- |
+| -3.5 | -3 | -3 | -4 | -4 |
+| -1.5 | -1 | -1 | -2 | -2 |
+| +2.5 | 2 | +2 | +3 | +2 |
+
 `Ray`, `Region3`, `TweenInfo` and `Path2DControlPoint` are record datatypes with
 their real members: `Ray` has `Origin`/`Direction`/`Unit` plus `ClosestPoint` and
 `Distance`, `Region3` has `CFrame`/`Size` plus `ExpandToGrid`, `TweenInfo` has
@@ -68,6 +110,138 @@ as `Enum.<name>`, so identity comparison works.
 documented `AddPrefix`/`AddSuffix` chaining. Its contents never surface --
 `tostring` reports `Secret(<hidden>)` whatever has been added. Roblox does not
 document its own placeholder text, so that exact string is a guess.
+
+### Finding members this host is missing
+
+The API dump is authoritative about what *exists*, so an absent member can be found
+without capturing a client at all:
+
+```
+python tools/gen_surface_probe.py
+custom-luau --executor tests/fixtures/surface_probe.luau
+```
+
+`custom-luau-surface-probe-runtime` runs it in ctest and holds the classes the
+Luraph samples construct — Frame, ScreenGui, Folder — at **zero gaps**. Instance
+and Path2D are asserted member-by-member in `instance_properties`.
+
+**Two rules make the output trustworthy. Both were learned by nearly shipping the
+opposite.**
+
+#### Read the dump's `Security` field, not just the member list
+
+A member carrying any security context, or tagged `NotScriptable`, is unreachable
+from a LocalScript and **a real client raises on it**. Four `Path2D` members look
+absent and are `RobloxScriptSecurity`:
+
+```
+SelectedControlPoint  SelectedControlPointData  Transparency  GetSegmentCount
+```
+
+Adding them because the dump lists them would answer where a client refuses — a
+tamper tell, and the reverse of the defect being chased.
+
+#### Existence is not correctness
+
+The probe checks shape, never behaviour. A member can be present, the right type,
+and wrong — **and present-but-wrong is worse than absent**, because a nil index
+fails loudly while a broken member succeeds and misbehaves quietly. Two got as far
+as building:
+
+- **`childAdded` existed and never fired.** Registered as its own signal name, it
+  typechecked as an `RBXScriptSignal` while the model fired `ChildAdded`. A script
+  connecting to it would connect successfully and never run. Deprecated aliases
+  must resolve to the canonical name and share one connection list.
+- **`BackgroundColor` went stale.** It, `BorderColor` and `BasePart.BrickColor` are
+  BrickColor *views* over `BackgroundColor3` / `Color`. Stored as defaults they
+  stop tracking the instant a script assigns the underlying value — the ordinary
+  way these are set. They must be **computed**.
+
+Both passed an existence-and-type probe. The tests now assert the *firing* and the
+*following*.
+
+#### Do not bulk-fill
+
+Across all 90 instantiable classes the host models, **1,355 reachable members are
+still absent** — none of them on any surface the samples touch. Closing them would
+mean inventing values or simulating physics, and that trades a loud failure for a
+quiet wrong one. Where a value is genuinely unmeasured, prefer
+present-with-a-documented-default over raising (raising aborts a script that runs
+on a client) but label it unverified in the source and the test, as
+`HttpService.HttpEnabled` is.
+
+`repro/host_surface_gap.txt` lists the remaining rows.
+
+### Values that look computed and are not
+
+#### An 8-bit colour default has no arithmetic rule -- do not derive one
+
+A colour default that looks like `k/255` is a **stored float32 constant**, not a
+value computed at runtime. `k/255` falls between two float32 neighbours on 126 of
+the 256 levels, and a client does not pick the same neighbour every time:
+
+```
+k = 27   Frame.BorderColor3      0.105882354    f32(27 / 255)
+         TextButton.TextColor3   0.105882362    f32(27 * f32(1/255))
+k = 53   splits the same way between the same two properties
+```
+
+Identical input, different output, same client -- so **no function of `k` can
+produce both.** Different properties were authored through different paths and
+each kept whichever constant that path produced.
+
+Both mistakes here have been made and shipped, in both directions:
+
+- a division rule, which missed `TextButton.TextColor3` and `Fire.SecondaryColor`;
+- a reciprocal-multiply rule derived from three channels that happened to agree,
+  which fixed those and **regressed `Frame.BorderColor3` in the opposite
+  direction**.
+
+The check that catches either one takes a single line: **does any `k` appear on
+both sides of the split?** It does. Run that before believing any rule fitted to
+colour channels.
+
+Two further traps, both hit while resolving this:
+
+- **A large sample from one surface is not a rule.** The `BrickColor` palette
+  matches the reciprocal form on 89 discriminating values and zero division ones,
+  which looks decisive and proves nothing -- that palette is a measured literal
+  table, so the sample only shows which neighbour it was *authored* on.
+- **The `Part.Color` quantiser is measured at exactly one level, 76, which is a
+  level where the two neighbours agree.** Its form is therefore not pinned by
+  anything. It uses the divided form as the safer default for an unmeasured
+  surface; reading back any level among the 126 that differ would settle it.
+
+So: **take each measured colour from its own capture, and never by analogy with a
+nearby property.** The helpers in `RobloxModel.cpp` are named
+`channel8Divided` / `channel8Reciprocal` to keep `k` readable -- they name which
+neighbour was measured, they do not encode a rule.
+
+#### The same trap, again: number RENDERING is per-datatype too
+
+A datatype's `tostring` does not use one shared number format. Measured, RBX_116:
+
+```
+PhysicalProperties.new(1.1, 0.3, 0.5)   "1.10000002, 0.300000012, 0.5, 1, 1, 1"
+NumberSequence.new(0.1, 0.9)            "0 0.1 0 1 0.9 0 "
+```
+
+Both hold float32s. `PhysicalProperties` prints **nine significant digits**; the
+sequence prints six -- at nine, `0.1` would render `0.100000001`. So the nine-digit
+form is scoped to that one datatype, and **lifting it into the shared formatter
+fixes one row and breaks four.**
+
+Two more renderings worth knowing:
+
+- **The sequence forms end with a TRAILING SPACE.** Each keypoint emits its fields
+  each followed by one, including the last. `NumberRange` has it too (`"5 10 "`),
+  which is easy to misread as column padding in a capture.
+- **`Axes` must be filtered to X/Y/Z when printing its members.**
+  `Axes.new(Enum.Axis.X)` also sets `Left` and `Right` -- an axis spans two faces --
+  so an unfiltered member dump gives `"X, Left, Right"` where a client says `"X"`.
+
+The general rule is the one above: **score a candidate rendering against every
+captured row, not the rows that motivated it.**
 
 ### Roblox's library additions
 
@@ -336,6 +510,867 @@ settings() == settings()   --> true
 settings().ClassName       --> GlobalSettings
 stats().ClassName          --> Stats
 ```
+
+### Path2D curve evaluation is float32 grouping-sensitive
+
+Path2D's curve maths agrees with a client only if the float32 operations are
+GROUPED the way a client groups them. These are not rounding-tolerance choices --
+each pair below is identical in exact arithmetic and differs in float32, and each
+was selected by measurement against Studio rather than derived.
+
+> **UPDATED 2026-08-29 — two rows of the table below were WRONG and are now
+> read straight out of `RobloxStudioBeta.exe` rather than fitted.** The
+> coefficient builder is at RVA `0x51252d1` and the evaluators at `0x512591a`
+> (cubic) / `0x51258de` (linear). Path2D is now **bit-exact on every client
+> value measured** — 0/300 on V15GT1, 0/532 on RBX_69, 528/528 and 99/99 on two
+> further captures.
+
+| quantity | what a client does (from the binary) | what this doc used to say |
+|---|---|---|
+| cubic `c1` | `3*(p1 - p0)` — subtract, then scale | *(not listed)* — the host had `(-3*p0) + (3*p1)` |
+| cubic `c3` | `(3*(p1 - p2) + p3) - p0` | `(p3 - p0) + 3*(p1 - p2)` — **wrong association** |
+| cubic `c2` | `3*(p2 + p0) - 6*p1` | `3*(p0 + p2) - 6*p1` — equivalent, no change |
+| derivative | `((2*c2 + c3*(3*t)) * t) + c1` — **the 3 multiplies `t`** | `3*(c3*t)`, with `(3*c3)*t` called wrong — **neither is right** |
+| straight piece, arc-length | `arc / chord`, one `divss`; the RK4 march is **not** entered | *(not listed)* — the host marched straight pieces too |
+| inner control points | resolve position and tangent to pixels SEPARATELY, then add | add in UDim2 space, then resolve once |
+
+**Why the derivative row is worth reading twice.** Two real client corpora
+disagreed about it for a long time — one pointed at `3*(c3*t)`, the other at
+`(3*c3)*t` — and twenty fitted forms failed to satisfy both. They failed because
+*every candidate scaled `c3` or the product*, and the client scales `t`. No
+amount of fitting was going to find it; reading the code took minutes. If a
+numeric form here ever resists several corpora again, go to the binary.
+
+**The endpoint is the discriminator.** On a path whose last control point x is
+exactly 1, a client's `GetPositionOnCurve(1)` returns `1.0000001192092896` -- one
+ULP ABOVE the control point. The power basis is not convex, so with per-step
+rounding the coefficient sum at t=1 need not return `p3`. Every convex evaluation
+(de Casteljau, Bernstein) returns exactly 1 and is therefore excluded, and of four
+mathematically identical forms of `c3` only the one above reproduces the
+overshoot. Any change here must keep it.
+
+**Do not "fix" the flatness test.** The subdivision criterion
+`|a->m| + |m->b| - |a->b| <= tol` reads exactly ZERO on an S-shaped segment,
+because the midpoint lies on the chord -- so no subdivision happens at any
+tolerance, and `GetLength` returns the bare chord. That is measured to be true of
+a client as well: both return exactly 512 on a 512-wide S-curve. Making the
+criterion "correct" would make this host DIVERGE on every S-curve.
+
+#### The root test uses a much looser threshold than the deeper ones
+
+The whole-segment (depth 0) flatness test runs at **4.58e-05**, roughly 37x looser
+than the **1.2320e-06** used deeper. **The two numbers have very different provenance and should be treated
+differently:**
+
+* the ROOT threshold is **measured**, and must not be retuned;
+* the DEEP threshold is **fitted**, and has been refitted twice.
+
+Details:
+
+* the root threshold was pinned directly, by walking a near-S curve's root excess
+  across the decision boundary and watching `GetLength` step from the bare chord to
+  the subdivided length — still 512 at excess `4.577756e-05`, subdivided at
+  `4.582398e-05`;
+* applying that value at *every* depth is off by 295 ULP on the twenty shapes whose
+  lengths are captured, where `1.3e-06` is off by 2.
+
+No single threshold reproduces both. Scaling by chord, chord², √chord and by the
+cell's parameter span to any power were all tried and all fail on one side.
+
+**This was a 29-pixel bug, not a last-bit one.** Any curve whose root excess landed
+between the two values was subdivided here and returned as the bare chord by a
+client — 541.36 against 512 on the measured example, 5.7% of the length. The band
+went unprobed for a long time because ordinary curves sit far above it and exact
+S-curves sit at zero; reaching it takes a curve deliberately placed between them.
+
+The deeper thresholds cannot be pinned the same way, and that is a property of the
+criterion rather than a gap in the captures: the threshold *bounds* the length a
+cell loses by stopping, so changing it at depth 1 moves the total by about 2 ULP
+whatever it is. The root is visible only because a root pass collapses the entire
+curve onto its chord, and on an S-curve that gap is 29 px rather than 2 ULP.
+
+> **SOLVED (2026-08). Everything in this arc-length section below is the
+> PRE-SOLUTION investigation and is retained only for history -- its recurring
+> framing that "the CLI is exact and a client is wrong" is now FALSE.** The
+> arc-length family is classical RK4 on `dt/ds = 1/|C'(t)|`, `h = S/32`, 32 steps,
+> entirely single precision -- read from `RobloxStudioBeta.exe` and implemented as
+> `marchArcRK4` in `src/RobloxEnvironment.cpp`. The old host was an *exact*
+> integrator and therefore DISAGREED with a client; the fix was to reproduce the
+> client's low-order RK4 defect, not to integrate more accurately. Three pieces
+> complete it, each bit-exact against real client captures: (1) the RK4 march
+> itself; (2) `GetLength` summing the per-segment lengths in FLOAT32 (round after
+> each add), not double-then-round -- a ULP that also decides the next piece; and
+> (3) the `t = 1` behaviour, where a client walks the pieces subtracting each
+> piece's reported length in float32 and, when that runs off the end (the
+> accumulated length exceeds the exact piece sum), answers the FIRST control
+> point. The CLI now matches a client across the whole surface -- POC/TOC/POCa/
+> TOCa on smooth and multi-segment curves, cusp overshoot, straights, scale
+> stop-short, and the `t = 1` wrap. See the memory
+> `path2d-cusp-overshoot-and-getlength-ulp` for the derivation and the falsified
+> hypotheses. Read the below as a record of how the surface was characterised
+> before the binary gave up the algorithm, not as current truth.
+>
+> **FULLY CLOSED 2026-08-29, and this paragraph used to end with two exceptions
+> that no longer exist.** It said one isolated flatness ULP (`rx = -0.06`) was
+> "proven unreachable" and that two sub-0.01px near-cusp shapes remained. Both
+> claims are now false:
+>
+> | corpus | then | now |
+> |---|---|---|
+> | V15GT1 (26 curves) | 25/300 divergent | **0/300** |
+> | RBX_69 (4 shapes) | 172/532 divergent | **0/532** |
+> | DERIVSEP1 (16 shapes) | — | **528/528** |
+> | POW2FRAME (3 frames) | — | **99/99** |
+> | cusp `GetLength` corpus | 11/12 | **12/12** |
+>
+> Two further reads of the binary did it: the **coefficient builder** at RVA
+> `0x51252d1` (see the grouping table above — `c1` and `c3` were both wrong), and
+> the **arc-length dispatcher** at `0x5129f50`, which shows that a degenerate
+> *straight* piece is answered with `arc / chord` in a single `divss` and never
+> enters the RK4 march at all. This host marched straight pieces too; at constant
+> speed that converges to the same value mathematically, which is precisely why
+> it hid for so long — it showed up only as 4–5 float32 ULP, and only when the
+> arc target landed inside the straight piece.
+>
+> The `rx = -0.06` ULP was *not* unreachable. The sweep that declared it so
+> varied the flatness tolerance and the accumulation order but never the
+> coefficient grouping, because the grouping was assumed settled. No flatness
+> change was needed — so the old refusal to touch that criterion was right, it
+> just drew the wrong conclusion about what was reachable.
+>
+> Pinned by `custom-luau-path2d-straight-piece-runtime`, which was verified to
+> fail before it passed.
+
+**Still unresolved** *(pre-solution framing; see the SOLVED banner above)*: the
+arc-length family (`GetPositionOnCurveArcLength` and
+`GetTangentOnCurveArcLength`). This host computes a genuine arc-length
+parameterisation -- verified independently to 0.00034 px -- and a client does
+not. The divergence is organised by one geometric feature.
+
+#### What a client's measure is NOT: the eliminations, as bounds
+
+**THE ELIMINATION TABLE — read this before proposing a mechanism.** Eleven families
+are out, by five independent kinds of argument. Re-deriving any of these has been
+the single largest recurring cost in this work, so they are collected here rather
+than left scattered through the sections that produced them.
+
+| family | killed by | the specific evidence |
+|---|---|---|
+| chord sums | range | a sum of non-negative terms cannot reach the 419/465 cusp peaks |
+| quadrature sums | range | same bound; refining a partition only moves a sum *up* |
+| cell budgets | range | same bound |
+| uniform tables + interp | trend | product swings 1700x and *decreases* as `min\|C'\|` falls — a table gets relatively **better** near a cusp |
+| curvature-adaptive tables (incl. the flatness walk) | trend | subdivides *finely* at cusps (`dt=0.000488`) and coarsely in straight regions (`dt=0.125`); 23x too large on the best-conditioned shape, 3.5x too small on the worst |
+| crude quadrature cumulative | trend | error is nearly shape-*independent* (1.9e-2..4.6e-2) where a client's varies by 2800x |
+| Euler marching | trend + floor | ~100x too large at every step count, product swings 25x |
+| Newton (fixed iterations) | convergence | iterations 4..8 give an identical 2.091e-03 — it reaches the exact answer, i.e. reproduces *this host*, not a client |
+| non-pixel metrics | fit | scale space `(x/W, y/H)` is 7x **worse** than pixel space |
+| **all iterative root-finders** (Newton, secant, regula-falsi) | class | their error is governed by CONVERGENCE RATE, which improves uniformly with iterations — it cannot hold a constant shape-dependent offset. Too much error or too little, never the client's stable 0.5–1.6 product |
+| **all non-arc parameterisations** (segment/chord/polygon/centripetal weighted, equal-per-segment) | scale | off by 3–6 orders of magnitude; products 4079 where the client is 0.15. Single-segment shapes collapse them all to uniform-`t` |
+
+**What must still be true**, from the surviving constraints:
+
+1. the error gets **worse** as `|C'|` gets small (the speed-ratio result)
+2. resolution must **not** adapt to shape (kills every adaptive scheme at once)
+3. the defect is in the **solve**, not the measurement — established twice, from
+   the 2.0e-03 residual floor and from crude quadrature giving shape-independent
+   error
+
+**The space is now closed from both ends.** Schemes qualitatively different from
+arc length are off by 1000x or more; schemes that compute it correctly are exact.
+A client sits in a narrow band between them — 1e-06 to 1e-02 — that no standard
+numerical method occupies. So the defect lives INSIDE a correct-in-intent
+arc-length solve; it is not a cheaper scheme wearing the name, and it is not a
+different formulation of what is integrated or solved for.
+
+No known candidate satisfies all three. `repro/RBX_148_realdense.lua` (65 points on
+the sample's own curve at `min|C'| = 0.435`) is what would allow *fitting* rather
+than rejecting.
+
+**How to test a new candidate cheaply:** score it on the TREND across the six
+shapes rather than the fit on one. `luraph-deob/tools/path2d_arc.py` does the
+inversion with convergence and round-trip checks built in. A single-curve fit is
+how four findings got withdrawn from this thread — an oscillating residual can be
+hit by accident, a monotone trend over 350x cannot.
+
+
+These are recorded because several are **bounds** rather than fit failures, and a
+bound does not need re-testing. All are measured against real client captures in
+`repro/`, on three shapes whose client behaviour is known:
+
+| shape | client behaviour |
+|---|---|
+| `A1_1seg_nooff` | exact, 3.5e-06 over 33 sampled `u` |
+| `A2_1seg_off` | exact, 9.9e-06 |
+| `seg4` (RBX_117) | travels **7.136%** further than the curve is long |
+
+Any candidate must reproduce all three. That kills most closed-form estimates
+outright — they are smooth functionals of the control points and will not switch on
+and off between these shapes.
+
+**Chord sums are excluded by a bound, not by fitting.** Three independent
+subdivision policies all hit the same ceiling on `seg4`:
+
+```
+uniform chord polyline, N=2..512      max 2.811%
+adaptive flattening, tol 4 .. 1e-05   max ~2.8%
+budgeted greedy, N=4..128             max 2.314%
+required                                  7.136%
+```
+
+The *crudest possible* chord walk — two segments end to end — loses 2.8%, and every
+refinement loses less. **No chord-based measure of this curve can lose 7%**, under
+any subdivision policy. A client is not summing chords of this curve.
+
+**Also eliminated, each on a specific measurement:**
+
+- **`(2·chord + polygon)/3`**, the classic Bézier length estimate. Lands within
+  0.226% on `seg4` — and predicts a 4.07% overshoot on `A1`, where a client is
+  exact. A one-number fit across nine candidates; the cross-shape check killed it.
+- **A cubic→quadratic approximation.** Not merely wrong but *anti-correlated*:
+  −7.24% on `A1` and −8.73% on `A2` where a client is exact, and only −2.66% on
+  `seg4` where 7.1% is needed. `seg4` is *more* quadratic-like, not less.
+- **Refinement depth.** Made the bisection depth sweepable in the C++ and swept
+  4..24 against measured values: flat past depth 14. Algorithmic, not convergence.
+- **Stepped or tabulated measures of any size** — see the smoothness result below.
+
+**And what it is not caused by.** The `seg4` deficit peaks at `t ≈ 0.63`, in the
+fastest and smoothest part of the curve. The direction reversals are at `t` =
+0.037, 0.060, 0.964 and the speed minimum at `t = 0.043` — all at the *ends*. So
+"cusps drive it" does not explain *where* the error falls, only which shapes suffer.
+
+#### It is shape-dependent, and offsets triple it
+
+`repro/RBX_roblox_80_arciso.txt` is a controlled 2x2 that was sitting unused: four
+shapes varying exactly two things, each sampled at 33 values of `u`, with a real
+client's answers. Recovering the parameter behind each client answer and comparing
+it to the converged arc-length inverse:
+
+| shape | segments | offsets | max \|trueFrac - u\| |
+|---|---|---|---|
+| `A1_1seg_nooff` | 1 | no | 3.47e-06 |
+| `A2_1seg_off` | 1 | yes | 9.94e-06 |
+| `B1_3seg_nooff` | 3 | no | 5.35e-05 |
+| `B2_3seg_off` | 3 | yes | 1.87e-04 |
+
+Two things follow.
+
+**Roblox is essentially exact on a clean shape.** On `A1` its map matches the
+converged inverse to 3.5e-06 with a flat measure ratio of 1.000003. So "Roblox
+approximates the arc coarsely" is false as a blanket statement — it agrees with us
+to six figures when the shape is benign, and every model built on a globally coarse
+walk is wrong for that reason.
+
+**Pixel offsets roughly triple the divergence** — 2.9x for `A1`→`A2`, 3.5x for
+`B1`→`B2`. That pair comparison is clean: within each pair the shapes differ *only*
+by adding offsets to the same control points. The segment-count effect looks larger
+(~15x) but is not controlled, since `A` and `B` are different curves rather than the
+same curve resegmented.
+
+Neither effect is float32 rounding in the quadrature: that is ~1e-07 relative, three
+orders too small for the ~1e-02 seen on the sample's own curve. The `arcOver`
+integrand is deliberately full-precision (see `bezierDerivativeAt` — *query rounds,
+measurement does not*) and switching it to float32 cannot bridge a gap this size.
+
+**One map, not two.** `RBX_80` also records `POCa` and `TOCa` at the same `u`, which
+settles a question that turned over three times on inference: recovering the
+parameter behind each gives agreement to ~1e-08 at every sampled `u`. A client uses
+one arc-length map for both variants, so there is no separate tangent defect to
+find.
+
+#### Cusps drive the arc-length divergence
+
+A cubic segment whose two tangents nearly cancel has a parameter where the speed
+`|B'(t)|` approaches zero: the curve almost stops and reverses. **A client's
+arc-length query breaks down near such a point, and the severity scales with how
+close the segment is to an exact cusp.** Measured on a family that varies one
+tangent component, holding everything else fixed:
+
+| min speed | client's arc-length error | max off-curve |
+| --- | --- | --- |
+| 20.0 | 7.4e-04 | 0.003 px |
+| 10.0 | 6.5e-03 | 1.4 px |
+| 5.0 | 3.2e-02 | 6.6 px |
+| 1.0 | 1.3e-01 | 14.3 px |
+| 0.2 | 3.4e+00 | 1041 px |
+| 0.013 | 8.9e+02 | 290,756 px |
+
+The response is smooth over five orders of magnitude -- there is no threshold. The
+sample's own path has a segment at `min|B'|` = 5.35, so it sits on this curve, not
+outside it.
+
+A cusp is located exactly, without measurement, by solving `dy/dt = 0` and
+`dx/dt = 0` at the same `t`. The parameter comes from the y-components alone, so
+it does not move when either tangent's x changes; the x-components then fix which
+tangent value cusps. This was used to predict a cusp position in advance and a
+client's behaviour moved to it under non-uniform frame scaling, confirming the
+criterion. The cusp must be EARLY in the range: a cusp at t = 0.963 produces
+nothing.
+
+**What a client's walk is not**, all from inverting captured positions back onto
+the exact cubic (the points lie on it to 2e-06 px, so the evaluator is not at
+fault -- only the parameter handed to it):
+
+* **Not any table.** The returned parameter is NOT MONOTONE in the requested
+  fraction -- it decreases at 66 of 255 steps of a coarse sweep, and the parameter
+  reaches 2214 where the sweep is fine enough to resolve it. A cumulative
+  table with a binary search is monotone by construction, so no table, adaptive or
+  uniform, at any resolution, can produce this.
+* Not a converging Newton or secant solve (every start and iteration count tested
+  converges to the correct answer), and not a table-derived guess followed by one
+  Newton polish.
+* Not a quadrature rule (~90 Gauss-Legendre, trapezoid and Simpson variants), not
+  a polyline (the implied total falls below the straight chord, which the triangle
+  inequality forbids), and not arc length measured in scale space or by
+  x/y-projection.
+
+The blow-ups are **simple poles**: `1/t` is linear in the requested fraction on
+both sides, with equal and opposite slopes, fitted independently at two of them.
+They are not spikes standing in an otherwise-usable map — across a window 0.012
+wide around one pole, every one of 393 dense samples is outside `[0,1]`. **Do not
+count how much of the range is affected from a coarse sweep**: rows look in-range
+only because a coarse grid steps over the windows.
+
+The out-of-range parameters are not alternative roots either: at one sample the
+arc length at the returned parameter is 136,533 against a target of 49.
+
+#### The bound: it is not a length measurement at all
+
+Everything above searches for a length measure `M` such that `M(t_client) = u x
+GetLength`. **No such measure exists**, and one number settles it rather than any
+sweep.
+
+On the shape that blocks the Luraph sample (`RBX_90` at `rightXscale = -0.0625`,
+which is segment 4 of the sample's own path standing alone), the client's deficit
+of 5.51 px accrues almost entirely in `t = [0.55, 0.80]`. On that window:
+
+```
+true arc                        28.11504 px
+ONE straight chord across it    28.09294 px   <- the crudest possible polyline
+the most any chord walk can lose 0.02211 px
+what a client loses              4.45    px   <- 201x that maximum
+```
+
+The window is the **straightest** part of the curve — it turns 8.55°, radius of
+curvature 65–444 px — while the two stretches that do all the turning (169° and
+88°, including the near-cusp) are reproduced *exactly*. That is backwards for
+anything approximating arc length: such measures err in proportion to how much a
+cell turns.
+
+For the whole segment the same point is starker still: the client's total deficit
+(5.51 px) is **twice** what a single straight line across the entire curve loses
+against the true arc (2.74 px).
+
+**The screen this gives you** — apply it before testing any candidate:
+
+> Can the candidate make one sub-interval measure *less than that sub-interval's
+> own straight chord*? If no, it cannot produce this, and testing it is wasted.
+
+Any measure summed over an ordered partition, whose per-cell value lies between
+that cell's chord and its arc, totals within a 0.022 px band on that window
+whatever the partition — because refining a partition only moves the sum *up*.
+This is why chord sums, quadratures, metrics, cell budgets, subdivision rules and
+evaluation precision all fail for **one** reason rather than many.
+
+Also eliminated, by tests that need no model:
+
+* **Not quantised.** 4097 dense samples give 4097 distinct returned points, zero
+  consecutive repeats, adjacent steps ~2387 float32 ULP at the median. A coarse
+  table or fixed-point parameter would repeat.
+* **No cell is skipped.** Omission is the one mechanism that passes the screen —
+  dropping cells loses exactly the dropped arc, which *can* fall below a chord —
+  and it would show as a jump in `t`. The largest jump is 18x the median where
+  4.45 px of omission needs about 300x, and the largest steps all sit at the
+  near-cusp where low speed makes them expected.
+* **Not float32 cancellation at depth.** Evaluating in float32 makes the total
+  *grow*, not shrink (84.26 px at a million cells against a 78.60 target) —
+  rounding jitter adds spurious length and never cancels.
+
+What survives is only mechanisms where the returned parameter is not solving
+"distance travelled equals `u x` length" at all: a parameterisation cached from a
+different curve or a stale rebuild, or an outright bug (off-by-one, wrong stride,
+reused buffer). **Neither is findable from outside**, and the black-box analysis
+is complete: the map is continuous, monotone, visits the whole curve in order,
+returns points on the cubic to half a float32 ULP, and accumulates something that
+is not a length.
+
+### ~~The CLI is EXACT here and Roblox is not~~ -- SUPERSEDED (see the SOLVED banner above; the CLI now reproduces the client's RK4 arc-length exactly)
+
+The direction of this error was wrong in these notes for a long time, so it is
+worth stating plainly. `repro/_e126_cli.txt` against `repro/_e126_rbx.txt` is a
+complete side-by-side on the shape that actually blocks the sample -- 104x267,
+three control points, recovered in RBX_126:
+
+| query | client | CLI |
+|---|---|---|
+| `GetLength` | 109.99821472167969 | 109.99822235107422 |
+| `GetPositionOnCurve` x4 | \-- bit-identical -- | |
+| `GetTangentOnCurve` x3 | \-- bit-identical -- | |
+| `GetPositionOnCurveArcLength` x2 | differ | |
+| `GetTangentOnCurveArcLength` x2 | differ | |
+
+Every plain-`t` query is already bit-exact. The entire remaining defect is the
+`u -> t` map. Inverting all four arc-length answers back to a curve parameter
+(residuals 1e-7 .. 6e-4 px, so both land ON the curve, at different parameters):
+
+| query | u | CLI `arc/L` | client `arc/L` |
+|---|---|---|---|
+| POCa | 0.2000000 | 0.200000 | 0.199588 |
+| POCa | 0.2500000 | 0.250000 | 0.251006 |
+| TOCa | 0.3333333 | 0.333330 | 0.334624 |
+| TOCa | 0.5000000 | 0.499995 | **0.510490** |
+
+**The CLI returns `arc/L = u` to six digits.** It is a correct arc-length
+parameterisation; a client is off by up to 1.05%. This cannot be fixed by making
+the emulator more accurate -- it is already more accurate than the thing it
+emulates. It has to reproduce Roblox's error.
+
+All four queries land in **segment 1**, the degree-reduced one. In parameter terms:
+
+| u | `t` exact | `t` client | diff |
+|---|---|---|---|
+| 0.2000000 | 0.6006100 | 0.6000714 | +0.00054 |
+| 0.2500000 | 0.6622415 | 0.6634123 | -0.00117 |
+| 0.3333333 | 0.7522131 | 0.7535100 | -0.00130 |
+| 0.5000000 | 0.9025740 | 0.9111100 | -0.00854 |
+
+**Eliminated against those four numbers** -- do not re-derive these:
+
+* **Uniform-cell tables with linear interpolation.** Chord, midpoint and trapezoid
+  accumulation, every N per segment from 2 to 128. The u=0.5 error survives all of
+  them; the best max-error is 0.0086 against 0.0085 unfitted, i.e. no improvement.
+* **The degree-reduction split** -- evaluation using the quadratic (CP2's left
+  tangent is zero) while the length walk uses the degenerate cubic `(P0,P1,P2,P2)`.
+  Off by 0.21 in `t`, and its total length is 109.6448 against a measured 109.9982.
+  Both paths use the quadratic.
+
+**`GetLength` is the true arc length.** RBX_146 reports `chord/len = 0.99999` on all
+ten bracket shapes, and `riemann/len = 0.9973`. The defect is entirely in the
+inversion and never in the measurement -- which also re-confirms, from a third
+direction, that no bounded sum is what is being accumulated.
+
+**The dense residual is SMOOTH, and it is exact where the curve is most curved.**
+Inverting the low-`u` window of RBX_141's 257-point profile for `rightX = -0.0625`
+(89 points, inversion residuals 7e-6 px), the residual `(arc/L - u)` x 1e4 runs:
+
+| u | residual x1e4 |
+|---|---|
+| 0.004 .. 0.023 | +-0.001 -- **exact to 1e-7** |
+| 0.035 .. 0.080 | +-0.5 |
+| 0.090 .. 0.150 | +-3 |
+| 0.160 .. 0.190 | +-9 |
+| 0.227 | **+27.4** (largest single excursion) |
+| 0.250 .. 0.300 | +11 decaying to +0.5 |
+| 0.305 .. 0.344 | -1 .. -12 (sign reverses) |
+
+Two consequences. First, the first six samples are exact to *seven decimals* --
+that is the region nearest the cusp (`t < 0.114`), where curvature is highest. The
+map degrades as the curve **straightens**, which is backwards from ordinary
+quadrature error and is probably the strongest single clue available. Second, the
+residual has no kinks, independently reproducing the 1/2000 probe already recorded
+above: there is no piecewise-linear structure, so **the table family is dead from
+two directions** and should not be revisited.
+
+**Fixed-iteration Newton is also out.** `t <- t - (arc(t) - u*L)/|C'(t)|` from
+`t0 = u` was the best remaining candidate, because its step divides by `|C'(t)|`
+and so blows up at a cusp exactly as measured. It fails because it *converges*:
+iterations 4, 5, 6, 7 and 8 give an identical max error of 2.091e-3 against a
+client, i.e. it has reached the exact answer -- which is what this CLI already
+returns. Truncating to 3 is worse (1.374e-2). Converged Newton reproduces the CLI,
+not a client, so no iteration count in this family fits.
+
+**There is a hard floor at 2.09e-3 in `t`, and the defect is in the SOLVE, not the
+MEASURE.** Scoring every candidate the same way -- max `|t_model - t_client|` over
+the 89 dense points, where **the CLI's own error against a client is 2.091e-3**:
+
+| family | best | note |
+|---|---|---|
+| sampled cumulative + linear interp, 4 rules, N=3..256 | 1.995e-3 | a 5% improvement on doing nothing; reached by N as low as 42 |
+| PIXEL-space arc, exact integration | 2.0914e-3 | **best metric** |
+| half-scale isotropic `(x/W, y/W)` | 2.0914e-3 | identical, as it must be |
+| aspect-weighted `(1, H/W)` | 9.4463e-3 | |
+| SCALE space `(x/W, y/H)` | 1.4694e-2 | 7x worse than pixel |
+| SCALE space, x only | 3.5509e-2 | |
+
+Pixel space wins by 7x, so a client **is** measuring pixel-space arc length and the
+anisotropy idea is dead. More importantly, the residual is **not reducible by
+measuring the arc better** -- better quadrature, finer tables and every metric all
+sit at or above the same floor.
+
+A client's answers are on the curve to 7e-6 px, so it evaluates at its own `t`
+correctly; that `t` is simply wrong by up to 2.1e-3 in a way no arc-length
+computation reproduces. Together with the residual being smooth, sign-changing,
+growing with speed (correlation +0.54, against -0.12 for curvature) and exact to
+1e-7 at the lowest `u`, **the defect is in the solve, not the measure** -- and
+every family eliminated so far has been a way of measuring.
+
+One coincidence chased and rejected, recorded so it is not chased again: the max
+deficit is 0.2307 px on 84.11 = 0.274%, and RBX_146's `riemann/len = 0.99734` is a
+0.266% deficit -- matching to better than 3%. No Riemann variant gets below the
+floor. One matching number is not a rule.
+
+See **the elimination table** near the top of this section for the running total;
+the mechanism *class* is settled, the *rule* is not.
+
+**What is missing to fit the rule:** a dense profile on THIS curve.
+`repro/RBX_148_realdense.lua` is written and ready -- u = k/64 with POCa, TOCa and
+POC at each u. Four points cannot separate a smooth systematic error from a
+piecewise one; sixty-five can, because piecewise-linear interpolation is exact at
+its own breakpoints, so the breakpoints show up as zeros of the residual and their
+spacing names the cell layout.
+
+#### It is the SPEED RATIO, not segments and not offsets
+
+`RBX_80_arciso.lua`'s header records the older hypothesis, from the fu158/fu146
+era: *"the large arc-length error needs SEGMENTS, or OFFSETS, or both."* That
+capture is a clean 2x2 -- 1 vs 3 segments, with vs without offsets, everything
+else held constant. Inverting all four of its shapes and adding the two already
+known, sorted by speed ratio `max|C'| / min|C'|`:
+
+| ratio | segs | offsets | max `\|arc/L - u\|` |
+|---|---|---|---|
+| 2.1 | 1 | no | 3.70e-06 |
+| 2.7 | 1 | yes | 1.12e-05 |
+| 5.4 | 3 | no | 5.37e-05 |
+| 12.9 | 3 | yes | 1.86e-04 |
+| **24.1** | **1** | yes | **2.09e-03** (seg4, RBX_141) |
+| **346.2** | **2** | yes | **1.05e-02** (the sample's own curve) |
+
+**The hypothesis is refuted, and the killing row is seg4:** one segment, error
+2.09e-03, an order of magnitude worse than B2's *three* segments at 1.86e-04.
+Segment count does not drive it. Neither do offsets -- A1 and A2 differ only by
+offsets and sit at 3.7e-06 and 1.1e-05 -- both far below every
+badly-conditioned shape.
+
+What orders every shape is the **speed ratio**, monotonically, across a 165x span.
+That is what the mechanism predicts: a map dividing by `|C'(t)|` degrades as
+`|C'|` approaches zero, and the ratio measures how close the curve comes to a cusp.
+
+Three consequences:
+
+* **It unifies the observations.** The 419 and 465 cusp blow-ups, seg4's 7%
+  overshoot, the sample's 1.05e-02, and RBX_80's "only the last few digits" are
+  one phenomenon at six points along one axis -- not a segment effect plus a
+  separate cusp effect.
+* **It explains why RBX_80 appeared to exonerate the map.** Its four shapes top
+  out at ratio 12.9, which is not badly enough conditioned to show anything. The
+  2x2 was well designed for the question it asked; it varied the wrong parameter.
+* **A probe must vary the SPEED RATIO to be informative.** A capture below ratio
+  ~15 will look clean regardless of segments or offsets and will teach nothing.
+#### THE MECHANISM: the map divides by `|C'(t)|`
+
+This supersedes the "black-box analysis is complete" conclusion below. A client
+sweep across the cusp (`RBX_142`) identifies the mechanism class.
+
+Sweeping `rightX` through the cusp at `-0.0483184`, where the derivative vanishes,
+and recording the largest `POCa` magnitude a client returns — on a curve whose own
+coordinates never leave `[0, 0.52]`:
+
+| `rightX` | peak \|POCa\| |
+|---|---|
+| -0.0625 | 0.5110 |
+| -0.0492 | 0.6175 (negatives appear) |
+| -0.0487 | 6.0020 |
+| **-0.0483184** | **419.20** (range -343.52 … +419.20) |
+| -0.0480 | 24.728 |
+| -0.0468 | 0.5111 |
+
+0.51 → 419 → 0.51 across a swing of 0.0015 in one control-point coordinate, peaking
+exactly on the cusp. **That is a pole in the shape parameter, centred where the
+speed goes to zero.**
+
+A quantity that vanishes at a cusp and appears in a *denominator* is `|C'(t)|`.
+Nothing else about that shape is singular — the curve, its control points and its
+length (83.54 px) are all unremarkable and in line with its neighbours. So the
+arc-length map **divides by the speed**, and returning 419 for a curve bounded by
+0.52 is that division blowing up.
+
+**This retires every bounded model at once, and explains why they all failed for one
+reason.** Chord sums, quadratures, tables, cell budgets, subdivision rules and
+budgeted flatteners never divide by anything: they are sums of non-negative terms.
+A bounded scheme *cannot* produce 419, at any resolution. That is a stronger
+statement than the fit-quality eliminations — it rules out the class by range.
+
+What divides by speed is a Newton or Euler iteration on arc length:
+
+```
+Euler    t <- t + ds / |C'(t)|
+Newton   t <- t - (arc(t) - target) / |C'(t)|
+```
+
+Both blow up as `|C'(t)| -> 0`, both extrapolate past `t = 1` when a step overshoots
+(measured: the client's `POCa(1)` is `C(1.121768)` to 1e-05 px), and both are
+accurate on benign shapes and wrong on cuspy ones. That is the entire observed
+behaviour list, and it also answers `RBX_109`'s open question — the *denominator* of
+whatever divides by zero is `|C'(t)|`.
+
+**Still open: which iteration.** Scored against sixteen client parameters recovered
+for the blocker shape, Euler-type marching beats the exact inverse on the on-curve
+interior (3.6e-02 against 6.7e-02) — supporting the family — but the error
+oscillates with step count, so no specific step count is pinned. The search is now
+over a known family with few free parameters rather than over "what could it be".
+
+**Do not** re-run the bounded families. They are excluded by range, not by fit.
+
+#### Two regimes, not one
+
+The **poles** (dense, order-1 singularities, parameters running to hundreds) and
+the **blocker** (a smooth 6 px sag) are different phenomena on different shapes,
+and results from one do not transfer:
+
+| | pole shape | blocker shape (segment 4) |
+| --- | --- | --- |
+| cusp proximity | at the cusp, `rightX = -0.0483` | on its shoulder, `-0.0625` |
+| map | reverses at a quarter of all steps | monotone, 1 decrease in 4096 |
+| behaviour | dense poles, `t` to 571 | smooth sag, `t` to 1.1218 |
+| where it errs | at the cusp | *through* the cusp exactly, errs after |
+
+#### The arc-length map IS the anti-tamper check
+
+This is why the remaining Path2D defect matters far more than a cosmetic
+mismatch, and it was measured, not inferred.
+
+The Luraph sample packs thirty-three float32s with `string.pack` (a mix of `"<f"`
+and `">f"`, each call keeping its own endianness) and uses the concatenation as the
+**key of an RC4 instance** that decrypts its next stage. Twenty-five of them are
+the results of twelve Path2D queries plus `GetLength`; the other eight are RNG
+draws, detailed below. One wrong bit anywhere in those
+thirty-three values yields a different key, a different S-box, and a stage
+that never decrypts. The sample then fails in a way that looks nothing like a
+Path2D problem.
+
+So the "anti-tamper" mechanism is not a check the host can answer around: it is a
+digest **of the host's own answers**. Getting the geometry bit-exact is the only
+way through it.
+
+The key schedule is recoverable without any new instrumentation. In an `--envdump`
+the `bit32.band(_, 255)` results interleave `(i, j)` with the even slots running
+exactly `0..255`, which is the RC4 KSA in the clear, so
+
+```
+key[i] = (j_new - j_prev - S[i]) & 255
+```
+
+with `S` simulated forward from the identity permutation. `tests/fixtures/
+path2d_sample_curve.luau` pins the sample's actual curve -- three control points,
+a 104 x 267 parent frame -- and reproduces all thirty-three packed values.
+
+**Only twenty-five of the thirty-three are geometry.** The other eight are RNG:
+five `Random.new(1848853924):NextNumber()` draws and two `NextInteger` results,
+occupying the tail of the block at +232, +236, +240, +244, +248 and +252. So a
+divergence past byte 195 points at the RNG, not at the curve -- and the host's
+PCG32, while Luau's verbatim, was only ever confirmed against a client for
+`NextInteger`. `NextNumber` combines two 32-bit draws and scales by 2^-64, and
+five of the eight values run through that unverified path.
+
+**What is confirmed and what is not.** A client's copy of the key block was
+compared byte for byte. Bytes 0..156 are identical, which covers `GetLength` and
+every plain-`t` query: the curve evaluation itself is bit-exact against a real
+client. The first differing byte is 157, and it lands inside the pack of
+`GetPositionOnCurveArcLength(0.2).X.Scale`:
+
+```
+this host  0.42747879028320312
+a client   0.42766731977462769   <- MEASURED (repro/_e126_rbx.txt)
+```
+
+**This value was previously carried here as a derivation, and the derivation was
+wrong in its last digits.** It read 0.42766952514648438, reconstructed from key
+byte 157 on the assumption that byte 158 matched. `repro/_e126_rbx.txt` is a client
+capture of this exact curve and gives 0.42766731977462769. The *order* of the error
+was right; the value was not. The lesson is narrow and worth keeping: do not
+reconstruct floats from key bytes when a capture can be asked for.
+
+All four divergent queries are now measured on both sides:
+
+| query | this host | a client |
+|---|---|---|
+| `POCa(0.2).X` | 0.42747879028320312 | 0.42766731977462769 |
+| `POCa(0.2).Y` | 0.065753482282161713 | 0.065600760281085968 |
+| `POCa(0.25).X` | 0.4045296311378479 | 0.40406739711761475 |
+| `POCa(0.25).Y` | 0.08431176096200943 | 0.084684990346431732 |
+| `TOCa(0.5).X` | -58.790439605712891 | -59.42242431640625 |
+| `TOCa(0.5).Y` | 120.93474578857422 | 122.21151733398438 |
+| `TOCa(1/3).X` | -47.663738250732422 | -47.759552001953125 |
+| `TOCa(1/3).Y` | 98.455802917480469 | 98.649360656738281 |
+
+Since the total length agrees, the defect is confined to the map from arc-length
+fraction to curve parameter. **But the direction is the opposite of what the byte
+analysis suggested** -- see the section above: inverting these four answers back to
+a curve parameter shows this host returns `arc/L = u` to six digits while a client
+is off by up to 1.05%. The earlier reading here, that "a client accumulates about
+4.2e-04 relative *more* arc over the first third", describes a client's deviation
+from the correct answer, not this host's deviation from a client's.
+
+**Do not fit this from one number.** Eliminated so far, all measured on the real
+curve: reported-vs-true length scaling; a panel table with linear interpolation
+inside the panel at 8/16/32/64/128; and a fixed-size chord table with a linear
+inverse for every `N` from 2 to 512. Scanning `N` against the single known client
+value produces apparent hits at `N` = 31, 38, 42 and 43 -- four of them, purely
+from the error oscillating through zero, and none is the mechanism. A previous
+partial fit here had to be reverted for exactly this reason.
+
+#### Proving it by intervention, not by matching
+
+The claim "these key bytes are the Path2D results" was disputed once and retracted
+by a collaborator on the grounds that no code path could be found carrying the
+packed bytes into the schedule. That search cannot succeed even when the claim is
+true: the bytes are never contiguous. Each four-byte group comes from its own
+`string.pack` call, and in an `--envdump` those calls are tens of thousands of calls
+apart. **A search that is structurally incapable of returning a positive looks
+exactly like a search that failed.**
+
+What settles it is intervention. Two runs, identical except that
+`--path2d-substitute` feeds one different value back, then invert both schedules
+and diff:
+
+| substituted | predicted change | observed |
+|---|---|---|
+| `POCarc(0.20).X` | byte 157 only | byte 157 only, 222 → 247 |
+| `TOCarc(0.5).X = -58.5` | bytes 172,173,174,179,180,181 | exactly those six |
+
+The second is the stronger one. That value is stored **twice**, big-endian at +171
+and little-endian at +179, so a single scalar substitution moves six bytes in two
+separated groups in opposite byte orders — including which three of the four bytes
+move in each group. Both predictions were written before the runs.
+
+Changing a query result changes a schedule byte. Correlation does not do that, and
+neither does coincidence on six pre-named indices out of 256.
+
+The lesson generalises past this sample: **when a data-flow claim is disputed,
+perturb the input and predict the output before looking.** Matching values against
+a table is evidence; moving one and watching the predicted byte follow is proof.
+
+#### Working around it
+
+`--path2d-substitute <map>` feeds recorded client values back for named Path2D
+queries — see the flag's help. It exists because the Luraph v15 runtime checks
+that `Instance.new` is the original C function via `debug.info`, so a Lua wrapper
+cannot instrument these samples at all; substituting a query result has to happen
+in the host. It answers "is the arc-length map the *only* remaining blocker" without
+needing the mechanism first.
+
+**It does, and the answer is yes.** With a map of a client's twelve query answers,
+a Luraph v15 sample runs to completion on this host and prints the same final line
+as Studio:
+
+```
+custom-luau --executor --run-seconds 45 --path2d-substitute repro/_p2dsub7.txt sample.lua
+...
+[INFO] Scheduler finished. PI ~ 3.141590
+```
+
+Without the map the same sample dies at its own line 3 with `buffer access out of
+bounds`. Reproduced independently by two operators. That is behavioural proof, not
+inference: **nothing in the VM, the layer cipher, the RC4, the environment or the
+error surface is blocking a v15 sample** — only the arc-length reparameterisation.
+
+**Sharpened by a controlled pair: FOUR values are necessary and sufficient.** The
+run above uses a twelve-entry map, which shows the arc-length family is *enough*
+but not that it is *all*. Splitting the map settles it, both on
+`samples/150/advanced-obfuscated-roblox.lua` under
+`--roblox local game.ReplicatedFirst`:
+
+| map | entries | result |
+|---|---|---|
+| arc-length only | 4 of 4 used | `Scheduler finished. PI ~= 3.141590` — **completes** |
+| plain-`t` only | 8 of 8 used | `buffer access out of bounds` at `readu8` — **fails** |
+
+So the eight plain-`t` substitutions are unnecessary — this host already answers
+them bit-exactly — and the four arc-length ones are the entire blocker:
+
+```
+GetPositionOnCurveArcLength 0.20000000298023223876953125
+GetPositionOnCurveArcLength 0.25
+GetTangentOnCurveArcLength  0.3333333432674407958984375
+GetTangentOnCurveArcLength  0.5
+```
+
+The plain-`t`-only failure reproduces the same `buffer access out of bounds` that
+the no-map run gives, which is the control: removing only the arc-length answers
+puts the sample back exactly where it started.
+
+**A map's arguments must be the exact double, and four of `_p2dsub7.txt`'s are
+not.** It reports `8 of 12 entries were used` because these silently never match:
+
+| map has | guest asks |
+|---|---|
+| 0.28571429848670998 | 0.28571429848670959 |
+| 0.46666666865348999 | 0.46666666865348816 |
+| 0.66666668653488004 | 0.66666668653488159 |
+| 0.80000001192092995 | 0.80000001192092896 |
+
+`repro/_p2dsub8.txt` is the corrected copy and reaches 12 of 12. It changes
+nothing behaviourally — all four are plain-`t`, which the previous paragraph shows
+are not needed at all — but it clears the false `NEVER ASKED FOR` noise so a real
+miss is visible instead of buried.
+Two practical notes:
+
+- The substitution argument must be the **exact double** the guest passes. Writing
+  `0.20000000298023` where the guest sends `float32(0.2)` = `0.20000000298023224`
+  matches nothing at all. The loader now names the value to use:
+
+  ```
+  [path2d-substitute]   NEVER ASKED FOR: GetPositionOnCurveArcLength 0.20000000298022999
+  [path2d-substitute]     the guest asked for 0.20000000298023224 -- use that exact value
+  ```
+
+  It records the keys the guest asked for and did not get, then pairs them with
+  unused entries on the same method, so a silent no-op reports its own fix.
+  `custom-luau-path2d-substitute-runtime` asserts the hint, not just the
+  `NEVER ASKED FOR` line — naming an unused entry is not enough to repair it.
+- Bound the run. A sample that finishes while leaving the scheduler busy will
+  otherwise keep the process alive — `--run-seconds` handles it (and only started
+  handling it once the deadline was checked from the drain loop as well as the VM
+  interrupt).
+
+Do **not** "fix" the flatness deficit while chasing this. This host's `GetLength`
+is short of the true arc by 0.00011-0.00024 px, and a client is short by exactly
+the same amount -- roughly 20 float32 ULP short on every shape measured. The
+deficit is shared, and correcting it toward the true arc would break agreement.
+
+On top of that shared deficit this host was a further **one ULP low** on 12 of 20
+measured shapes and on the sample's own 5-segment path. **The multi-segment paths
+are now exact** and the sweep is at 13 of 20 — see the tolerance refit below,
+which is what closed them. The remaining sweep rows are within one ULP either way.
+
+It is not an accumulation artifact: float32 evaluation inside the subdivision,
+float32 chords, float32 accumulation, per-segment narrowing and four accumulation
+orders all give the identical answer. Nor is it the float32-throughout
+`Vector2.Magnitude` — that model scores *worse* (8/20 against 10/20), so the walk
+and the datatype are separate code paths.
+
+**The deep tolerance was refitted to `1.2320e-06`, and how it had been fitted is
+the part worth remembering.** Every one of the twenty sweep shapes is the same
+cubic with one control point moved — *one correlated family, not twenty
+independent facts* — and **no multi-segment path was in the fit at all.**
+
+The sample's own path is five segments; its closed form is six and is independent
+of it. Both are exact only on `[1.2200e-06, 1.2420e-06]`, and the previous
+constant `1.3e-06` and the count-optimal `1.2585e-06` both sit **outside** that
+window. The shipped value is the middle of it, so a multi-segment shape nobody has
+measured is least likely to fall out.
+
+It costs one sweep shape against the count-optimal value and its mean ULP offset
+is `+0.350` rather than `0.000`. That trade is deliberate: **a single sweep row is
+the most correlated evidence available and the two multi-segment paths are the
+least.** Counting every measured length the two choices are level, 15 exact of 24.
+
+The general lesson, and it is the same one the 8-bit colour defaults teach:
+**a green score over a corpus that is really one shape repeated is not evidence.**
+Both multi-segment lengths are now pinned as exact regression values, because
+their absence is what hid this.
+
+`GetLength` is a value the Luraph sample harvests and packs, so one ULP changes
+the bytes — it is now exact on both multi-segment shapes.
+At an exact cusp the deficit grows to 0.018 px using *fewer* subdivision cells,
+because a folded cell passes the flatness test spuriously; that degeneracy is very
+likely shared too and is not this host's bug to fix.
+
+The endpoint rule is separately unsettled: a client returns the START at t=1 on
+one path and the END on another, and no single rule reproduces both. Two rules
+have been tried and each fixed one shape while breaking the other, so nothing is
+asserted here -- see the note in `tests/fixtures/path2d_curve.luau`.
 
 ### EnumItems are interned
 

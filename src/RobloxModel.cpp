@@ -38,6 +38,15 @@ const std::unordered_map<std::string, std::string>& inheritance()
         {"Folder", "Instance"},
         {"Actor", "Model"},
 
+        // The Light branch was absent, so PointLight:IsA("Light") answered FALSE
+        // where a client answers true -- a guest-visible difference, not just an
+        // internal one, and these samples fingerprint their environment by
+        // exactly this kind of query.
+        {"Light", "Instance"},
+        {"PointLight", "Light"},
+        {"SpotLight", "Light"},
+        {"SurfaceLight", "Light"},
+
         {"BasePart", "PVInstance"},
         {"Part", "BasePart"},
         {"MeshPart", "BasePart"},
@@ -593,6 +602,46 @@ const std::vector<std::shared_ptr<Instance>>& Instance::children() const noexcep
 const std::unordered_map<std::string, Value>& Instance::properties() const noexcept { return properties_; }
 const std::unordered_map<std::string, Value>& Instance::attributes() const noexcept { return attributes_; }
 
+namespace { bool propertyIsFloat32(std::string_view name); }
+
+// *** THERE IS NO ARITHMETIC RULE FOR AN 8-BIT COLOUR DEFAULT. THE SAME k
+// RESOLVES DIFFERENTLY ON DIFFERENT PROPERTIES. ***
+//
+// k/255 sits between two float32 neighbours for 126 of the 256 levels, and a
+// client does not consistently pick either one. Measured, RBX_67:
+//
+//     k = 27   Frame.BorderColor3     0.105882354   the DIVIDED neighbour
+//              TextButton.TextColor3  0.105882362   the RECIPROCAL neighbour
+//     k = 53   splits the same way between the same two properties
+//
+// Identical input, different output, same client -- so no function of k can
+// produce both. These are STORED CONSTANTS that happen to be near k/255, and
+// different properties were authored through different paths.
+//
+// A rule was shipped here briefly (reciprocal-multiply, derived from three
+// channels that happened to agree) and it REGRESSED Frame.BorderColor3 in the
+// opposite direction -- the check that would have caught it is whether any k
+// appears on both sides of the split, and it does.
+//
+// So the two helpers below do not encode a rule. They name WHICH representable
+// neighbour a given property was MEASURED to have, keeping k visible instead of
+// burying an opaque literal. *** Pick one per property from a capture, never by
+// analogy with a nearby property. *** For a colour that has not been measured,
+// divided is the safer default: it is what most of the surface agrees with.
+namespace
+{
+double channel8Divided(double k)
+{
+    return static_cast<double>(static_cast<float>(k / 255.0));
+}
+
+double channel8Reciprocal(double k)
+{
+    const auto r = [](double v) { return static_cast<double>(static_cast<float>(v)); };
+    return r(r(k) * r(1.0 / 255.0));
+}
+} // namespace
+
 Instance::Instance(DataModel* owner, std::uint64_t id, std::string className)
     : owner_(owner)
     , id_(id)
@@ -617,8 +666,22 @@ void Instance::initializeDefaults()
         properties_["Thickness"] = 1.0;
         properties_["Visible"] = true;
         properties_["ZIndex"] = std::int64_t{1};
-        // No SelectedControlPoint: Roblox has no such property, and inventing
-        // one answered where a real client raises.
+        // *** FOUR Path2D MEMBERS ARE DELIBERATELY ABSENT, and the API dump
+        // will tell you they exist. *** Check the SECURITY field, not the member
+        // list: SelectedControlPoint, SelectedControlPointData, Transparency and
+        // GetSegmentCount are all RobloxScriptSecurity, so a LocalScript -- which
+        // is what this host is -- cannot reach them and a real client raises.
+        //
+        // Adding them because the dump lists them would answer where a client
+        // raises, which is a tamper tell. Everything NOT security-tagged is
+        // present: Closed, Color3, Thickness, Visible, ZIndex, all ten callable
+        // methods, and ControlPointChanged.
+        //
+        // GetSegmentCount is the one loose end. Called, it raises the measured
+        // capability error (RBX_17). INDEXED, this host says "not a valid member"
+        // instead, and which of the two a client gives for a bare index is not
+        // measured. A namecall does not index first, so the two paths genuinely
+        // differ and reproducing one does not settle the other.
     }
 
     // SoundService carried no properties at all, so DistanceFactor -- which is
@@ -626,6 +689,44 @@ void Instance::initializeDefaults()
     // The neighbours are seeded at the same time for the same reason: they are
     // documented, they have known defaults, and adding them one report at a
     // time costs a round trip each.
+    // Light sources and Lighting carried none of their own properties, so an
+    // ordinary assignment -- light.Brightness = 1 -- raised "not a valid member"
+    // where a client accepts it. Defaults from the API dump. Measured, RBX_64:
+    // each reads back 1.1000000238418579 after being set to 1.1, i.e. float32.
+    // Explicit names rather than classIsA(className_, "Light"): the generated
+    // class table carries creatable and service names only, with no ancestry, so
+    // the base-class form silently matched nothing.
+    if (className_ == "PointLight" || className_ == "SpotLight"
+        || className_ == "SurfaceLight")
+    {
+        properties_["Brightness"] = 1.0;
+        properties_["Color"] = Color3{1.0, 1.0, 1.0};
+        properties_["Enabled"] = true;
+        properties_["Shadows"] = false;
+        properties_["Range"] = (className_ == "SpotLight") ? 16.0 : 8.0;
+        if (className_ == "SpotLight" || className_ == "SurfaceLight")
+        {
+            properties_["Angle"] = 90.0;
+            properties_["Face"] = EnumValue{"NormalId", "Front", 5};
+        }
+    }
+    if (className_ == "Lighting")
+    {
+        properties_["Brightness"] = 2.0;
+        properties_["ClockTime"] = 14.0;
+        properties_["Ambient"] = Color3{};
+        properties_["OutdoorAmbient"] = Color3{0.5, 0.5, 0.5};
+        properties_["GeographicLatitude"] = 45.0;
+        properties_["TimeOfDay"] = std::string("14:00:00");
+        properties_["GlobalShadows"] = true;
+        properties_["FogEnd"] = 100000.0;
+        properties_["FogStart"] = 0.0;
+        properties_["FogColor"] = Color3{0.75294119119644, 0.75294119119644, 0.75294119119644};
+        properties_["ExposureCompensation"] = 0.0;
+        properties_["EnvironmentDiffuseScale"] = 0.0;
+        properties_["EnvironmentSpecularScale"] = 0.0;
+    }
+
     if (className_ == "SoundService")
     {
         properties_["DistanceFactor"] = 3.33;
@@ -638,9 +739,17 @@ void Instance::initializeDefaults()
     if (DataModel::classIsA(className_, "BasePart"))
     {
         properties_["Position"] = Vector3{};
-        properties_["Size"] = Vector3{4.0, 1.0, 2.0};
+        // 4 x 1.2 x 2, not 4 x 1 x 2. Measured, RBX_66: the Y is 1.2, which
+        // is also the whole of the remaining Mass discrepancy -- volume 9.6
+        // at density 0.7 gives 6.7200002670288086.
+        properties_["Size"] = (className_ == "TrussPart") ? Vector3{2.0, 2.0, 2.0}
+                                                          : Vector3{4.0, 1.2, 2.0};
         properties_["CFrame"] = CFrame{};
-        properties_["Color"] = Color3{0.639, 0.635, 0.647};
+        // Medium stone grey as EXACT 8-BIT values, 163/162/165 over 255. The
+        // rounded decimals 0.639/0.635/0.647 are close enough to look right
+        // and wrong in every digit past the third. Measured, RBX_66.
+        properties_["Color"] = Color3{channel8Divided(163.0), channel8Divided(162.0),
+                                      channel8Divided(165.0)};
         properties_["Transparency"] = 0.0;
         properties_["LocalTransparencyModifier"] = 0.0;
         properties_["Anchored"] = false;
@@ -649,6 +758,9 @@ void Instance::initializeDefaults()
         properties_["CanQuery"] = true;
         properties_["Material"] = EnumValue{"Material", "Plastic", 256};
         properties_["Reflectance"] = 0.0;
+        // Legacy surface properties, still writable on a client.
+        properties_["Friction"] = 0.3;
+        properties_["Elasticity"] = 0.5;
         properties_["AssemblyLinearVelocity"] = Vector3{};
         properties_["AssemblyAngularVelocity"] = Vector3{};
 
@@ -660,15 +772,41 @@ void Instance::initializeDefaults()
         properties_["Rotation"] = Vector3{};
         properties_["PivotOffset"] = CFrame{};
         properties_["ExtentsCFrame"] = CFrame{};
-        properties_["ExtentsSize"] = Vector3{4.0, 1.0, 2.0};
+        properties_["ExtentsSize"] = Vector3{4.0, 1.2, 2.0};
         properties_["CenterOfMass"] = Vector3{};
         properties_["AssemblyCenterOfMass"] = Vector3{};
         // Recomputed by refreshMass() whenever Size or Material changes; this is
         // only the value for the default 4 x 1 x 2 Plastic part.
-        properties_["Mass"] = 5.5999999046325684;
-        properties_["AssemblyMass"] = 5.5999999046325684;
+        properties_["Mass"] = 6.7200002670288086;
+        properties_["AssemblyMass"] = 6.7200002670288086;
         properties_["Locked"] = false;
         properties_["Massless"] = false;
+        // Reachable BasePart members that were absent. Velocity and RotVelocity
+        // are zero on a part nothing has moved, which is what this host models --
+        // no simulation runs here. CollisionGroupId 0 is the default group.
+        // Documented values, UNVERIFIED, like the GuiObject block.
+        properties_["Velocity"] = Vector3{};
+        properties_["RotVelocity"] = Vector3{};
+        properties_["CollisionGroupId"] = std::int64_t{0};
+        // *** A WRITE that failed, which is why this ranks above the read-only
+        // gaps: physics-touching code SETS this routinely, and the assignment
+        // aborted the script. ***
+        //
+        // Stored as nil, which is what a client reports for a part that has no
+        // custom properties -- but that default is DOCUMENTED, not measured;
+        // the capture covers the value read back after a SET (Density
+        // 1.1000000238418579), not the default. Labelled unverified in the
+        // test for that reason, the same way HttpService.HttpEnabled is.
+        //
+        // Nil also leaves the property correctly OPTIONAL: the datatype check
+        // on assignment only fires at or above the first datatype alternative,
+        // so a PhysicalProperties or a nil are both accepted here.
+        //
+        // NOTE: this stores and reads back the value; it does NOT yet feed the
+        // density into refreshMass(). Nothing measured covers the mass of a
+        // part with custom properties, so that stays as it was rather than
+        // being guessed at.
+        properties_["CustomPhysicalProperties"] = std::monostate{};
         properties_["CastShadow"] = true;
         properties_["EnableFluidForces"] = true;
         properties_["AudioCanCollide"] = false;
@@ -681,6 +819,9 @@ void Instance::initializeDefaults()
         for (const char* face : {"TopSurface", "BottomSurface", "LeftSurface",
                                  "RightSurface", "FrontSurface", "BackSurface"})
             properties_[face] = EnumValue{"SurfaceType", "Smooth", 0};
+        // TopSurface alone defaults to Studs, not Smooth like the other five.
+        // Measured, RBX_68.
+        properties_["TopSurface"] = EnumValue{"SurfaceType", "Studs", 3};
         // Present but nil, which is what Roblox reports for a lone part.
         properties_["AssemblyRootPart"] = std::monostate{};
     }
@@ -708,11 +849,28 @@ void Instance::initializeDefaults()
         || className_ == "UIGridStyleLayout" || className_ == "UIFlexItem")
     {
         properties_["AbsoluteContentSize"] = Vector2{};
-        properties_["FillDirection"] = std::string{"Vertical"};
+        // ENUM-TYPED, not strings. These were plain std::string, so typeof()
+        // answered "string" where a client answers "EnumItem", tostring()
+        // differed, and using one as a table key behaved differently -- the same
+        // class of defect as the un-interned EnumItems, one level up. Values
+        // taken from the host's own enum table rather than written from memory.
+        // SortOrder's default was ALSO wrong: Name, not LayoutOrder. RBX_67.
+        properties_["FillDirection"] = EnumValue{"FillDirection", "Vertical", 1};
+        properties_["HorizontalFlex"] = EnumValue{"UIFlexAlignment", "None", 0};
+        properties_["VerticalFlex"] = EnumValue{"UIFlexAlignment", "None", 0};
+        properties_["ItemLineAlignment"] = EnumValue{"ItemLineAlignment", "Automatic", 0};
+        properties_["Wraps"] = false;
+        // UIGridLayout is the exception: it fills HORIZONTALLY where the other
+        // layout classes fill vertically. UIPageLayout also carries an easing
+        // pair the others do not. Measured, RBX_68.
+        if (className_ == "UIGridLayout")
+            properties_["FillDirection"] = EnumValue{"FillDirection", "Horizontal", 0};
+        if (className_ == "UIPageLayout")
+            properties_["EasingStyle"] = EnumValue{"EasingStyle", "Back", 2};
         properties_["Padding"] = UDim{};
-        properties_["SortOrder"] = std::string{"LayoutOrder"};
-        properties_["HorizontalAlignment"] = std::string{"Left"};
-        properties_["VerticalAlignment"] = std::string{"Top"};
+        properties_["SortOrder"] = EnumValue{"SortOrder", "Name", 0};
+        properties_["HorizontalAlignment"] = EnumValue{"HorizontalAlignment", "Left", 1};
+        properties_["VerticalAlignment"] = EnumValue{"VerticalAlignment", "Top", 1};
     }
 
     if (className_ == "UIScale")
@@ -732,12 +890,262 @@ void Instance::initializeDefaults()
         || className_ == "UIAspectRatioConstraint")
     {
         properties_["MinSize"] = Vector2{};
-        properties_["MaxSize"] = Vector2{1e9, 1e9};
+        // INFINITY on a client, not 1e9. A script comparing against math.huge
+        // or formatting it sees a different value entirely.
+        properties_["MaxSize"] = Vector2{std::numeric_limits<double>::infinity(),
+                                         std::numeric_limits<double>::infinity()};
         properties_["MinTextSize"] = std::int64_t{1};
         properties_["MaxTextSize"] = std::int64_t{100};
         properties_["AspectRatio"] = 1.0;
     }
 
+    // UI modifiers carried no properties, so every assignment raised. Defaults
+    // from the API dump; the numeric ones are on the float32 list. RBX_65.
+    if (className_ == "UICorner")
+        properties_["CornerRadius"] = UDim{0.0, 8};
+    if (className_ == "UIGradient")
+    {
+        properties_["Rotation"] = 0.0;
+        properties_["Offset"] = Vector2{};
+        properties_["Enabled"] = true;
+    }
+    if (className_ == "UIStroke")
+    {
+        properties_["Thickness"] = 1.0;
+        properties_["Transparency"] = 0.0;
+        properties_["Color"] = Color3{};
+        properties_["Enabled"] = true;
+        properties_["ApplyStrokeMode"] = EnumValue{"ApplyStrokeMode", "Contextual", 0};
+    }
+    if (className_ == "UIScale")
+        properties_["Scale"] = 1.0;
+    if (className_ == "Camera")
+    {
+        properties_["ViewportSize"] = Vector2{1280.0, 720.0};
+        // HeadScale is a real Camera property on a client and was missing here,
+        // so writing it raised "HeadScale is not a valid member of Camera".
+        // Default 1, and float32 like the rest of the surface. Measured, RBX_65.
+        properties_["HeadScale"] = 1.0;
+    }
+
+    // Properties present on a client and absent here, so an ordinary read or
+    // write raised instead of answering. Every default below is the value
+    // MEASURED in Studio (RBX_67), not the API dump, and every enum-typed one
+    // uses the numeric value from this host's own enum table rather than a
+    // remembered constant. A v15 payload reads this surface to build its key, so
+    // an absent property is a divergence even when nothing crashes.
+    if (className_ == "Attachment")
+    {
+        properties_["Position"] = Vector3{};
+        // *** X IS NEGATIVE ZERO, and not only as a default: a client normalises
+        // it on WRITE too -- after explicitly assigning Vector3.new(0, 0, 0) it
+        // still reads back -0, 0, 0, with 1/X = -inf. Measured, RBX_116.
+        //
+        // Reproducing only the default would pass a probe that reads the fresh
+        // instance and still be wrong the moment anything assigns. The write
+        // side is handled in setProperty.
+        properties_["Orientation"] = Vector3{-0.0, 0.0, 0.0};
+        properties_["Visible"] = false;
+        // Both raised on READ, so an ordinary access aborted a script that runs
+        // on a client -- the same failure as HeadScale, HttpEnabled and the five
+        // in fu194. Position, Axis and SecondaryAxis all print POSITIVE zeros; it
+        // is specific to Orientation X.
+        properties_["Axis"] = Vector3{1.0, 0.0, 0.0};
+        properties_["SecondaryAxis"] = Vector3{0.0, 1.0, 0.0};
+    }
+    if (className_ == "Beam")
+    {
+        properties_["Width0"] = 1.0;
+        properties_["Width1"] = 1.0;
+        properties_["CurveSize0"] = 0.0;
+        properties_["CurveSize1"] = 0.0;
+        properties_["Segments"] = std::int64_t{10};
+        properties_["TextureLength"] = 1.0;
+        properties_["FaceCamera"] = false;
+    }
+    if (className_ == "ScreenGui")
+        properties_["ZIndexBehavior"] = EnumValue{"ZIndexBehavior", "Global", 0};
+        // Reachable ScreenGui members that were absent. Types from the dump,
+        // values documented and UNVERIFIED, as above.
+        properties_["AbsolutePosition"] = Vector2{};
+        properties_["ClipToDeviceSafeArea"] = true;
+        properties_["AutoLocalize"] = true;
+        properties_["Localize"] = true;
+        properties_["RootLocalizationTable"] = std::monostate{};
+        properties_["SelectionGroup"] = false;
+        properties_["SafeAreaCompatibility"] =
+            EnumValue{"SafeAreaCompatibility", "FullscreenExtension", 1};
+        properties_["ScreenInsets"] = EnumValue{"ScreenInsets", "CoreUISafeInsets", 2};
+        for (const char* side : {"SelectionBehaviorUp", "SelectionBehaviorDown",
+                                 "SelectionBehaviorLeft", "SelectionBehaviorRight"})
+            properties_[side] = EnumValue{"SelectionBehavior", "Escape", 0};
+    if (className_ == "BillboardGui")
+    {
+        properties_["SizeOffset"] = Vector2{};
+        properties_["Size"] = UDim2{};
+        properties_["AlwaysOnTop"] = false;
+        properties_["LightInfluence"] = 0.0;
+        properties_["MaxDistance"] = std::numeric_limits<double>::infinity();
+    }
+    if (className_ == "BlockMesh" || className_ == "SpecialMesh"
+        || className_ == "CylinderMesh" || className_ == "FileMesh")
+    {
+        properties_["Scale"] = Vector3{1.0, 1.0, 1.0};
+        properties_["Offset"] = Vector3{};
+        properties_["VertexColor"] = Vector3{1.0, 1.0, 1.0};
+        if (className_ == "SpecialMesh")
+            properties_["MeshType"] = EnumValue{"MeshType", "Head", 0};
+    }
+    if (className_ == "Fire")
+    {
+        properties_["Size"] = 5.0;
+        properties_["Heat"] = 9.0;
+        properties_["SecondaryColor"] = Color3{channel8Reciprocal(139.0),
+                                               channel8Reciprocal(80.0),
+                                               channel8Reciprocal(55.0)};
+        properties_["Enabled"] = true;
+    }
+    if (className_ == "Smoke")
+    {
+        properties_["Size"] = 1.0;
+        properties_["Opacity"] = 0.5;
+        properties_["RiseVelocity"] = 1.0;
+        properties_["Enabled"] = true;
+    }
+    if (className_ == "Humanoid")
+    {
+        properties_["JumpHeight"] = 7.2;
+        properties_["MaxSlopeAngle"] = 89.0;
+        properties_["RigType"] = EnumValue{"HumanoidRigType", "R6", 0};
+        properties_["DisplayDistanceType"] =
+            EnumValue{"HumanoidDisplayDistanceType", "Viewer", 0};
+    }
+    if (className_ == "ParticleEmitter")
+    {
+        properties_["Rate"] = 20.0;
+        properties_["Drag"] = 0.0;
+        properties_["LightEmission"] = 0.0;
+        properties_["Shape"] = EnumValue{"ParticleEmitterShape", "Box", 0};
+        properties_["Orientation"] =
+            EnumValue{"ParticleOrientation", "FacingCamera", 0};
+        // Measured on a client. These three raised on READ, so an ordinary
+        // property access aborted a script that runs fine on a client -- the
+        // same failure mode as the absent Camera.HeadScale and
+        // HttpService.HttpEnabled, and it is the pre-population that fixes it:
+        // a member absent from properties_ is rejected on both read and write.
+        properties_["Lifetime"] = NumberRange{5.0, 10.0};
+        properties_["Speed"] = NumberRange{5.0, 5.0};
+        properties_["SpreadAngle"] = Vector2{0.0, 0.0};
+    }
+    if (className_ == "Trail")
+    {
+        properties_["Lifetime"] = 2.0;
+        properties_["MinLength"] = 0.1;
+        properties_["LightEmission"] = 0.0;
+        // Measured on a client: keypoints (0, 1, 0) and (1, 1, 0) -- a constant
+        // 1 with no envelope. A NumberSequence is a record, so this is the
+        // property that needed the model to be able to STORE one at all.
+        {
+            auto width = std::make_shared<RecordValue>();
+            width->typeName = "NumberSequence";
+            width->childTypeName = "NumberSequenceKeypoint";
+            width->children = {
+                {{"Time", 0.0}, {"Value", 1.0}, {"Envelope", 0.0}},
+                {{"Time", 1.0}, {"Value", 1.0}, {"Envelope", 0.0}},
+            };
+            properties_["WidthScale"] =
+                std::shared_ptr<const RecordValue>(std::move(width));
+        }
+    }
+    if (className_ == "Sound")
+    {
+        properties_["RollOffMinDistance"] = 10.0;
+        properties_["RollOffMaxDistance"] = 10000.0;
+        properties_["RollOffMode"] = EnumValue{"RollOffMode", "Inverse", 0};
+    }
+    if (className_ == "SurfaceGui")
+    {
+        properties_["PixelsPerStud"] = 50.0;
+        properties_["AlwaysOnTop"] = false;
+        properties_["Brightness"] = 1.0;
+        properties_["Face"] = EnumValue{"NormalId", "Front", 5};
+    }
+    if (className_ == "ImageLabel" || className_ == "ImageButton")
+    {
+        properties_["ScaleType"] = EnumValue{"ScaleType", "Stretch", 0};
+        properties_["ResampleMode"] = EnumValue{"ResamplerMode", "Default", 0};
+        properties_["ImageColor3"] = Color3{1.0, 1.0, 1.0};
+        properties_["ImageTransparency"] = 0.0;
+    }
+    if (className_ == "ScrollingFrame")
+    {
+        properties_["ScrollBarThickness"] = std::int64_t{12};
+        properties_["CanvasSize"] = UDim2{UDim{0.0, 0}, UDim{2.0, 0}};
+        properties_["ScrollingDirection"] = EnumValue{"ScrollingDirection", "XY", 4};
+        properties_["VerticalScrollBarInset"] = EnumValue{"ScrollBarInset", "None", 0};
+        properties_["ElasticBehavior"] = EnumValue{"ElasticBehavior", "WhenScrollable", 0};
+        // The rest of the scriptable ScrollingFrame surface. A sample stopped
+        // on "ScrollBarImageColor3 is not a valid member of ScrollingFrame",
+        // and probing the class showed 16 of its properties missing rather
+        // than one -- an ESP GUI walks most of them, so adding only the
+        // reported name would just move the same error one line down.
+        // All are Security "None" in the API dump. The dump carries no
+        // default values, so these are Roblox's documented defaults.
+        properties_["ScrollBarImageColor3"] = Color3{0.0, 0.0, 0.0};
+        properties_["ScrollBarImageTransparency"] = 0.0;
+        properties_["ScrollingEnabled"] = true;
+        properties_["CanvasPosition"] = Vector2{0.0, 0.0};
+        properties_["AutomaticCanvasSize"] = EnumValue{"AutomaticSize", "None", 0};
+        properties_["HorizontalScrollBarInset"] = EnumValue{"ScrollBarInset", "None", 0};
+        properties_["VerticalScrollBarPosition"] =
+            EnumValue{"VerticalScrollBarPosition", "Right", 0};
+        properties_["TopImage"] = std::string{"rbxasset://textures/ui/Scroll/scroll-top.png"};
+        properties_["MidImage"] = std::string{"rbxasset://textures/ui/Scroll/scroll-middle.png"};
+        properties_["BottomImage"] = std::string{"rbxasset://textures/ui/Scroll/scroll-bottom.png"};
+        // DELIBERATELY ABSENT, so the gap stays visible rather than answering
+        // a wrong number: TopImageContent/MidImageContent/BottomImageContent
+        // are the Content datatype, which this host does not model at all, and
+        // a fake Content would be worse than the missing-member error. The
+        // derived AbsoluteCanvasSize/AbsoluteWindowSize are handled where
+        // AbsoluteSize is, not stored here, because a stored constant goes
+        // stale the moment CanvasSize or the frame changes.
+    }
+    if (className_ == "TextBox")
+    {
+        properties_["ClearTextOnFocus"] = true;
+        properties_["MultiLine"] = false;
+    }
+    if (className_ == "TextButton" || className_ == "ImageButton")
+    {
+        properties_["AutoButtonColor"] = true;
+        properties_["Style"] = EnumValue{"ButtonStyle", "Custom", 0};
+        properties_["Modal"] = false;
+        properties_["Selected"] = false;
+    }
+    if (className_ == "MeshPart")
+        properties_["DoubleSided"] = false;
+    if (className_ == "UIAspectRatioConstraint")
+        properties_["AspectType"] = EnumValue{"AspectType", "FitWithinMaxSize", 0};
+    if (className_ == "UIAspectRatioConstraint")
+        properties_["DominantAxis"] = EnumValue{"DominantAxis", "Width", 0};
+
+    if (className_ == "RunService")
+    {
+        // Reachable and absent; documented default, UNVERIFIED value.
+        properties_["FrameNumber"] = std::int64_t{0};
+    }
+    if (className_ == "HttpService")
+    {
+        // HttpEnabled RAISED on read here, so an ordinary property access that
+        // works on a client aborted the script -- the same shape as the missing
+        // Camera.HeadScale. It is a natural thing for a loader to read before
+        // deciding whether to attempt a request. Measured, RBX_26.
+        //
+        // The capture records the TYPE (boolean) but not the value, so the
+        // documented default is used. That much is unverified and is marked as
+        // such rather than presented as measured.
+        properties_["HttpEnabled"] = false;
+    }
     if (className_ == "ClickDetector")
     {
         // Defaults from the ClickDetector reference; both read as nil without
@@ -750,7 +1158,8 @@ void Instance::initializeDefaults()
     if (DataModel::isGuiObject(className_))
     {
         properties_["Position"] = UDim2{};
-        properties_["Size"] = UDim2{UDim{0.0, 100}, UDim{0.0, 100}};
+        // A client's default Frame is ZERO-SIZED, not 100x100. Measured, RBX_66.
+        properties_["Size"] = UDim2{UDim{0.0, 0}, UDim{0.0, 0}};
         properties_["AnchorPoint"] = Vector2{};
         properties_["AbsolutePosition"] = Vector2{};
         properties_["AbsoluteSize"] = Vector2{100.0, 100.0};
@@ -758,31 +1167,180 @@ void Instance::initializeDefaults()
         properties_["Active"] = false;
         properties_["Selectable"] = false;
         properties_["ClipsDescendants"] = false;
-        properties_["BackgroundColor3"] = Color3{1.0, 1.0, 1.0};
+        // The same 163/162/165 grey as Part.Color, not white. Measured, RBX_66.
+        properties_["BackgroundColor3"] = Color3{channel8Divided(163.0),
+                                                 channel8Divided(162.0),
+                                                 channel8Divided(165.0)};
         properties_["BackgroundTransparency"] = 0.0;
-        properties_["BorderColor3"] = Color3{};
+        // GuiObject.Transparency exists on a client and was absent here, so an
+        // ordinary assignment raised. Measured, RBX_65.
+        properties_["Transparency"] = 0.0;
+        // 27/42/53 over 255, not black. The recurring n/255 pattern again.
+        // Measured 0.105882354, 0.164705887, 0.207843140 -- the DIVIDED
+        // neighbour on R and B, where TextButton.TextColor3 takes the other one
+        // from the same k.
+        properties_["BorderColor3"] = Color3{channel8Divided(27.0),
+                                             channel8Divided(42.0),
+                                             channel8Divided(53.0)};
         properties_["BorderSizePixel"] = std::int64_t{1};
+        // *** FOURTEEN MORE GuiObject MEMBERS A CLIENT HAS AND THIS HOST DID
+        // NOT. *** Found by enumerating GuiObject from the API dump and keeping
+        // only what a LocalScript can reach -- Security=None and not
+        // NotScriptable -- then probing each here. Reading any of them raised.
+        //
+        // *** THE VALUES ARE THE DOCUMENTED DEFAULTS AND ARE UNVERIFIED. *** The
+        // dump gives the TYPE, which is what makes the type below right; nothing
+        // has captured a client for the values. Present-with-a-plausible-default
+        // beats raising, because raising aborts a script that runs on a client,
+        // but a capture would settle them and they should not be treated as
+        // measured. Same standing as HttpService.HttpEnabled.
+        properties_["AutoLocalize"] = true;
+        properties_["Localize"] = true;
+        properties_["RootLocalizationTable"] = std::monostate{};
+        properties_["SelectionGroup"] = false;
+        properties_["Draggable"] = false;
+        properties_["Interactable"] = true;
+        properties_["SelectionOrder"] = std::int64_t{0};
+        properties_["SelectionImageObject"] = std::monostate{};
+        properties_["NextSelectionUp"] = std::monostate{};
+        properties_["NextSelectionDown"] = std::monostate{};
+        properties_["NextSelectionLeft"] = std::monostate{};
+        properties_["NextSelectionRight"] = std::monostate{};
+        properties_["GuiState"] = EnumValue{"GuiState", "Idle", 0};
+        // InputSink has None/Activate/All -- there is no "Auto" -- so the
+        // documented default is None.
+        properties_["InputSink"] = EnumValue{"InputSink", "None", 0};
         properties_["Rotation"] = 0.0;
         properties_["ZIndex"] = std::int64_t{1};
         properties_["LayoutOrder"] = std::int64_t{0};
+        // Enum-typed GuiObject defaults. All of these read as nil before this,
+        // so a script comparing them got an error rather than an EnumItem.
+        // Measured, RBX_68.
+        properties_["AutomaticSize"] = EnumValue{"AutomaticSize", "None", 0};
+        properties_["SizeConstraint"] = EnumValue{"SizeConstraint", "RelativeXY", 0};
+        properties_["BorderMode"] = EnumValue{"BorderMode", "Outline", 0};
+        for (const char* edge : {"SelectionBehaviorUp", "SelectionBehaviorDown",
+                                 "SelectionBehaviorLeft", "SelectionBehaviorRight"})
+            properties_[edge] = EnumValue{"SelectionBehavior", "Escape", 0};
+    }
+    if (className_ == "Workspace")
+    {
+        // Same reason as CanvasGroup below: Obscura v4.2.2 reads these while
+        // probing, and a missing member raises. Documented Workspace members
+        // with their documented defaults for a place with streaming off.
+        properties_["StreamingEnabled"] = false;
+        // StreamingTargetRadius and StreamingMinRadius were HERE and are gone
+        // on purpose. Both are tagged NotScriptable in the API dump, and a real
+        // client answers "StreamingMinRadius is not a valid member of Workspace"
+        // (studio-harness/WORKSPACE1.txt). This host answered 1024 and 64, i.e.
+        // it replied where a client REFUSES -- a tamper tell, and the exact
+        // reverse of the defect this emulation exists to avoid.
+        //
+        // Caught by capturing the class rather than by reading the dump: the
+        // Security field on both is "None", so a Security-only filter passes
+        // them. NotScriptable is a separate tag and has to be checked too.
+        properties_["FilteringEnabled"] = true;
+    }
+
+    if (className_ == "CanvasGroup")
+    {
+        // Obscura v4.2.2 reads this while walking GUI classes; a missing member
+        // raises and it treats the raise as detection. Both are documented
+        // CanvasGroup properties with these defaults.
+        properties_["GroupTransparency"] = 0.0;
+        properties_["GroupColor3"] = Color3{1.0, 1.0, 1.0};
+    }
+
+    if (className_ == "Frame")
+    {
+        // Frame-only, and the same standing as the GuiObject block: the type
+        // is from the dump, the value is documented rather than measured.
+        properties_["Style"] = EnumValue{"FrameStyle", "Custom", 0};
+    }
+
+    if (className_ == "TextBox")
+    {
+        // Obscura v4.2.2 walks GUI classes reading properties and treats a raise
+        // as detection. Documented TextBox members with their documented
+        // defaults.
+        properties_["PlaceholderText"] = std::string{};
+        properties_["PlaceholderColor3"] = Color3{channel8Reciprocal(178.0),
+                                                  channel8Reciprocal(178.0),
+                                                  channel8Reciprocal(178.0)};
+        properties_["ClearTextOnFocus"] = true;
+        properties_["MultiLine"] = false;
+        properties_["TextEditable"] = true;
+        properties_["CursorPosition"] = std::int64_t{-1};
+        properties_["SelectionStart"] = std::int64_t{-1};
     }
 
     if (className_ == "TextLabel" || className_ == "TextButton" || className_ == "TextBox")
     {
         properties_["Text"] = std::string{};
-        properties_["TextColor3"] = Color3{};
+        // TextButton's default text is 27/42/53, not black like TextLabel's.
+        properties_["TextColor3"] = (className_ == "TextButton")
+                                        ? Color3{channel8Reciprocal(27.0),
+                                                 channel8Reciprocal(42.0),
+                                                 channel8Reciprocal(53.0)}
+                                        : Color3{};
         properties_["TextTransparency"] = 0.0;
-        properties_["TextSize"] = 14.0;
+        properties_["TextStrokeTransparency"] = 1.0;
+        properties_["LineHeight"] = 1.0;
+        // TextBounds is read-only on a client and reported nothing here.
+        // Zero for an empty string, which is the default.
+        properties_["TextBounds"] = Vector2{};
+        properties_["TextSize"] = 8.0;   // 8 on a client, not 14. RBX_66.
+        // Alignment defaults are CENTRE on both axes and truncation is None.
+        // All three were absent. Measured, RBX_68.
+        properties_["TextXAlignment"] = EnumValue{"TextXAlignment", "Center", 2};
+        properties_["TextYAlignment"] = EnumValue{"TextYAlignment", "Center", 1};
+        properties_["TextTruncate"] = EnumValue{"TextTruncate", "None", 0};
         properties_["TextScaled"] = false;
         properties_["TextWrapped"] = false;
         properties_["RichText"] = false;
         properties_["Font"] = EnumValue{"Font", "Legacy", 0};
+        // Reported as the next crash-walk after ScrollingFrame: a GUI touches
+        // most of the text surface and each absent member is a hard stop on
+        // both read and write. All Security "None" in the dump.
+        properties_["TextStrokeColor3"] = Color3{};
+        properties_["TextWrap"] = false;          // deprecated alias of TextWrapped
+        properties_["TextDirection"] = EnumValue{"TextDirection", "Auto", 0};
+        properties_["MaxVisibleGraphemes"] = std::int64_t{-1};
+        properties_["OpenTypeFeatures"] = std::string{};
+        properties_["OpenTypeFeaturesError"] = std::string{};
+        // FontSize is the deprecated ENUM mirror of TextSize, so its default is
+        // pinned by this host's own measured TextSize of 8 (RBX_66, "8 on a
+        // client, not 14") rather than guessed: TextSize 8 <=> FontSize.Size8,
+        // which is item 0. Held back on the first pass as an uncertain default;
+        // a sample then stopped on it, and TextSize settles it.
+        properties_["FontSize"] = EnumValue{"FontSize", "Size8", 0};
+        if (className_ == "TextBox")
+            properties_["ShowNativeInput"] = true;
+        // NOT added, deliberately: TextColor is a BrickColor and this model has
+        // no BrickColor in its Value variant, so it cannot be stored honestly;
+        // FontFace is the Font datatype; and ContentText/LocalizedText/TextFits
+        // are DERIVED from live text, so a stored default would go stale the
+        // moment Text is assigned -- the present-but-dead failure the surface
+        // probe generator warns about. Left absent so the gap stays visible.
     }
 
     if (className_ == "ImageLabel" || className_ == "ImageButton")
     {
         properties_["Image"] = std::string{};
         properties_["ImageColor3"] = Color3{1.0, 1.0, 1.0};
+        properties_["ImageRectOffset"] = Vector2{};
+        properties_["ImageRectSize"] = Vector2{};
+        properties_["SliceCenter"] = Rect{Vector2{}, Vector2{}};
+        properties_["SliceScale"] = 1.0;
+        properties_["TileSize"] = UDim2{UDim{1.0, 0}, UDim{1.0, 0}};
+        if (className_ == "ImageButton")
+        {
+            properties_["HoverImage"] = std::string{};
+            properties_["PressedImage"] = std::string{};
+        }
+        // ImageContent/HoverImageContent/PressedImageContent are the Content
+        // datatype, which this host does not model at all. A fake Content is
+        // worse than the missing-member error, so they stay absent.
         properties_["ImageTransparency"] = 0.0;
     }
 
@@ -791,7 +1349,10 @@ void Instance::initializeDefaults()
         properties_["CFrame"] = CFrame{Vector3{0.0, 8.0, 18.0}};
         properties_["Focus"] = CFrame{};
         properties_["FieldOfView"] = 70.0;
-        properties_["CameraType"] = EnumValue{"CameraType", "Custom", 5};
+        // A fresh Camera is FIXED. Custom is what a running client sets on the
+        // CurrentCamera specifically, and that is applied where the DataModel
+        // builds it, not here. Measured, RBX_68.
+        properties_["CameraType"] = EnumValue{"CameraType", "Fixed", 0};
     }
 
     if (className_ == "Humanoid")
@@ -807,8 +1368,59 @@ void Instance::initializeDefaults()
     if (className_ == "Player")
     {
         properties_["UserId"] = std::int64_t{0};
+        // *** CAPTURED FROM A LIVE CLIENT PLAYER *** (studio-harness/PLAYER1.txt).
+        // A sample stopped on CameraMaxZoomDistance; sweeping the class showed 28
+        // reachable properties missing, so shipping the reported name alone would
+        // have moved the same error one line down.
+        //
+        // ONLY THE CLASS DEFAULTS ARE TAKEN FROM THAT CAPTURE. It came from a real
+        // signed-in account, so UserId, Name, DisplayName, CharacterAppearance and
+        // the User token in it are that person's data and are deliberately NOT
+        // copied here -- this host keeps its own LocalPlayer identity, and baking
+        // in a real account would be both wrong as a default and a privacy leak.
+        // CharacterAppearanceId therefore tracks whatever UserId this host uses.
+        properties_["AgeChecked"] = EnumValue{"AgeCheckStatus", "Unchecked", 0};
+        properties_["AutoJumpEnabled"] = true;
+        properties_["CameraMaxZoomDistance"] = 400.0;
+        properties_["CameraMinZoomDistance"] = 0.5;
+        properties_["CameraMode"] = EnumValue{"CameraMode", "Classic", 0};
+        properties_["CanLoadCharacterAppearance"] = true;
+        properties_["CharacterAppearanceId"] = std::int64_t{0};
+        properties_["DevCameraOcclusionMode"] =
+            EnumValue{"DevCameraOcclusionMode", "Zoom", 0};
+        properties_["DevComputerCameraMode"] =
+            EnumValue{"DevComputerCameraMovementMode", "UserChoice", 0};
+        properties_["DevComputerMovementMode"] =
+            EnumValue{"DevComputerMovementMode", "UserChoice", 0};
+        properties_["DevEnableMouseLock"] = true;
+        properties_["DevTouchCameraMode"] =
+            EnumValue{"DevTouchCameraMovementMode", "UserChoice", 0};
+        properties_["DevTouchMovementMode"] =
+            EnumValue{"DevTouchMovementMode", "UserChoice", 0};
+        properties_["FollowUserId"] = std::int64_t{0};
+        properties_["FrustumStreaming"] = EnumValue{"FrustumStreamingMode", "Default", 0};
+        properties_["GameplayPaused"] = false;
+        properties_["HasRobloxSubscription"] = false;
+        properties_["HasVerifiedBadge"] = false;
+        properties_["HealthDisplayDistance"] = 100.0;
+        properties_["LocaleId"] = std::string{};
+        properties_["NameDisplayDistance"] = 100.0;
+        properties_["Neutral"] = true;
+        properties_["PartyId"] = std::string{};
+        properties_["ReplicationFocus"] = std::monostate{};
+        properties_["RespawnLocation"] = std::monostate{};
+        properties_["Team"] = std::monostate{};
+        // NOT added: TeamColor is a BrickColor, which this model has no type for,
+        // and User is the User datatype AND carries a per-account token. Both stay
+        // absent rather than faked -- see the SelectionBox note for the same call.
         properties_["DisplayName"] = name_;
         properties_["AccountAge"] = std::int64_t{0};
+        // Obscura reads LocalPlayer.MembershipType during its environment
+        // check, and a missing property RAISES ("... is not a valid member of
+        // Player"), which took every Obscura v4.0/v4.2.2 sample down before it
+        // reached its own VM. None is the correct default for an account with
+        // no Premium; the enum is already in RobloxEnumTable.
+        properties_["MembershipType"] = EnumValue{"MembershipType", "None", 0};
     }
 
     if (className_ == "Sound")
@@ -825,6 +1437,43 @@ void Instance::initializeDefaults()
     if (className_ == "NumberValue") properties_["Value"] = 0.0;
     if (className_ == "StringValue") properties_["Value"] = std::string{};
     if (className_ == "ObjectValue") properties_["Value"] = InstanceRef{};
+    // 3D adornments. A selection/ESP tool stopped on "Color3 is not a valid
+    // member of SelectionBox"; the whole GuiBase3d surface was absent. Color3
+    // and SurfaceColor3 are genuine Color3 datatypes (GuiBase3d), NOT the
+    // deprecated BrickColor mirrors -- Color and SurfaceColor are those, and
+    // they stay absent because this model has no BrickColor in its Value
+    // variant and a substitute would be fiction the caller cannot detect.
+    //
+    // *** DEFAULTS CAPTURED FROM A REAL CLIENT, NOT WRITTEN FROM MEMORY ***
+    // (studio-harness/ADORN1.txt). Worth saying because I would have written
+    // them wrong: the selection blue is BrickColor "Bright blue" converted,
+    // 0.0509.., 0.4117.., 0.6745.., and LineThickness is 0.15, not 0.05.
+    // Color3 and SurfaceColor3 also differ in their last bits -- a client
+    // reaches them by different conversions -- so they are stored separately
+    // rather than sharing one constant.
+    if (className_ == "SelectionBox" || className_ == "SelectionSphere")
+    {
+        properties_["Adornee"] = std::monostate{};
+        properties_["Color3"] = Color3{0.050980392843484879, 0.4117647111415863,
+                                       0.67450982332229614};
+        properties_["SurfaceColor3"] = Color3{0.050980396568775177, 0.41176474094390869,
+                                              0.67450982332229614};
+        properties_["SurfaceTransparency"] = 1.0;
+        properties_["Transparency"] = 0.0;
+        properties_["Visible"] = true;
+        if (className_ == "SelectionBox")
+            properties_["LineThickness"] = 0.15000000596046448;
+    }
+    if (className_ == "Highlight")
+    {
+        properties_["Adornee"] = std::monostate{};
+        properties_["DepthMode"] = EnumValue{"HighlightDepthMode", "AlwaysOnTop", 0};
+        properties_["Enabled"] = true;
+        properties_["FillColor"] = Color3{1.0, 0.0, 0.0};
+        properties_["FillTransparency"] = 0.5;
+        properties_["OutlineColor"] = Color3{1.0, 1.0, 1.0};
+        properties_["OutlineTransparency"] = 0.0;
+    }
     if (className_ == "Vector3Value") properties_["Value"] = Vector3{};
     if (className_ == "CFrameValue") properties_["Value"] = CFrame{};
     if (className_ == "Color3Value") properties_["Value"] = Color3{};
@@ -834,6 +1483,15 @@ void Instance::initializeDefaults()
         properties_["Source"] = std::string{};
         properties_["Disabled"] = false;
     }
+
+    // Narrow the DEFAULTS through the same float32 rule that applies on write.
+    // Without this a property could be a float once a script assigned to it and
+    // a double until then -- Humanoid.JumpHeight read 7.2000000000000002 as a
+    // default and 7.1999998092651367 after being set to the same number.
+    for (auto& entry : properties_)
+        if (propertyIsFloat32(entry.first))
+            if (const double* number = std::get_if<double>(&entry.second))
+                entry.second = static_cast<double>(static_cast<float>(*number));
 }
 
 void Instance::setName(std::string name)
@@ -943,7 +1601,22 @@ namespace
 bool propertyIsFloat32(std::string_view name)
 {
     return name == "Transparency" || name == "Reflectance"
-        || name == "BackgroundTransparency" || name == "Rotation";
+        || name == "BackgroundTransparency" || name == "Rotation"
+        || name == "Brightness" || name == "Range" || name == "ClockTime"
+        || name == "TextTransparency" || name == "TextStrokeTransparency"
+        || name == "Scale" || name == "Thickness" || name == "LineHeight"
+        || name == "Friction" || name == "Elasticity"
+        || name == "Width0" || name == "Width1" || name == "TextureLength"
+        || name == "LightInfluence" || name == "PixelsPerStud"
+        || name == "ImageTransparency" || name == "Opacity" || name == "RiseVelocity"
+        || name == "Heat" || name == "JumpHeight" || name == "MaxSlopeAngle"
+        || name == "Rate" || name == "Drag" || name == "LightEmission"
+        || name == "MinLength" || name == "Lifetime"
+        || name == "RollOffMinDistance" || name == "RollOffMaxDistance"
+        // Camera scalars. FieldOfView set to 70.7 read back 70.700000000000003
+        // here against a client's 70.699996948242188 -- stored double where a
+        // client stores float32. Measured, RBX_65.
+        || name == "FieldOfView" || name == "HeadScale";
 }
 
 // Material densities, as a client reports them through Mass. Plastic is the
@@ -997,6 +1670,50 @@ void Instance::setProperty(std::string name, Value value)
 {
     if (const double* number = std::get_if<double>(&value); number && propertyIsFloat32(name))
         value = static_cast<double>(static_cast<float>(*number));
+    // See the Attachment defaults above: a client stores Orientation.X as
+    // NEGATIVE zero, and assigning a plain (0, 0, 0) does not clear it. Only the
+    // X component, and only a zero -- every other value is stored as given.
+    if (name == "Orientation" && isA("Attachment"))
+    {
+        if (Vector3* angles = std::get_if<Vector3>(&value))
+            if (angles->x == 0.0)
+                angles->x = -0.0;
+    }
+
+    // TextSize is an INTEGER on a client: setting 17.7 reads back 17, not 17.7.
+    // Truncated rather than rounded -- 17.7 would round to 18. Measured, RBX_65.
+    if (name == "TextSize")
+        if (const double* number = std::get_if<double>(&value))
+            value = std::trunc(*number);
+    // A BasePart's Color is stored as 8 BITS PER CHANNEL, so it does not read
+    // back what was written: setting 0.3 gives 0.29803922772407532, which is
+    // exactly 76/255. Measured, RBX_64.
+    //
+    // The rule is TRUNCATION, and that single value settles it rather than
+    // leaving a tie: 0.3 is not representable, so the stored float32 is
+    // 0.30000001192092896 and times 255 that is 76.500003 -- just ABOVE the
+    // halfway point. Rounding to nearest would give 77 and read back
+    // 0.30196079611778259. A client gives 76, so it floors.
+    //
+    // This is a BasePart property specifically. A Frame's BackgroundColor3 keeps
+    // full float32 precision in the same capture -- 0.3 reads back as
+    // 0.30000001192092896 -- so the quantisation belongs to the part, not to
+    // Color3 itself, and must not be applied to GUI colours.
+    if (name == "Color" && isA("BasePart"))
+    {
+        if (const Color3* colour = std::get_if<Color3>(&value))
+        {
+            const auto quantise = [](double channel) {
+                const double scaled = static_cast<double>(static_cast<float>(channel)) * 255.0;
+                const double clamped = std::clamp(std::floor(scaled), 0.0, 255.0);
+                // Divided: the one level this is MEASURED at (76) falls where
+                // the two forms agree, so the form is not pinned by anything.
+                // Divided is the safer default per the note on the helpers.
+                return channel8Divided(clamped);
+            };
+            value = Color3{quantise(colour->r), quantise(colour->g), quantise(colour->b)};
+        }
+    }
     // AnchorPoint is CLAMPED to [0, 1] by a client, not merely stored: setting
     // 1.1 reads back 1, not 1.1000000238418579.
     if (name == "AnchorPoint")
@@ -1460,15 +2177,64 @@ void DataModel::createDefaultServices()
         coreGui->setProperty("Version", std::int64_t{10});
     }
 
+    // *** WORKSPACE DEFAULTS, CAPTURED FROM A REAL CLIENT *** (studio-harness/
+    // WORKSPACE1.txt). A sample stopped on workspace.Gravity, which no client
+    // refuses. Values measured rather than written from memory -- Gravity is
+    // the float32 of 196.2 and AirDensity is 0.0012000000569969416, neither of
+    // which I would have typed correctly.
+    //
+    // *** AND THE CAPTURE IS WHY SEVERAL ARE ABSENT. *** The API dump lists
+    // StreamingMinRadius, StreamingTargetRadius, StreamingIntegrityMode,
+    // TouchesUseCollisionGroups, SignalBehavior, ModelStreamingBehavior,
+    // StreamOutBehavior, PhysicsSteppingMethod and FluidForces as Security
+    // "None" -- yet a real client RAISES "not a valid member of Workspace" on
+    // every one of them. Adding them on the dump's word would have answered
+    // where a client refuses, which is a tamper tell. The Security field is
+    // necessary and NOT sufficient; only a capture settles it.
+    if (const std::shared_ptr<Instance> ws = workspace())
+    {
+        ws->setProperty("Gravity", 196.19999694824219);
+        ws->setProperty("FallenPartsDestroyHeight", -500.0);
+        ws->setProperty("FallHeightEnabled", true);
+        ws->setProperty("AirDensity", 0.0012000000569969416);
+        ws->setProperty("AirTurbulenceIntensity", 0.0);
+        ws->setProperty("GlobalWind", Vector3{});
+        ws->setProperty("InsertPoint", Vector3{});
+        ws->setProperty("AllowThirdPartySales", false);
+        ws->setProperty("ClientAnimatorThrottling",
+                        EnumValue{"ClientAnimatorThrottlingMode", "Default", 0});
+        ws->setProperty("Retargeting", EnumValue{"AnimatorRetargetingMode", "Default", 0});
+    }
+    // Terrain is an INSTANCE, not a scalar: a client answers a Terrain object
+    // named "Terrain" parented to Workspace, so it is created rather than
+    // stored as a property value.
+    {
+        std::shared_ptr<Instance> terrain = createInstance("Terrain");
+        terrain->setName("Terrain");
+        std::string terrainError;
+        terrain->setParent(workspace(), terrainError);
+        workspace()->setProperty("Terrain", InstanceRef{terrain});
+    }
     std::shared_ptr<Instance> camera = createInstance("Camera");
     camera->setName("Camera");
     std::string error;
     camera->setParent(workspace(), error);
     workspace()->setProperty("CurrentCamera", InstanceRef{camera});
+    // The CLASS default is Fixed (RBX_68, Instance.new("Camera")), but the camera a
+    // running client puts in CurrentCamera is Custom. That second value is NOT
+    // measured -- it is what this host has always reported and what a client shows
+    // in practice -- so it is set here explicitly rather than left to the default.
+    camera->setProperty("CameraType", EnumValue{"CameraType", "Custom", 5});
 
     std::shared_ptr<Instance> player = createInstance("Player");
     player->setName("LocalPlayer");
     player->setProperty("DisplayName", std::string("LocalPlayer"));
+    // A real logged-in account, not UserId 0 -- protectors send LocalPlayer.UserId
+    // to their license server, and 0 reads as "no player".
+    player->setProperty("UserId", std::int64_t{4484524399});
+    // A client reports CharacterAppearanceId equal to the account's UserId;
+    // it tracks whatever identity this host uses rather than a captured one.
+    player->setProperty("CharacterAppearanceId", std::int64_t{4484524399});
     player->setParent(getService("Players"), error);
     localPlayer_ = player;
     getService("Players")->setProperty("LocalPlayer", InstanceRef{player});
@@ -1653,14 +2419,27 @@ CFrame cframeFromEuler(double xRadians, double yRadians, double zRadians, Vector
 
 CFrame multiply(const CFrame& left, const CFrame& right)
 {
+    // FLOAT32 THROUGHOUT, exactly as transformPoint below and for the same
+    // reason. The ROTATION product was accumulated in double and rounded once at
+    // the boundary, which is one ULP out: (cf * cf2) rotation[0] came back
+    // 0.26405200362205505 against a client's 0.26405203342437744. Rounding after
+    // every multiply and add reproduces the client value exactly.
+    //
+    // Narrowing the stored rotation at the push boundary is necessary but NOT
+    // sufficient: with it narrowed the answer was still the double-accumulated
+    // one, so the accumulation width is a second, independent difference -- the
+    // same pair of causes RBX_62 exposed for the position. Measured, RBX_62.
+    const auto r = [](double v) { return static_cast<double>(static_cast<float>(v)); };
     CFrame result;
     for (int row = 0; row < 3; ++row)
     {
         for (int column = 0; column < 3; ++column)
         {
-            result.rotation[row * 3 + column] = 0.0;
-            for (int inner = 0; inner < 3; ++inner)
-                result.rotation[row * 3 + column] += left.rotation[row * 3 + inner] * right.rotation[inner * 3 + column];
+            double sum = r(left.rotation[row * 3] * right.rotation[column]);
+            for (int inner = 1; inner < 3; ++inner)
+                sum = r(sum + r(left.rotation[row * 3 + inner]
+                                * right.rotation[inner * 3 + column]));
+            result.rotation[row * 3 + column] = sum;
         }
     }
     result.position = transformPoint(left, right.position);
@@ -1678,7 +2457,12 @@ Vector3 transformPoint(const CFrame& frame, const Vector3& point)
     // accumulation width is a second, independent difference.
     const auto r = [](double v) { return static_cast<double>(static_cast<float>(v)); };
     const auto axis = [&r](double base, double a, double x, double b, double y, double c, double z) {
-        return r(r(r(base + r(a * x)) + r(b * y)) + r(c * z));
+        // THE THREE PRODUCTS ARE SUMMED FIRST, and the position added LAST.
+        // Folding the position in at the start -- which is what this did --
+        // agrees on some inputs and not others: cf * cf2 came out right either
+        // way, but PointToWorldSpace answered 6.9634075164794922 against a
+        // client's 6.963407039642334. Measured, RBX_60.
+        return r(r(r(r(a * x) + r(b * y)) + r(c * z)) + base);
     };
     return {
         axis(frame.position.x, frame.rotation[0], point.x, frame.rotation[1], point.y, frame.rotation[2], point.z),

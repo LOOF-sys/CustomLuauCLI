@@ -639,8 +639,192 @@ shares the executor environment and can.
 | `hookfunc(target, hook)` | Hook a function, concealed from the guest. |
 | `restorefunc(target)` | Undo a hook. Always returns `nil`. |
 | `ishooked(f)` / `isdbghooked(f)` | Whether `f` is hooked / was hooked from debugger level. |
+| `getaddress(value)` | `"0x..."` identity for anything reference-shaped, `nil` for a scalar. **Debugger-only** — the guest never sees it. |
 | `secure_call(func, lvl, ...)` | Call `func` with `lvl` frames hidden from the guest. |
 | `lock()` / `unlock()` / `islocked()` | Cooperative turn-taking between debugging threads. |
+
+### Every `xdebug` function, in full
+
+The table above is the index; this is the reference. Fourteen functions, and
+**all fourteen are present under plain `--executor`** — you do not need
+`--debugger` for the table to exist:
+
+```
+connect  disconnect  getaddress  getfenv  hookfunc  isdbghooked  ishooked
+islocked  lock  restorefunc  secure_call  setrequestform  unlock  useragent
+```
+
+Under `--roblox` the table is confined to the debugger environment and the guest
+cannot reach it.
+
+#### `xdebug.connect(kind, callback, ...)` → registration
+
+Registers a handler and returns an opaque registration object whose metatable is
+locked (`__metatable` is `"The metatable is locked"`). The `kind` decides what
+the remaining arguments mean:
+
+| kind | extra arguments | fires on |
+|---|---|---|
+| `"execution"` | `"instruction"` or `"line"` | every instruction, or every line change |
+| `"operation"` | one or more operation names | the named VM operations |
+| `"monitor"` | `"calls"`, `"globals"` or `"error"` | see below |
+
+Argument errors are specific rather than generic, which is worth knowing when
+you are debugging your own setup script:
+
+- `xdebug.connect: unknown kind '<k>'`
+- `xdebug.connect execution: expected 'instruction' or 'line'`
+- `xdebug.connect operation: unknown operation '<name>'; expected one of: ...`
+- `xdebug.connect monitor: expected 'calls', 'globals' or 'error'`
+- `xdebug.connect monitor calls: argument N is not a function`
+- `xdebug.connect monitor calls: debugger-environment functions are disallowed`
+- `xdebug.connect monitor globals: mode must be 'invalid', 'baseglobals' or 'nested'`
+
+That last pair matters: you cannot ask the call monitor to watch a function that
+belongs to the debugger's own environment, because doing so would make the
+debugger observe itself.
+
+#### `xdebug.disconnect(registration)` → boolean
+
+Drops a registration and frees its callback. Returns `true` when the
+registration was found, `false` when it was already gone. Safe to call twice.
+
+#### `xdebug.getfenv()` → table
+
+A live, writable, full-access view of the **guest's** environment — not the
+debugger's. Writes through it are visible to the guest immediately. Iterating it
+(`for key, value in xdebug.getfenv()`) lists the whole environment.
+
+This is how a debugger reaches guest globals without going through the guest's
+own metatables, which may be hooked or locked against it.
+
+#### `xdebug.hookfunc(target, hook)` → function
+
+`hookfunction`, but **concealed**. Every debug query that asks about the
+function answers for the *original*: `getproto`, `getconstant`, `getupvalue`,
+`getlocal` and their plural forms. A guest that hooks-checks its own functions
+sees nothing.
+
+Contrast the guest-visible `hookfunction`, documented in
+[EXECUTOR_API.md](EXECUTOR_API.md#closures-and-hooking) — same mechanism,
+no concealment.
+
+#### `xdebug.restorefunc(target)` → nil
+
+Undoes a hook. **Always returns nil**, so the return value tells a caller
+nothing about whether a hook was present. Ask `ishooked` instead — the silence
+is deliberate.
+
+#### `xdebug.ishooked(f)` → boolean
+
+Whether `f` currently carries a hook.
+
+#### `xdebug.isdbghooked(f)` → boolean
+
+Whether `f` was hooked **from debugger level** specifically, i.e. via
+`xdebug.hookfunc` rather than the guest's `hookfunction`. This is the pair that
+lets a debugger distinguish its own instrumentation from the guest's.
+
+#### `xdebug.secure_call(func, lvl, ...)` → results of `func`
+
+Calls `func` with the `lvl` frames directly below this one **hidden** from the
+guest's own `debug.info` and `traceback` for the duration of the call, then
+revealed again on return.
+
+- Frame 1 is the function that called `secure_call`.
+- `lvl = 2` also hides its caller.
+- `secure_call`'s own `[C]` frame is machinery, so it is invisible too.
+
+The frames are never removed — they are skipped by the stealth walkers. That is
+the same spoof `hookfunction` uses, so it **composes with hooks and cannot
+corrupt the VM**.
+
+It belongs to the debugger API rather than the guest's: a hook created inside a
+debugger callback inherits the debugger environment, so it can reach
+`secure_call` while running stealthed against the guest. The guest never sees
+the function.
+
+#### `xdebug.getaddress(value)` → string?
+
+A **bare uppercase hex string with no `0x` prefix** — `000001A3FAE56140` — for
+anything reference-shaped, and `nil` for a value with no identity.
+
+Verified by running it:
+
+```lua
+xdebug.getaddress({})      --> 000001A3FAE56140
+xdebug.getaddress(print)   --> 000001A3FAB90D30
+xdebug.getaddress("str")   --> 000001A3FAB9AEB0   -- strings ARE reference-shaped
+xdebug.getaddress(42)      --> nil
+```
+
+Note the third line. Luau interns strings as collectable objects, so a string
+has an address here; only numbers, booleans and nil come back `nil`. If you are
+filtering on "is this a reference", strings will surprise you.
+
+The point is **identity across time**: two tables sampled at different moments
+cannot otherwise be told apart without comparing contents, which is guesswork.
+The format matches the addresses the capture artefacts write — `samples.jsonl`,
+`frames-N.json`, `heap.jsonl` — so a value seen from Lua joins directly against
+them.
+
+**Debugger-only, and deliberately so.** This used to be three guest-visible
+entry points — `debug.addressof`, `debug.getaddress` and a bare global
+`getaddress` — none of which Roblox has, so each was a surface a script could
+fingerprint the emulator by. See
+[SAMPLING.md](SAMPLING.md) for the artefacts it joins against.
+
+#### `xdebug.lock()` / `xdebug.unlock()` / `xdebug.islocked()`
+
+Cooperative turn-taking between debugging threads. Debugger sessions are per
+thread and every thread here is a coroutine on one OS thread, so this **orders
+turns between them rather than guarding memory** from concurrent access. There
+is no data race to prevent; there is an interleaving to control.
+
+`lock()` and `unlock()` both return `true`.
+
+**`islocked()` does not report your own lock.** Measured on a single thread:
+
+```lua
+xdebug.islocked()   --> false
+xdebug.lock()       --> true
+xdebug.islocked()   --> false     -- still false, from the thread holding it
+xdebug.unlock()     --> true
+```
+
+It answers "is another thread holding this", which is the question that is
+useful when you are deciding whether to yield. Do not use it to check whether
+you already hold the lock — it will always say no.
+
+#### `xdebug.useragent([mode])` → string
+
+Reads, or with `"studio"` / `"player"` sets, the product token the emulator
+sends on outgoing HTTP.
+
+**It returns the full user-agent string, not the mode name** — this differs from
+`setrequestform`, which returns the mode:
+
+```lua
+xdebug.useragent()
+--> Roblox/WinInet RobloxApp/0.735.0.7351131 (GlobalDist; RobloxDirectDownload)
+xdebug.setrequestform()
+--> executor
+```
+
+Raises `xdebug.useragent expects "studio" or "player", got "<x>"` on anything
+else.
+
+#### `xdebug.setrequestform([form])` → string
+
+Reads, or with `"roblox"` / `"executor"` sets, the overall shape of every
+outgoing request. Returns the form in effect.
+
+Raises `xdebug.setrequestform expects "roblox" or "executor", got "<x>"`.
+
+Both of these change what a guest sees when it fingerprints the request it just
+made. See [EXECUTOR_API.md](EXECUTOR_API.md#http) for how `request` behaves
+without `--online` — note that it does **not** fail, it returns a synthetic
+success carrying `"offline":true`.
 
 ## The `debug` library additions
 
@@ -650,17 +834,34 @@ These work anywhere in the program, not only inside a callback.
 | Call | Result |
 |---|---|
 | `debug.getlocal(level or function, index)` | `name, value` of a named local, Lua 5.1 style. `nil` when there is no such local. |
-| `debug.getlocals(level or function)` | Every local of a frame, as a plain table of the values plus `n`. Each is also keyed by its name. |
+| `debug.getlocals(level or function)` | Every local of a frame, as a plain array of the values plus `n`, **also** keyed by name. On shadowing the array keeps every binding and the name keys keep the last — see below. |
 | `debug.setlocal(level or function, index, value)` | Write a named local. Returns the name written, or `nil` when there is no such local. |
 | `debug.gethook()` | `hook, mask, count`. |
 | `debug.sethook(hook, mask, count)` | Install a hook. No arguments clears it. |
 | `debug.getregistry()` | The Luau registry table. |
-| `debug.addressof(value)` | `"0x..."` identity for anything reference-shaped, `nil` for a scalar. Aliased as `debug.getaddress` and the global `getaddress`. |
 | `debug.setproto(func, index, replacement)` | Replace a child prototype. **`--unsafe` only.** |
 
-These sit alongside the pre-existing `debug.getstack`, `debug.setstack`,
-`debug.getupvalue(s)`, `debug.setupvalue`, `debug.getconstant(s)`,
-`debug.setconstant`, `debug.getproto(s)`, `debug.getinfo`, and `debug.traceback`.
+The rest of the twenty, so this list is complete rather than partial:
+
+| Call | Result |
+|---|---|
+| `debug.getstack(level [, index])` | **Raw register slots**, not named locals. Answers where `getlocal` returns nil because the compiler kept no name. |
+| `debug.setstack(level, index, value)` | Write a raw register slot. |
+| `debug.getupvalue(f, i)` | The upvalue **value directly** — not `name, value`. |
+| `debug.getupvalues(f)` | All upvalues. |
+| `debug.setupvalue(f, i, value)` | Write one. |
+| `debug.getconstant(f, i)` / `debug.getconstants(f)` | The prototype's constant table. |
+| `debug.setconstant(f, i, value)` | Rewrite a constant. |
+| `debug.getproto(f, i)` / `debug.getprotos(f)` | Child prototypes. |
+| `debug.getinfo(f \| level [, what])` / `debug.info(...)` | Roblox-shaped info; `info` is the variadic form. |
+| `debug.traceback([msg [, level]])` | Rebuilt frame by frame, **skipping machinery**, so the text matches an unhooked stack. |
+
+`debug.getupvalue` returning the value directly rather than a `name, value` pair
+is the one that catches people out — it follows the executor convention, not the
+Lua 5.1 one that `getlocal` follows.
+
+Fidelity tags for all of these, and for the other 104 executor globals, are in
+[EXECUTOR_API.md](EXECUTOR_API.md#the-debug-library-additions).
 
 ### `getlocal` and `getlocals`
 
@@ -672,9 +873,11 @@ so level 1 is the function that called it.
 local function inspect()
     local alpha, beta = 11, "two"
     print(debug.getlocal(1, 1))     --> alpha  11
-    for _, l in debug.getlocals(1) do
-        print(l.index, l.name, l.value)
+    local locals = debug.getlocals(1)
+    for index = 1, locals.n do
+        print(index, locals[index])  --> 1  11   /   2  two
     end
+    print(locals.alpha, locals.beta) --> 11  two
 end
 ```
 

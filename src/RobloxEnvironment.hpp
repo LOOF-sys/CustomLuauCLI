@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RobloxModel.hpp"
+#include "RobloxScheduler.hpp"
 
 #include <filesystem>
 #include <functional>
@@ -91,6 +92,9 @@ public:
     // Threads still parked when the host stops, e.g. a script waiting on an
     // event that cannot arrive offline.
     [[nodiscard]] std::size_t suspendedThreadCount() const;
+    // The same threads, with WHY each is still queued -- what keeps a run alive
+    // after the script itself has returned. See Scheduler::PendingThread.
+    [[nodiscard]] std::vector<Scheduler::PendingThread> pendingThreads() const;
 
     // The running script's own thread, so an error raised after it resumed
     // inside the scheduler still fails the run.

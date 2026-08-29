@@ -80,7 +80,7 @@ exists to make cheap, and an address is enough to correlate:
 | anything reference-shaped | `{"o":"0x...","tt":<type tag>}` |
 
 The `0x...` form matches the addresses every other capture artefact writes —
-`frames-N.json`, `heap.jsonl` — and matches `debug.addressof`, so a value seen
+`frames-N.json`, `heap.jsonl` — and matches `xdebug.getaddress`, so a value seen
 from Lua joins directly against a sample.
 
 ## `pc` is the executing instruction
@@ -125,21 +125,24 @@ boundaries and the measured cost.
 
 ## Object identity from Lua
 
-`debug.addressof(value)` returns the same `0x...` form for anything
+`xdebug.getaddress(value)` returns the same `0x...` form for anything
 reference-shaped, and `nil` for a plain scalar:
 
 ```lua
 local t = {}
-debug.addressof(t) == debug.addressof(t)   --> true
-debug.addressof(t) == debug.addressof({})  --> false
-debug.addressof(5)                         --> nil
+xdebug.getaddress(t) == xdebug.getaddress(t)   --> true
+xdebug.getaddress(t) == xdebug.getaddress({})  --> false
+xdebug.getaddress(5)                          --> nil
 ```
 
 Without it, two tables observed at different moments cannot be told apart except
 by comparing contents, which is guesswork. With it, a table seen from a Lua probe
 joins against the `{"o":...}` entries in `samples.jsonl` directly.
 
-`debug.getaddress` and the bare global `getaddress` are aliases.
+It is **debugger-only**: it lives on `xdebug` and is registered only when a
+debugger is attached, so a guest script cannot see it. The earlier spellings
+`debug.addressof`, `debug.getaddress` and the bare global `getaddress` are gone --
+Roblox has none of them, so each was a surface a script could fingerprint.
 
 ## Reading a frame in one call
 

@@ -5,3 +5,9 @@
 /disassembly.txt
 /symbolization.txt
 /control-flow.txt
+
+# a ~2.5 MB Roblox API dump the surface probe caches so its fixture
+# can be regenerated deterministically -- useful locally, not worth tracking
+/tools/API-Dump.cached.json
+# python bytecode from the tools/ scripts
+__pycache__/

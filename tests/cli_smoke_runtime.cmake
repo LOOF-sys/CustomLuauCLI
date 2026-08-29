@@ -2,6 +2,22 @@ if(NOT DEFINED EXECUTABLE OR NOT DEFINED SOURCE OR NOT DEFINED WORK_DIR)
     message(FATAL_ERROR "EXECUTABLE, SOURCE, and WORK_DIR are required")
 endif()
 
+
+# A missing fixture otherwise fails with NO output at all -- ctest reports the test
+# red and prints four blank lines, which is indistinguishable from a real
+# regression. These files are referenced by CMakeLists.txt; if any are untracked
+# and a clean checkout drops them, this message is what tells you so.
+foreach(_required SOURCE )
+    if(DEFINED ${_required} AND NOT EXISTS "${${_required}}")
+        message(FATAL_ERROR
+            "${_required} does not exist:
+  ${${_required}}
+"
+            "This test's fixture is missing. If this is a fresh checkout, the file "
+            "is referenced by CMakeLists.txt but may not be tracked by git.")
+    endif()
+endforeach()
+
 # The smoke script gates its own sections on what the mode installs, so the same
 # file is a valid run for all three. Executor mode is the widest of them.
 if(NOT DEFINED MODE)

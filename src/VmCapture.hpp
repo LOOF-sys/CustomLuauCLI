@@ -53,6 +53,20 @@ void vmCaptureNoteEnvironmentError(lua_State* state, const char* message);
 // Cheap guard so the raise path formats nothing when --envdump is off.
 [[nodiscard]] bool vmCaptureWantsEnvironmentErrors();
 
+// Path2D query substitution. Build the key with vmCapturePath2DKey -- the
+// argument is keyed on its BIT PATTERN so the map file can be written in plain
+// decimal and still match exactly. Returns nullptr when nothing is loaded or
+// the query is not in the table.
+[[nodiscard]] std::string vmCapturePath2DKey(
+    std::string_view method, const double* argument);
+[[nodiscard]] const std::vector<double>* vmCapturePath2DSubstitution(
+    const std::string& key);
+[[nodiscard]] bool vmCaptureHasPath2DSubstitutions();
+// Writes a used/unused summary for the substitution map to stderr. An entry
+// that never matched usually means the guest asks a different argument or
+// builds a different curve -- which a load count cannot detect.
+void vmCaptureReportPath2DSubstitutions();
+
 // --spoof-lines rewrites a prototype's line table in place, so the real lines
 // are gone from the VM once it has run. These recover what was there before,
 // for the one caller that must not be lied to: the debugger. `proto` is a
@@ -71,7 +85,7 @@ struct CaptureConfig
     {
         return chunks || strings || heap || dumpValues || frames || errors ||
             stackProfileMs > 0 ||
-            !substitutionMap.empty() || !preludePath.empty() ||
+            !substitutionMap.empty() || !path2dSubstitute.empty() || !preludePath.empty() ||
             !epiloguePath.empty() || !inputs.empty() || watch || spoofLine > 0 || spoofSource ||
             sampleInterval > 0 || envLog || envLogGlobals || envLogAllGlobals || envLogTables ||
             traceUpvalue >= 0 ||
@@ -87,6 +101,11 @@ struct CaptureConfig
     bool strings = false;
     // Walk the GC heap and write every live table.
     bool heap = false;
+    // Also log the guest calling ITS OWN Lua closures. Off by default: env
+    // logging exists to show what a script does to its HOST, and a purity
+    // analysis needs the opposite -- the guest-to-guest calls are exactly the
+    // ones it folds, and they are invisible without this.
+    bool envLogGuestCalls = false;
     // Record every error raised inside a protected call.
     bool errors = false;
     // Expose __cap_dump / __cap_note / __cap_strings to the script.
@@ -96,6 +115,18 @@ struct CaptureConfig
     // compiled from the replacement instead, which is how an offline
     // instrumentation pass gets its rewritten VM back into the run.
     std::filesystem::path substitutionMap;
+    // Path2D query -> captured return value. A matching query answers the
+    // recorded value instead of computing one.
+    //
+    // This exists because a Luraph v15 sample cannot be instrumented from Lua:
+    // the runtime checks that Instance.new is the original C function, via
+    // debug.info, and a Lua wrapper cannot fake "[C]", line -1 or the name. So
+    // substituting a query result has to happen in the host or not at all.
+    //
+    // The point is to answer one question -- if the arc-length family returns a
+    // client's values, does the sample get further? -- without having to solve
+    // the arc-length parameter map first.
+    std::filesystem::path path2dSubstitute;
     // Lua source executed in the script's environment before the script.
     std::filesystem::path preludePath;
     // Lua source executed on the same thread once the script has
@@ -198,6 +229,30 @@ struct CaptureConfig
     // Sweep this often during the run as well as at the end, so a constant
     // that is decoded, used and dropped is still seen.
     std::uint64_t stringSweepInterrupts = 2000000;
+    // Cap on the hex payload written per buffer in heap.jsonl, in BYTES of the
+    // buffer (the hex is twice this). Zero means unlimited, which is the default
+    // because the whole point of dumping buffers is to catch a sample's decrypted
+    // stage and truncating it defeats that.
+    //
+    // The flag exists because hex DOUBLES the size and a protected sample holds
+    // several large buffers at once -- a 16 MiB buffer alone writes 32 MiB. When a
+    // buffer is clipped the record still carries its true "len" plus a "clipped"
+    // field, so truncation is never silent.
+    std::uint64_t bufferLimit = 0;
+    // Sweep live BUFFERS this often, in interrupts. Zero is off, which is the
+    // default because it costs a GC walk each time.
+    //
+    // WHY THIS EXISTS. --capture-heap dumps at the END of the run, so a buffer that
+    // is decrypted, used and DROPPED is collected before anyone sees it. Measured:
+    // a 16-byte buffer taken out of scope and followed by enough allocation to
+    // trigger a collection does not appear in heap.jsonl at all, while a buffer
+    // held in an upvalue does. Luraph decrypts stages progressively and drops the
+    // earlier ones, so the end-of-run snapshot is exactly the wrong moment.
+    //
+    // This is the same problem the string sweep already solves -- see
+    // stringSweepInterrupts, "so a constant that is decoded, used and dropped is
+    // still seen". Buffers now get the same treatment, into buffers.jsonl.
+    std::uint64_t bufferSweepInterrupts = 0;
 };
 
 class VmCapture
@@ -227,6 +282,13 @@ public:
     // prototype nested in it) so all of it reports `spoofLine`.
     void applyLineSpoof(lua_State* state, int index);
 
+    // True once --run-seconds has elapsed. Read from the SCHEDULER's drain loop
+    // as well as from the interrupt, because the interrupt-side check is gated on
+    // (interrupts & 0xffff) == 0 and a script that spends its time in task.wait
+    // executes almost no Lua -- it can take minutes to accumulate 65,536
+    // interrupts, so --run-seconds appeared not to work there at all.
+    [[nodiscard]] bool deadlineExpired() const noexcept;
+
     // Deadline / budget bookkeeping, driven from the interrupt callback.
     void startRun();
     // Returns a non-null reason when the run should be stopped.
@@ -235,6 +297,8 @@ public:
     [[nodiscard]] const char* stop(lua_State* state, const char* reason);
 
     void sweepStrings(lua_State* state);
+    void sweepBuffers(lua_State* state);
+    void reportBufferSweeps();
     void sampleStack(lua_State* state);
     void onProtectedError(lua_State* state);
     void watchFrame(struct CallInfo* ci, struct Closure* cl);
@@ -242,6 +306,25 @@ public:
     void dumpHeap(lua_State* state);
     void writeProfile(lua_State* state);
     void dumpFrames(lua_State* state, std::string_view reason);
+
+    // A coroutine the task scheduler is still holding when a run ends. Passed in
+    // by the host rather than read from here: the capture deliberately knows
+    // nothing about the Roblox scheduler, so the caller flattens it to this.
+    struct PendingThreadInfo
+    {
+        lua_State* thread = nullptr;
+        // "timer", "signal" or "deferred".
+        const char* reason = "";
+        double resumeAt = 0.0;
+        double waitStarted = 0.0;
+        std::string signalKey;
+    };
+    // As dumpFrames, plus the live frames of every still-parked coroutine. On a
+    // deadline stop the main thread has usually RETURNED and has no frames at
+    // all, so without these the dump is empty for exactly the runs that stopped
+    // making progress -- the ones worth dumping. See "pending" in the output.
+    void dumpFramesWithPending(lua_State* state, std::string_view reason,
+                               const std::vector<PendingThreadInfo>& pending);
     // One compact record appended to samples.jsonl; see sampleInterval.
     void sample(lua_State* state);
     // Decode the instruction about to run; log it when it calls a C function,
@@ -268,8 +351,18 @@ public:
     void configureEnvLog(int channel, bool enabled, std::uint64_t max, bool brk,
                          bool toFile);
     // False when the hook is already in place, so it is not wrapped twice.
+    // `identity` is the table's address, logged as `@0x...`. The purity
+    // analysis that consumes this log has to tell one table from another:
+    // its rule is "refuse to fold a call that read a table which is ever
+    // written", and a NAME cannot answer that -- two different tables
+    // both reached as `x.field` are indistinguishable by name. Null when
+    // the caller has only a name (an import read).
+    // Name -> table, for import reads that carry no pointer of their own.
+    [[nodiscard]] const void* environmentTableByName(const char* name,
+                                                     std::size_t len) const;
     void noteEnvironmentTableAccess(lua_State* state, const char* owner,
-                                    const char* key, std::size_t len);
+                                    const char* key, std::size_t len,
+                                    const void* identity = nullptr);
     void noteEnvironmentGlobalMiss(lua_State* state, const char* name, std::size_t len);
     void noteEnvironmentGlobalHit(lua_State* state, const char* name, std::size_t len);
     // Decoded straight from the instruction stream; nothing is installed in
@@ -279,7 +372,12 @@ public:
     void drainEnvLines(bool all);
 
     // The site is rendered by the caller: this header stays free of VM types.
-    void noteEnvironmentWrite(lua_State* state, const std::string& site, const std::string& target);
+    // `identity` is the written table's address, logged as `@0x...`. The
+    // table-state rule needs the SET OF TABLES EVER WRITTEN to decide
+    // whether a call that read one can be folded; a name cannot answer that.
+    void noteEnvironmentWrite(lua_State* state, const std::string& site,
+                              const std::string& target,
+                              const void* identity = nullptr);
     void noteEnvironmentMemberRead(lua_State* state, void* table, const char* key, std::size_t len);
     void noteEnvironmentImportRead(lua_State* state, const char* owner, std::size_t ownerLen,
                                    const char* key, std::size_t len);

@@ -79,6 +79,8 @@ struct InstanceRef
     std::weak_ptr<Instance> value;
 };
 
+struct RecordValue;
+
 using Value = std::variant<
     std::monostate,
     bool,
@@ -94,8 +96,29 @@ using Value = std::variant<
     NumberRange,
     Rect,
     EnumValue,
-    InstanceRef
+    InstanceRef,
+    std::shared_ptr<const RecordValue>
 >;
+
+// A record datatype -- PhysicalProperties, NumberSequence, Font and the rest of
+// the types the environment models as records -- stored on an instance property.
+//
+// Held behind a shared_ptr because a record's fields are themselves Values, which
+// makes the variant recursive. A record is immutable once built, so sharing one
+// between copies is safe and copying a property stays a pointer copy.
+//
+// `children` carries the keypoint arrays NumberSequence and ColorSequence hold:
+// those keypoints are themselves records rather than Values, so they cannot live
+// in `fields`. This mirrors RecordBox in the environment exactly, which is what
+// lets a record survive a round trip through a property unchanged.
+struct RecordValue
+{
+    std::string typeName;
+    std::vector<std::pair<std::string, Value>> fields;
+    std::vector<Value> positional;
+    std::string childTypeName;
+    std::vector<std::vector<std::pair<std::string, Value>>> children;
+};
 
 enum class ModelEventType
 {

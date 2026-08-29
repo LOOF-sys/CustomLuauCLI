@@ -53,6 +53,7 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"AnimationNodePhaseSync", {{"Synced", 0}, {"Unsynced", 1}}},
         {"AnimationNodePlayMode", {{"Loop", 0}, {"PingPong", 1}, {"OnceAndHold", 2}, {"OnceAndReset", 3}}},
         {"AnimationNodeTransitionType", {{"CrossFade", 0}, {"InertialBlend", 1}, {"DeadBlend", 2}}},
+        {"AnimationNodeTransitionWhen", {{"Finished", 0}, {"BeforeFinished", 1}}},
         {"AnimationNodeType", {{"InvalidNode", 0}, {"AddNode", 1}, {"OverNode", 2}, {"Blend1DNode", 3}, {"Blend2DNode", 4}, {"ClipNode", 5}, {"GraphOutput", 6}, {"MaskNode", 7}, {"PrioritySelectNode", 8}, {"RandomSequenceNode", 9}, {"SelectNode", 10}, {"SequenceNode", 11}, {"SpeedNode", 12}, {"SubtractNode", 13}}},
         {"AnimationNodeWaitFor", {{"Finished", 0}, {"Trigger", 1}}},
         {"AnimationPriority", {{"Idle", 0}, {"Movement", 1}, {"Action", 2}, {"Action2", 3}, {"Action3", 4}, {"Action4", 5}, {"Core", 1000}}},
@@ -150,7 +151,10 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"ClientAnimatorThrottlingMode", {{"Default", 0}, {"Disabled", 1}, {"Enabled", 2}}},
         {"CloseReason", {{"Unknown", 0}, {"RobloxMaintenance", 1}, {"DeveloperShutdown", 2}, {"DeveloperUpdate", 3}, {"ServerEmpty", 4}, {"OutOfMemory", 5}, {"Moderation", 6}}},
         {"CollaboratorStatus", {{"None", 0}, {"Editing3D", 1}, {"Scripting", 2}, {"PrivateScripting", 3}}},
-        {"CollisionFidelity", {{"Default", 0}, {"Hull", 1}, {"Box", 2}, {"PreciseConvexDecomposition", 3}, {"Scalable", 4}}},
+        // RENAMED UPSTREAM: value 4 was "Scalable" and is now "Tunable". The old
+        // name is NOT kept as an alias -- the API dump exposes one name per value
+        // and carrying both would let a guest see a member a client does not.
+        {"CollisionFidelity", {{"Default", 0}, {"Hull", 1}, {"Box", 2}, {"PreciseConvexDecomposition", 3}, {"Tunable", 4}}},
         {"CommandPermission", {{"Plugin", 0}, {"LocalUser", 1}}},
         {"CompileTarget", {{"Client", 0}, {"CoreScript", 1}, {"Studio", 2}, {"CoreScriptRaw", 3}}},
         {"CompletionAcceptanceBehavior", {{"Insert", 0}, {"Replace", 1}, {"ReplaceOnEnterInsertOnTab", 2}, {"InsertOnEnterReplaceOnTab", 3}}},
@@ -262,7 +266,7 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"GamepadType", {{"Unknown", 0}, {"PS4", 1}, {"PS5", 2}, {"XboxOne", 3}}},
         {"GearGenreSetting", {{"AllGenres", 0}, {"MatchingGenreOnly", 1}}},
         {"GearType", {{"MeleeWeapons", 0}, {"RangedWeapons", 1}, {"Explosives", 2}, {"PowerUps", 3}, {"NavigationEnhancers", 4}, {"MusicalInstruments", 5}, {"SocialItems", 6}, {"BuildingTools", 7}, {"Transport", 8}}},
-        {"GenerateMomentTextResult", {{"Success", 0}, {"Pending", 1}, {"Failed", 2}}},
+        {"GenerateMomentTextResult", {{"Success", 0}, {"Pending", 1}, {"Failed", 2}, {"Filtered", 3}}},
         {"Genre", {{"All", 0}, {"TownAndCity", 1}, {"Fantasy", 2}, {"SciFi", 3}, {"Ninja", 4}, {"Scary", 5}, {"Pirate", 6}, {"Adventure", 7}, {"Sports", 8}, {"Funny", 9}, {"WildWest", 10}, {"War", 11}, {"SkatePark", 12}, {"Tutorial", 13}}},
         {"GradientTileMode", {{"Clamp", 0}, {"Repeat", 1}, {"Mirror", 2}}},
         {"GradientType", {{"Linear", 0}, {"Radial", 1}, {"Conical", 2}}},

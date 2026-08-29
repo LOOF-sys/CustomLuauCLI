@@ -26,6 +26,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <cerrno>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -108,6 +109,33 @@ template<typename... Args>
 //
 // A MISSING argument and an explicit nil are different messages, which is why
 // callers test the stack height rather than the type for the missing case.
+// *** A DIFFERENT SENTENCE, AND A DIFFERENT ARGUMENT NUMBER. *** Several
+// datatype constructors do not use the luaL_ wording at all. Measured on eight
+// of them, RBX_121, called with NO arguments:
+//
+//     CFrame.Angles / fromEulerAnglesXYZ / fromEulerAnglesYXZ /
+//         fromOrientation                 "Argument 3 missing or nil"
+//     CFrame.fromAxisAngle                "Argument 2 missing or nil"
+//     Vector3.fromAxis / fromNormalId,
+//         BrickColor.palette              "Argument 1 missing or nil"
+//
+// *** The number is the ARITY, not the first missing slot. *** With nothing
+// passed, the first offender is argument 1, and a client still says 3 -- so it
+// reports the last REQUIRED argument. This scans backwards, which reproduces
+// every measured row and degrades sensibly on the partly-filled calls that
+// nothing has measured.
+[[noreturn]] void raiseArgumentMissingOrNil(lua_State* state, int index)
+{
+    raiseBareLuaError(state, "Argument " + std::to_string(index) + " missing or nil");
+}
+
+void requireArguments(lua_State* state, int lastRequired)
+{
+    for (int index = lastRequired; index >= 1; --index)
+        if (lua_isnoneornil(state, index))
+            raiseArgumentMissingOrNil(state, index);
+}
+
 [[noreturn]] void raiseEnumLookupArgError(lua_State* state, bool missing, int argument,
                                           const char* function, const char* expected)
 {
@@ -585,12 +613,19 @@ T* pushBox(lua_State* state, const char* metatable, Args&&... args)
 // Every datatype modelled as a record. Each gets its own metatable so that
 // `typeof` reports the datatype name and two records of different types never
 // compare equal.
-constexpr std::array<const char*, 22> kRecordTypeNames = {
+constexpr std::array<const char*, 28> kRecordTypeNames = {
     "Ray", "TweenInfo", "NumberSequence", "NumberSequenceKeypoint", "ColorSequence",
     "ColorSequenceKeypoint", "PhysicalProperties", "Region3", "Region3int16", "Axes",
     "Faces", "DateTime", "Font", "PathWaypoint", "Path2DControlPoint", "BrickColor",
     "FloatCurveKey", "RaycastResult",
     "Vector2int16", "Vector3int16", "OverlapParams", "RaycastParams",
+    // *** SIX DATATYPE TABLES A CLIENT HAS AND THIS HOST DID NOT. *** Measured
+    // as `table` on a client, RBX_123; only the TYPE is captured, so they get
+    // the ordinary record treatment and their CONTENTS are unverified.
+    // DockWidgetPluginGuiInfo is plugin-only, but a LocalScript still sees the
+    // table, so it is present here for the same reason as the rest.
+    "CatalogSearchParams", "Content", "DockWidgetPluginGuiInfo",
+    "RotationCurveKey", "SecurityCapabilities", "SharedTable",
 };
 
 // Roblox's int16 vector components wrap rather than saturate or raise:
@@ -636,7 +671,71 @@ RecordBox* testRecordBox(lua_State* state, int index)
 // Roblox renders datatype components with %g -- six significant digits, no
 // trailing zeros. std::to_string is %f, which turned Vector3.new(1, 2, 3) into
 // "1.000000, 2.000000, 3.000000".
+// NINE significant digits, and the value is printed AS STORED -- not narrowed.
+//
+// It was "%g", six digits, which is wrong on every value that needs more:
+//
+//     GetBoundingRect   a client  -13.0648785, -5.27312899, 88.5, 111.203522
+//                       six-digit -13.0649, -5.27313, 88.5, 111.204
+//     empty bounds      a client  -3.40282347e+38     six-digit -3.40282e+38
+//
+// *** ONE FORMATTER COVERS EVERY MEASURED ROW, 12 of 12. *** The apparent split
+// -- PhysicalProperties showing "1.10000002" where NumberSequence shows "0.1" --
+// is a STORAGE width difference, not a formatting one. PhysicalProperties holds
+// float32s, so nine digits of f32(1.1) is 1.10000002; a NumberSequence keypoint
+// holds the double 0.1, and nine digits of that is 0.1.
+//
+// So do NOT narrow here. Narrowing to float32 first would print a sequence
+// keypoint as "0.100000001" and break the four sequence rows that pass.
+// Measured, RBX_116 and RBX_18.
 std::string formatComponent(double value)
+{
+    char buffer[64];
+    const int written = std::snprintf(buffer, sizeof(buffer), "%.9g", value);
+    return written > 0 ? std::string(buffer, static_cast<std::size_t>(written)) : std::string();
+}
+
+// *** NOT ONE FORMATTER AFTER ALL. *** The note above says a single %.9g covers
+// every measured row, and on the twelve rows it was checked against it does. A
+// wider capture (studio-harness/NUMFMT1.txt, a real client) shows the surface is
+// split FOUR ways, and the split matters because a v14.8 sample DIGESTS these
+// strings -- a wrong character is a wrong key, exactly like the Path2D floats.
+//
+//     Vector2, UDim, UDim2, CFrame, Rect   %.9g          (unchanged)
+//     Color3, NumberRange                  %g, 6 digits
+//     Vector3                              Luau's own NUMBER formatting
+//
+// Vector3 is the odd one: a client prints its components the way tostring(number)
+// does, not the way the other datatypes do.
+//     client   tostring(Vector3.new(1/3,0,0))  0.3333333432674408, 0, 0
+//     %.9g                                     0.333333343, 0, 0
+// and for 1e10 it prints 10000000000 where %g would give 1e+10.
+//
+// The rule is the shortest %.Ng, N from 14 to 17, that ROUND-TRIPS -- which is
+// what Luau's tostring does. Checked against every row in the capture: 1e10 needs
+// 14, f32(1/3) needs 16, f32(1e16) needs 17.
+std::string formatLuauNumber(double value)
+{
+    if (std::isnan(value))
+        return "nan";           // a client prints "nan" for -nan too, not "-nan(ind)"
+    if (std::isinf(value))
+        return value < 0.0 ? "-inf" : "inf";
+    char buffer[64];
+    for (int precision = 14; precision <= 17; ++precision)
+    {
+        const int written = std::snprintf(buffer, sizeof(buffer), "%.*g", precision, value);
+        if (written <= 0)
+            break;
+        const std::string text(buffer, static_cast<std::size_t>(written));
+        if (std::strtod(text.c_str(), nullptr) == value)
+            return text;
+    }
+    const int written = std::snprintf(buffer, sizeof(buffer), "%.17g", value);
+    return written > 0 ? std::string(buffer, static_cast<std::size_t>(written)) : std::string();
+}
+
+// Six significant digits, for the two datatypes a client prints that way.
+std::string formatShortComponent(double value)
 {
     char buffer[64];
     const int written = std::snprintf(buffer, sizeof(buffer), "%g", value);
@@ -668,8 +767,12 @@ std::string robloxValueToString(const Value& value)
         else if constexpr (std::is_same_v<T, double>) return formatComponent(item);
         else if constexpr (std::is_same_v<T, std::string>) return item;
         else if constexpr (std::is_same_v<T, Vector2>) return join({item.x, item.y});
-        else if constexpr (std::is_same_v<T, Vector3>) return join({item.x, item.y, item.z});
-        else if constexpr (std::is_same_v<T, Color3>) return join({item.r, item.g, item.b});
+        else if constexpr (std::is_same_v<T, Vector3>)
+            return formatLuauNumber(item.x) + ", " + formatLuauNumber(item.y) + ", "
+                 + formatLuauNumber(item.z);
+        else if constexpr (std::is_same_v<T, Color3>)
+            return formatShortComponent(item.r) + ", " + formatShortComponent(item.g)
+                 + ", " + formatShortComponent(item.b);
         else if constexpr (std::is_same_v<T, UDim>) return join({item.scale, static_cast<double>(item.offset)});
         else if constexpr (std::is_same_v<T, UDim2>)
             return "{" + join({item.x.scale, static_cast<double>(item.x.offset)}) + "}, {" +
@@ -684,7 +787,9 @@ std::string robloxValueToString(const Value& value)
             return text;
         }
         else if constexpr (std::is_same_v<T, NumberRange>)
-            return formatComponent(item.minimum) + " " + formatComponent(item.maximum);
+            // Trailing space, like the sequence forms: measured "5 10 ", not "5 10".
+            return formatShortComponent(item.minimum) + " "
+                 + formatShortComponent(item.maximum) + " ";
         else if constexpr (std::is_same_v<T, Rect>)
             return join({item.minimum.x, item.minimum.y, item.maximum.x, item.maximum.y});
         else if constexpr (std::is_same_v<T, EnumValue>) return "Enum." + item.enumName + "." + item.itemName;
@@ -1243,6 +1348,11 @@ public:
             {
                 ++at_;
                 skipSpace();
+                // A TRAILING comma leaves nothing to parse. A client reports the
+                // combinator message there, not the filter one. Measured, RBX_20.
+                if (at_ >= text_.size())
+                    throw SelectorParseError{
+                        "Expected at least one combinator or a filter"};
                 continue;
             }
             break;
@@ -1341,7 +1451,13 @@ private:
             const char c = text_[at_];
             if (c == ',' || c == '>' || c == ' ' || c == '\t')
                 break;
-            if (c == '~' || c == '+' || c == '*')
+            // '*' TERMINATES the filter list rather than being a trailing-character
+            // error. A bare "*" then falls through to "Expected at least one
+            // filter", which is what a client says; "Part*" still reports the
+            // trailing character from parse(). Measured, RBX_20.
+            if (c == '*')
+                break;
+            if (c == '~' || c == '+')
                 throw SelectorParseError{"Unexpected trailing character: '"
                     + std::string(1, c) + "'"};
             filters.push_back(parseFilter());
@@ -1360,6 +1476,10 @@ private:
             ++at_;
             filter.kind = SelectorFilter::Kind::Name;
             filter.text = parseIdentifier();
+            // A bare "#" is an error on a client, not a name filter matching
+            // everything. Measured, RBX_20.
+            if (filter.text.empty())
+                throw SelectorParseError{"Expected identifier for a name"};
             return filter;
         }
         if (c == '.')
@@ -1367,6 +1487,8 @@ private:
             ++at_;
             filter.kind = SelectorFilter::Kind::Tag;
             filter.text = parseIdentifier();
+            if (filter.text.empty())
+                throw SelectorParseError{"Expected identifier for a tag name"};
             return filter;
         }
         if (c == '[')
@@ -1414,14 +1536,27 @@ private:
         if (c == ':')
         {
             ++at_;
-            const std::string name = parseIdentifier();
+            // A SECOND colon is a pseudo-INSTANCE selector, which a client rejects
+            // with its own message rather than reporting an empty pseudo-class.
+            // Measured, RBX_20.
+            if (at_ < text_.size() && text_[at_] == ':')
+                throw SelectorParseError{"Pseudo-instance selectors are not allowed"};
+            // Pseudo-class names are HYPHENATED -- first-child, nth-child. The plain
+            // identifier reader stops at the hyphen, so ":first-child" was reported
+            // as pseudo-class 'first'. Measured, RBX_20.
+            const std::size_t nameStart = at_;
+            while (at_ < text_.size() && (identifierChar(text_[at_]) || text_[at_] == '-'))
+                ++at_;
+            const std::string name(text_.substr(nameStart, at_ - nameStart));
+            if (name.empty())
+                throw SelectorParseError{"Expected identifier for a pseudo-class name"};
             if (name != "not" && name != "has")
                 throw SelectorParseError{"Pseudo-class '" + name
                     + "' filter is not supported"};
             filter.kind = name == "not" ? SelectorFilter::Kind::Not
                                         : SelectorFilter::Kind::Has;
             if (at_ >= text_.size() || text_[at_] != '(')
-                throw SelectorParseError{"Expected at least one filter"};
+                throw SelectorParseError{"Expected at least one combinator or a filter"};
             ++at_;
             const std::size_t start = at_;
             int depth = 1;
@@ -1432,12 +1567,17 @@ private:
                 if (depth > 0) ++at_;
             }
             const std::string inner(text_.substr(start, at_ - start));
-            if (at_ < text_.size())
+            // Whether the ")" was actually found is what tells ":not()" from
+            // ":not(" -- a client reports them differently. Measured, RBX_20.
+            const bool closed = at_ < text_.size();
+            if (closed)
                 ++at_; // the ')'
             SelectorParser nested(inner);
             std::vector<SelectorBranch> parsed = nested.parse();
             if (parsed.empty())
-                throw SelectorParseError{"Expected at least one filter"};
+                throw SelectorParseError{closed
+                    ? "Expected at least one filter"
+                    : "Expected at least one combinator or a filter"};
             for (const SelectorBranch& branch : parsed)
             {
                 std::vector<std::vector<SelectorFilter>> compounds;
@@ -1447,6 +1587,11 @@ private:
             }
             return filter;
         }
+        // A character that starts no filter -- a backslash, say -- is not an
+        // empty CLASS filter matching nothing; a client rejects the selector.
+        // Measured, RBX_20.
+        if (!identifierChar(c))
+            throw SelectorParseError{"Expected at least one filter"};
         filter.kind = SelectorFilter::Kind::Class;
         filter.text = parseIdentifier();
         if (filter.text.empty())
@@ -1560,11 +1705,14 @@ struct Environment::Impl
         return box;
     }
 
-    static ValueBox* requireValueBox(lua_State* state, int index)
+    // `expected` names the type in the message. lookAt and lookAlong say
+    // "Vector3 expected" on a client, not the generic form. Measured, RBX_121.
+    static ValueBox* requireValueBox(lua_State* state, int index,
+                                     const char* expected = "Roblox datatype")
     {
         ValueBox* box = testValueBox(state, index);
         if (!box)
-            luaL_typeerror(state, index, "Roblox datatype");
+            luaL_typeerror(state, index, expected);
         return box;
     }
 
@@ -1741,6 +1889,7 @@ struct Environment::Impl
     static int lSignalIndex(lua_State* state);
     static int lSignalToString(lua_State* state);
     static int lSignalConnect(lua_State* state);
+    static int lSignalConnectParallel(lua_State* state);
     static int lSignalOnce(lua_State* state);
     static int lSignalWait(lua_State* state);
     static int lSignalFire(lua_State* state);
@@ -1762,10 +1911,12 @@ struct Environment::Impl
     static int lUDim2FromOffset(lua_State* state);
     static int lCFrameNew(lua_State* state);
     static int lCFrameAngles(lua_State* state);
+    static int lCFrameFromEulerAngles(lua_State* state);
     static int lCFrameLookAt(lua_State* state);
     static int lRectNew(lua_State* state);
     static int lNumberRangeNew(lua_State* state);
     static int lBrickColorNew(lua_State* state);
+    void pushBrickColorNearest(lua_State* state, double r, double g, double b);
     static int lRecordNew(lua_State* state);
     static int lRecordIndex(lua_State* state);
     static int lRecordNewIndex(lua_State* state);
@@ -1789,6 +1940,7 @@ struct Environment::Impl
     static int lVector3FromAxis(lua_State* state);
 
     static int lVectorIndex(lua_State* state);
+    static int lVectorToString(lua_State* state);
 
     static int lVectorMethod(lua_State* state);
     static int lVectorNewIndex(lua_State* state);
@@ -1830,6 +1982,7 @@ struct Environment::Impl
     static int lPrintIdentity(lua_State* state);
     static int lGetHui(lua_State* state);
     static int lIdentifyExecutor(lua_State* state);
+    static int lGetHwid(lua_State* state);
     static int lCloneRef(lua_State* state);
     static int lCompareInstances(lua_State* state);
     static int lGetInstances(lua_State* state);
@@ -1838,6 +1991,7 @@ struct Environment::Impl
     static int lFireProximityPrompt(lua_State* state);
     static int lFireSignal(lua_State* state);
     static int lTick(lua_State* state);
+    static int lCollectGarbage(lua_State* state);
     static int lElapsedTime(lua_State* state);
     static int lUtf8NormalizeNFC(lua_State* state);
     static int lUtf8NormalizeNFD(lua_State* state);
@@ -1852,6 +2006,7 @@ struct Environment::Impl
     static int lLegacyDelay(lua_State* state);
     static int lTaskCancel(lua_State* state);
     static int lTaskSynchronize(lua_State* state);
+    static int lTaskDesynchronize(lua_State* state);
     static int lWarn(lua_State* state);
     static int lDumpHeap(lua_State* state);
     static int lLoadModule(lua_State* state);
@@ -2157,7 +2312,7 @@ void Environment::Impl::registerGlobals()
     // different rotation orders and could not round-trip through each other.
     pushOwnerClosure(state, &lCFrameFromEulerAnglesYXZ, "fromOrientation");
     lua_setfield(state, -2, "fromOrientation");
-    pushOwnerClosure(state, &lCFrameAngles, "fromEulerAngles");
+    pushOwnerClosure(state, &lCFrameFromEulerAngles, "fromEulerAngles");
     lua_setfield(state, -2, "fromEulerAngles");
     pushOwnerClosure(state, &lCFrameFromEulerAnglesYXZ, "fromEulerAnglesYXZ");
     lua_setfield(state, -2, "fromEulerAnglesYXZ");
@@ -2234,6 +2389,21 @@ void Environment::Impl::registerGlobals()
     lua_setfield(state, -2, "__metatable");
     // X/Y/Z are answered by the VM itself; everything else a Vector3 carries --
     // Magnitude, Unit and the methods -- comes through here.
+    // Without this the NATIVE Luau conversion runs and prints a float32 at full
+    // double width -- Vector3.new(1.1, 0, 0) came out "1.100000023841858, 0, 0"
+    // where the boxed Vector2 answers "1.1, 0" for the same number. Two
+    // datatypes in one host rendering one value differently is wrong whichever
+    // is right, and 16 digits for a float32 component matches nothing a client
+    // does.
+    //
+    // *** NOT MEASURED FOR Vector3 SPECIFICALLY. *** It is made consistent with
+    // Vector2, which is the rendering the NumberSequence capture confirms
+    // ("0 0.1 0 1 0.9 0 ", not "0.100000001"). But PhysicalProperties proves
+    // per-datatype rendering differences are real, so one captured row of
+    // tostring(Vector3.new(1.1, 0, 0)) would settle it -- "1.1, 0, 0" confirms
+    // this, "1.10000002, 0, 0" means Vector3 follows PhysicalProperties instead.
+    pushOwnerClosure(state, &lVectorToString, "__tostring");
+    lua_setfield(state, -2, "__tostring");
     pushOwnerClosure(state, &lVectorIndex, "__index");
     lua_setfield(state, -2, "__index");
     // Without this, `v.X = 5` reports "attempt to index Vector3 with 'X'";
@@ -2292,10 +2462,17 @@ void Environment::Impl::registerGlobals()
     pushOwnerClosure(state, &lTaskDefer, "defer"); lua_setfield(state, -2, "defer");
     pushOwnerClosure(state, &lTaskDelay, "delay"); lua_setfield(state, -2, "delay");
     pushOwnerClosure(state, &lTaskCancel, "cancel"); lua_setfield(state, -2, "cancel");
-    pushOwnerClosure(state, &lTaskSynchronize, "desynchronize"); lua_setfield(state, -2, "desynchronize");
+    pushOwnerClosure(state, &lTaskDesynchronize, "desynchronize"); lua_setfield(state, -2, "desynchronize");
     pushOwnerClosure(state, &lTaskSynchronize, "synchronize"); lua_setfield(state, -2, "synchronize");
     lua_setglobal(state, "task");
 
+    // *** LUAU'S SANDBOX REMOVES collectgarbage AND ROBLOX PUTS IT BACK. *** It
+    // is a base Lua global, present in every other Lua and Luau environment, so
+    // its absence is a cheap early tell. Measured as a function on a client,
+    // RBX_123 -- the TYPE is all that was captured, so the option handling below
+    // is documented behaviour rather than measured.
+    pushOwnerClosure(state, &lCollectGarbage, "collectgarbage");
+    lua_setglobal(state, "collectgarbage");
     pushYieldingOwnerClosure(state, &lLegacyWait, "wait"); lua_setglobal(state, "wait");
     pushOwnerClosure(state, &lLegacySpawn, "spawn"); lua_setglobal(state, "spawn");
     pushOwnerClosure(state, &lLegacyDelay, "delay"); lua_setglobal(state, "delay");
@@ -2343,6 +2520,12 @@ void Environment::Impl::registerGlobals()
         pushOwnerClosure(state, &lGetHui, "gethui"); lua_setglobal(state, "gethui");
         pushOwnerClosure(state, &lIdentifyExecutor, "identifyexecutor"); lua_setglobal(state, "identifyexecutor");
         pushOwnerClosure(state, &lIdentifyExecutor, "getexecutorname"); lua_setglobal(state, "getexecutorname");
+        // Executor-only hardware id. A protector reads it and sends it to its
+        // license server; absent, the request goes out with an empty hwid.
+        // Registered as a global here (inside `if (config.executor)`), so it is
+        // reachable directly and via getgenv(), and never present under --roblox.
+        pushOwnerClosure(state, &lGetHwid, "gethwid"); lua_setglobal(state, "gethwid");
+        pushOwnerClosure(state, &lGetHwid, "get_hwid"); lua_setglobal(state, "get_hwid");
         pushOwnerClosure(state, &lCloneRef, "cloneref"); lua_setglobal(state, "cloneref");
         pushOwnerClosure(state, &lCloneRef, "clonefunction"); lua_setglobal(state, "clonefunction");
         pushOwnerClosure(state, &lCompareInstances, "compareinstances"); lua_setglobal(state, "compareinstances");
@@ -2547,6 +2730,31 @@ inline double lerpFloat32(double from, double to, double alpha)
     const double t = asFloat32(alpha);
     return asFloat32(asFloat32(from) + asFloat32(asFloat32(asFloat32(to) - asFloat32(from)) * t));
 }
+// MAGNITUDE IS FLOAT32 AT EVERY STEP, not a double computation narrowed once.
+//
+// Measured: GetTangentOnCurve returns components identical to the last digit on
+// both sides -- (15.214280128479004, -34.0535888671875) -- and magnitudes that
+// differ:
+//
+//     f32(sqrt(double x*x + y*y))           37.297737121582031   narrowed once
+//     f32(sqrt(f32(f32(x*x) + f32(y*y))))   37.297740936279297   a client
+//
+// hypot in double narrowed at the end gives the first one too. The two models
+// disagree on 17.1% of random Vector2 and 19.0% of random Vector3 magnitudes,
+// always by exactly one ULP -- so this is invisible to any test built from
+// Pythagorean triples or trivial vectors, where they agree by construction.
+//
+// Same rule as lerpFloat32 above, Cross, NextUnitVector and the UDim2 scales:
+// *** narrow BEFORE the arithmetic, not after. *** Five places now.
+inline double magnitudeFloat32(double x, double y)
+{
+    return asFloat32(std::sqrt(asFloat32(asFloat32(x * x) + asFloat32(y * y))));
+}
+inline double magnitudeFloat32(double x, double y, double z)
+{
+    return asFloat32(std::sqrt(asFloat32(
+        asFloat32(asFloat32(x * x) + asFloat32(y * y)) + asFloat32(z * z))));
+}
 // The alternatives pushValue has to narrow to float32. Taken from the variant
 // itself rather than written out, so reordering Value cannot silently break it.
 constexpr std::size_t kValueUDim = Value(std::in_place_type<UDim>).index();
@@ -2557,10 +2765,14 @@ constexpr std::size_t kValueCFrame = Value(std::in_place_type<CFrame>).index();
 // The Roblox name of each Value alternative, in variant order. Used to report a
 // property assignment the way a client does: it names the type the property
 // WANTS, not the one it was given.
-constexpr std::array<const char*, 15> kValueTypeNames = {
+constexpr std::array<const char*, 16> kValueTypeNames = {
     "nil", "boolean", "number", "number", "string",
     "Vector2", "Vector3", "Color3", "UDim", "UDim2", "CFrame",
     "NumberRange", "Rect", "EnumItem", "Instance",
+    // A record names ITSELF -- the entry is a placeholder the mismatch
+    // message never uses, because a record property reports its own
+    // typeName instead.
+    "record",
 };
 
 // The first alternative that is a Roblox DATATYPE rather than a scalar. Below
@@ -2627,17 +2839,28 @@ void Environment::Impl::pushValue(lua_State* state, const Value& value)
         // through .X and a double through GetComponents(). Storage is the right
         // place. Measured, RBX_62: CFrame.new(1.1, ...) has position
         // 1.1000000238418579 on a client, not 1.1000000000000001.
-        if (const auto* frame = std::get_if<CFrame>(&value);
-            frame && (asFloat32(frame->position.x) != frame->position.x
-                      || asFloat32(frame->position.y) != frame->position.y
-                      || asFloat32(frame->position.z) != frame->position.z))
+        // AND THE NINE ROTATION COMPONENTS TOO. The comment above used to say
+        // they "already matched", and they do for a CFrame built by a
+        // constructor -- but not for one PRODUCED BY ARITHMETIC. A CFrame from
+        // cf * cf2 came back with rotation components at double width, e.g.
+        // 0.26405199980053373 against a client's 0.26405203342437744, while its
+        // position was already correct. Measured, RBX_62.
+        if (const auto* frame = std::get_if<CFrame>(&value))
         {
             CFrame rounded = *frame;
             rounded.position = Vector3{asFloat32(frame->position.x),
                                        asFloat32(frame->position.y),
                                        asFloat32(frame->position.z)};
-            narrowed = rounded;
-            effective = &narrowed;
+            for (std::size_t index = 0; index < rounded.rotation.size(); ++index)
+                rounded.rotation[index] = asFloat32(frame->rotation[index]);
+            if (rounded.position.x != frame->position.x
+                || rounded.position.y != frame->position.y
+                || rounded.position.z != frame->position.z
+                || rounded.rotation != frame->rotation)
+            {
+                narrowed = rounded;
+                effective = &narrowed;
+            }
         }
         break;
     case kValueVector2:
@@ -2702,6 +2925,37 @@ void Environment::Impl::pushValue(lua_State* state, const Value& value)
             // that is what a client does too.
             lua_pushvector(state, static_cast<float>(item.x), static_cast<float>(item.y),
                            static_cast<float>(item.z));
+        }
+        else if constexpr (std::is_same_v<T, std::shared_ptr<const RecordValue>>)
+        {
+            // Rebuilt rather than aliased: the guest may hold the record it
+            // assigned, and Roblox hands back a distinct object.
+            if (!item)
+            {
+                lua_pushnil(state);
+                return;
+            }
+            auto toFields = [](const std::vector<std::pair<std::string, Value>>& in) {
+                std::vector<RecordField> out;
+                out.reserve(in.size());
+                for (const auto& entry : in)
+                    out.push_back(RecordField{entry.first, entry.second});
+                return out;
+            };
+            if (!item->childTypeName.empty())
+            {
+                std::vector<std::vector<RecordField>> children;
+                children.reserve(item->children.size());
+                for (const auto& row : item->children)
+                    children.push_back(toFields(row));
+                pushSequenceRecord(state, item->typeName, item->childTypeName,
+                    std::move(children));
+            }
+            else
+            {
+                pushRecord(state, item->typeName, toFields(item->fields),
+                    item->positional);
+            }
         }
         else
         {
@@ -2807,6 +3061,28 @@ bool Environment::Impl::readValue(lua_State* state, int index, Value& value, std
             value = InstanceRef{instance->value};
             return true;
         }
+        // A record datatype (PhysicalProperties, NumberSequence, Font, ...)
+        // copied into the model so it can be STORED on a property. Before
+        // this, every record-typed property was absent from the member list
+        // and so raised on both read and write.
+        if (RecordBox* record = testRecordBox(state, index))
+        {
+            auto copied = std::make_shared<RecordValue>();
+            copied->typeName = record->typeName;
+            copied->positional = record->positional;
+            copied->childTypeName = record->childTypeName;
+            for (const RecordField& field : record->fields)
+                copied->fields.emplace_back(field.name, field.value);
+            for (const std::vector<RecordField>& child : record->children)
+            {
+                std::vector<std::pair<std::string, Value>> row;
+                for (const RecordField& field : child)
+                    row.emplace_back(field.name, field.value);
+                copied->children.push_back(std::move(row));
+            }
+            value = std::shared_ptr<const RecordValue>(std::move(copied));
+            return true;
+        }
         if (ValueBox* boxed = testValueBox(state, index))
         {
             value = boxed->value;
@@ -2863,8 +3139,28 @@ bool Environment::Impl::isKnownSignal(const std::shared_ptr<Instance>& instance,
 {
     static const std::unordered_set<std::string> signals = {
         "Changed", "AttributeChanged", "ChildAdded", "ChildRemoved", "DescendantAdded",
+        // *** childAdded is the DEPRECATED lowercase alias and a client still
+        // has it *** -- the lowercase METHOD aliases (children, clone, destroy,
+        // getChildren) were already here and the one event alias was not.
+        // StyledPropertiesChanged belongs to the StyleSheet system, which this
+        // host does not model; the signal exists and never fires, which is what
+        // a client does when no style applies. Both Security=None in the API
+        // dump, so a LocalScript reaches them.
+        "childAdded", "StyledPropertiesChanged",
+        // Ten more reachable events that were absent. This host has no pointer,
+        // no drag and no gamepad selection, so none of them ever fires -- which is
+        // what a client does for a GuiObject nothing interacts with. Being ABSENT
+        // was the defect: a script connecting to one got a nil index.
+        "DragBegin", "DragStopped", "MouseMoved", "MouseWheelBackward",
+        "MouseWheelForward", "SelectionGained", "SelectionLost", "TouchSwipe",
+        "Misprediction", "Rollback",
         "DescendantRemoving", "AncestryChanged", "Destroying", "MouseButton1Click",
         "MouseButton1Down", "MouseButton1Up", "MouseButton2Click", "Activated", "Deactivated",
+        // The right-button pair and its Activated counterpart existed only for
+        // button 1, so a GUI wiring a context menu got "not a valid member" on
+        // connect. ReturnPressedFromOnScreenKeyboard is TextBox's.
+        "MouseButton2Down", "MouseButton2Up", "SecondaryActivated",
+        "ReturnPressedFromOnScreenKeyboard",
         "MouseEnter", "MouseLeave", "InputBegan", "InputChanged", "InputEnded", "Focused",
         "FocusLost", "Touched", "TouchEnded", "MouseClick", "RightMouseClick", "MouseHoverEnter",
         "MouseHoverLeave", "Triggered", "PromptShown", "PromptHidden", "OnClientEvent",
@@ -2926,10 +3222,18 @@ bool Environment::Impl::isKnownMethod(std::string_view name) const
         // probe calling workspace:GetPartBoundsInBox got "not a valid member of
         // Workspace", which no Roblox client answers.
         "GetPartBoundsInBox", "GetPartBoundsInRadius", "GetPartsInPart",
+        // Camera projection, reported as the blocker by an ESP sample once
+        // its decryption was correct. Security None in the API dump.
+        "WorldToViewportPoint",
         // MemStorageService and PhysicsService collision groups. Both were
         // reported as the NEXT blocker for a sample once its decryption was
         // correct, so they are real reads rather than hypothetical coverage.
         "SetItem", "GetItem", "HasItem", "RemoveItem",
+        // Obscura v4.0/v4.2.2 probe this while enumerating services and treat a
+        // raise as "not real Roblox" -- traced to
+        // AnimationClipProvider.GetMemStats, immediately before the sample
+        // errors with its own watermark.
+        "GetMemStats",
         "RegisterCollisionGroup", "UnregisterCollisionGroup",
         "IsCollisionGroupRegistered", "GetRegisteredCollisionGroups",
         "CollisionGroupSetCollidable", "CollisionGroupsAreCollidable",
@@ -2949,9 +3253,31 @@ bool Environment::Impl::isKnownMethod(std::string_view name) const
         // The lowercase forms are Roblox's own deprecated aliases; scripts in
         // the wild still call them, and without them the call is a nil index.
         "FindFirstDescendant", "GetActor", "IsPropertyModified",
+        // GUI methods a command-hub sample reaches. IsFocused answers false
+        // because nothing here takes keyboard focus; ApplyLayout and
+        // SetCustomSortFunction drive a layout pass that this host does not
+        // render, so they are accepted and do nothing rather than raise.
+        "IsFocused", "ApplyLayout", "SetCustomSortFunction",
+        // ScrollingFrame scroll momentum. Nothing here scrolls, so the
+        // velocity is honestly zero and the reset is a no-op.
+        "GetScrollVelocity", "ResetScrollVelocity",
+        // Reachable service methods that were absent, so an ordinary call was a
+        // nil index. Their RETURNS are documented rather than measured.
+        "CreateWebStreamClient", "BindToSimulation", "GetPredictionStatus", "GetLayoutNodeTree",
+        // BasePart methods that were absent. GetMass and GetRenderCFrame answer
+        // properties this host already computes, so they invent nothing. The
+        // joint and touch queries answer empty because no joint system or
+        // simulation runs here -- faithful for a part nothing has connected.
+        "GetMass", "getMass", "GetRenderCFrame", "MakeJoints", "makeJoints",
+        "BreakJoints", "breakJoints", "GetConnectedParts", "GetJoints",
+        "GetTouchingParts", "GetNoCollisionConstraints", "IsGrounded",
+        "IsResimulating", "SetPredictionMode",
+        // The StyleSheet accessors. Reachable on a client (Security=None) and
+        // absent here, so an ordinary call was a nil index.
+        "GetStyled", "GetStyledPropertyChangedSignal",
         "ResetPropertyToDefault", "QueryDescendants",
         "children", "clone", "destroy", "findFirstChild", "getChildren",
-        "isDescendantOf", "remove",
+        "isDescendantOf", "remove", "isA", "className",
         "GetAsync", "PostAsync", "RequestAsync", "HttpGet", "HttpGetAsync",
         "HttpPost", "HttpPostAsync", "Base64Encode", "Base64Decode",
         "ComputeStringHash", "ComputeBufferHash", "CompressBuffer",
@@ -3614,10 +3940,49 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
         lua_pushinteger(state, count);
         return 1;
     }
+    // Which chat stack the place runs. Read is public in the API dump
+    // (Security Read None, Write RobloxScriptSecurity), so a guest script can
+    // read it and a real client answers -- this host raised "not a valid member"
+    // instead, which no client does. TextChatService is the value a new place
+    // reports and the modern default; LegacyChatService only appears in places
+    // that opted out before the migration, which this offline DataModel is not.
+    // Reported by a sample that reads it immediately after decrypting.
+    if (key == "ChatVersion" && box->value->className() == "TextChatService")
+    {
+        owner->pushValue(state, EnumValue{"ChatVersion", "TextChatService", 1});
+        return 1;
+    }
     if (key == "AbsoluteSize" && DataModel::isGuiBase2d(box->value->className()))
     {
         const Point2 size = owner->guiAbsoluteSize(box->value.get());
         owner->pushValue(state, Vector2{size.x, size.y});
+        return 1;
+    }
+    // Derived, exactly like AbsoluteSize above, and for the same reason: a
+    // stored constant goes stale the moment CanvasSize or the frame changes.
+    // AbsoluteWindowSize is the visible viewport and AbsoluteCanvasSize is
+    // CanvasSize resolved against it.
+    //
+    // SIMPLIFICATION, stated rather than hidden: no scrollbar inset is
+    // subtracted, so AbsoluteWindowSize equals AbsoluteSize. That is exactly
+    // right whenever no scrollbar is showing, and off by ScrollBarThickness
+    // along an axis that is currently scrollable. Nothing here renders or
+    // decides scrollbar visibility, so the alternative would be inventing one.
+    if ((key == "AbsoluteWindowSize" || key == "AbsoluteCanvasSize")
+        && box->value->className() == "ScrollingFrame")
+    {
+        const Point2 size = owner->guiAbsoluteSize(box->value.get());
+        if (key == "AbsoluteWindowSize")
+        {
+            owner->pushValue(state, Vector2{size.x, size.y});
+            return 1;
+        }
+        const Value* canvas = box->value->property("CanvasSize");
+        const UDim2 canvasSize = canvas ? valueToUDim2(*canvas)
+                                        : UDim2{UDim{0.0, 0}, UDim{2.0, 0}};
+        owner->pushValue(state, Vector2{
+            canvasSize.x.scale * size.x + static_cast<double>(canvasSize.x.offset),
+            canvasSize.y.scale * size.y + static_cast<double>(canvasSize.y.offset)});
         return 1;
     }
     // AbsoluteRotation is the total rotation from the ancestors plus this
@@ -3634,7 +3999,38 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
         lua_pushnumber(state, total);
         return 1;
     }
-    if (key == "ClassName")
+    // *** className and isA are the DEPRECATED LOWERCASE ALIASES and a client
+    // still has both, on EVERY class. *** The other lowercase aliases were
+    // already here -- children, clone, destroy, getChildren, isDescendantOf,
+    // remove -- and these two had been missed. Security=None in the API dump.
+    // *** BackgroundColor AND BorderColor ARE THE DEPRECATED BrickColor VIEWS of
+    // BackgroundColor3 and BorderColor3. *** They must be COMPUTED, not stored:
+    // a stored copy would desync the moment a script assigns the Color3, which is
+    // the ordinary way these are set. Reachable on a client and absent here, so
+    // reading either was a raise.
+    // BasePart.BrickColor and its lowercase alias are the same kind of computed
+    // view over Color that BackgroundColor is over BackgroundColor3, and they
+    // must follow an assignment rather than be stored.
+    if (key == "BrickColor" || key == "brickColor")
+    {
+        if (const Value* value = box->value->property("Color"))
+            if (const Color3* colour = std::get_if<Color3>(value))
+            {
+                owner->pushBrickColorNearest(state, colour->r, colour->g, colour->b);
+                return 1;
+            }
+    }
+    if (key == "BackgroundColor" || key == "BorderColor")
+    {
+        const std::string source = std::string(key) + "3";
+        if (const Value* value = box->value->property(source))
+            if (const Color3* colour = std::get_if<Color3>(value))
+            {
+                owner->pushBrickColorNearest(state, colour->r, colour->g, colour->b);
+                return 1;
+            }
+    }
+    if (key == "ClassName" || key == "className")
     {
         lua_pushlstring(state, box->value->className().data(), box->value->className().size());
         return 1;
@@ -3655,19 +4051,27 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
         lua_pushboolean(state, 0);
         return 1;
     }
-    if (key == "Sandboxed" || key == "IsInSandbox")
+    // Sandboxed answers; IsInSandbox does NOT. They were handled together here,
+    // which was wrong: MEASURED on a real client (studio-harness/TAMPER1.txt),
+    // `part.Sandboxed` returns false while `part.IsInSandbox` raises
+    // "IsInSandbox is not a valid member of Part". Answering it was a tamper
+    // tell, so it is now simply absent and falls through to the standard
+    // not-a-valid-member path.
+    if (key == "Sandboxed")
     {
         lua_pushboolean(state, 0);
         return 1;
     }
     if (key == "UniqueId")
     {
-        // Roblox hands out an opaque per-instance id. The debug id already is
-        // one, so it is reused rather than inventing a second identity that
-        // would not agree with it.
-        const std::string id = "instance-" + std::to_string(box->value->id());
-        lua_pushlstring(state, id.data(), id.size());
-        return 1;
+        // *** DOES NOT ANSWER. *** This host used to hand back an opaque id.
+        // A real client raises a CAPABILITY error, not a missing-member one:
+        //     The current thread cannot read 'UniqueId' (lacking capability RobloxScript)
+        // Measured on Part, Folder and Workspace alike (TAMPER1.txt). The exact
+        // text matters -- it is distinguishable from "not a valid member", and a
+        // sample that probes for tamper tells can tell the two apart.
+        return raiseBareLuaError(state,
+            "The current thread cannot read 'UniqueId' (lacking capability RobloxScript)");
     }
     if (key == "Capabilities")
     {
@@ -3692,7 +4096,15 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
     }
     if (owner->isKnownSignal(box->value, key))
     {
-        owner->pushSignal(state, box->value, std::string(key));
+        // *** THE DEPRECATED LOWERCASE ALIASES ARE THE SAME SIGNAL, not a second
+        // one. *** Registering childAdded as its own name made it exist and never
+        // fire -- worse than absent, because a script that connects to it silently
+        // never runs. It resolves to the canonical name so both share one signal
+        // and one connection list.
+        std::string signalName(key);
+        if (signalName == "childAdded")
+            signalName = "ChildAdded";
+        owner->pushSignal(state, box->value, signalName);
         return 1;
     }
     if (owner->isKnownMethod(key))
@@ -3714,6 +4126,27 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
     const std::string message = std::string(key) + " is not a valid member of "
         + std::string(box->value->className()) + " \"" + box->value->fullName() + "\"";
     return raiseBareLuaError(state, message);
+}
+
+// Lua's own tonumber() semantics for the enum-assignment path: a client accepts
+// `t.Font = " 8 "`, so surrounding whitespace is tolerated, and rejects anything
+// with trailing junk. Returns nullopt when the text is not a number at all,
+// which is what separates "Invalid value \"Nope\"" from "Invalid value 9999".
+static std::optional<double> parseNumericText(const std::string& text)
+{
+    const char* begin = text.c_str();
+    char* end = nullptr;
+    errno = 0;
+    const double parsed = std::strtod(begin, &end);
+    if (end == begin)
+        return std::nullopt;
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)) != 0)
+        ++end;
+    if (*end != '\0')
+        return std::nullopt;
+    if (!std::isfinite(parsed))
+        return std::nullopt;
+    return parsed;
 }
 
 int Environment::Impl::lInstanceNewIndex(lua_State* state)
@@ -3749,11 +4182,28 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
             return raiseBareLuaError(state, error);
         return 0;
     }
-    if (key == "ClassName")
+    if (key == "ClassName" || key == "className")
+    {
         // MEASURED: a client names the property and the reason, with no
         // position prefix. "ClassName is read-only" was this host's own wording.
+        //
+        // The TYPE is checked BEFORE read-only, which is not obvious and was
+        // measured (TAMPER2.txt): `part.ClassName = false` answers
+        // "string expected, got boolean", NOT "Property is read only". Only a
+        // string-typed assignment reaches the read-only message.
+        if (lua_type(state, 3) != LUA_TSTRING)
+            return raiseBareLuaError(state,
+                "Unable to assign property ClassName. string expected, got "
+                + std::string(luaL_typename(state, 3)));
         return raiseBareLuaError(state,
             "Unable to assign property ClassName. Property is read only");
+    }
+    // A client ACCEPTS a write to RobloxLocked (measured, TAMPER2.txt) even
+    // though it is deprecated; this host raised "not a valid member" because it
+    // has a read handler but no stored property. Accept and ignore, exactly as
+    // Sandboxed does -- there is no locking boundary offline.
+    if (key == "RobloxLocked")
+        return 0;
     if (key == "Archivable" || key == "archivable")
     {
         box->value->setArchivable(lua_toboolean(state, 3) != 0);
@@ -3765,10 +4215,29 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
         // boundary offline, so accept and ignore rather than raise.
         return 0;
     }
-    // Same shape as ClassName above. These four are not individually measured;
-    // they are kept in step with the one that is.
-    if (key == "Capabilities" || key == "UniqueId" || key == "IsInSandbox"
-        || key == "PredictionMode")
+    // *** THESE ARE NOW MEASURED *** (studio-harness/TAMPER2.txt). The comment
+    // that used to sit here said the four were "kept in step" with ClassName and
+    // answered "Property is read only" for all of them. A real client answers
+    // three DIFFERENT things, and the old reply was wrong for every one:
+    //     part.IsInSandbox    = x -> IsInSandbox is not a valid member of Part "Part"
+    //     part.PredictionMode = x -> PredictionMode is not a valid member of Part "Part"
+    //     part.UniqueId       = x -> The current thread cannot write 'UniqueId'
+    //                                (lacking capability RobloxScript)
+    //     part.Capabilities   = x -> Unable to assign property Capabilities.
+    //                                SecurityCapabilities expected, got boolean
+    // IsInSandbox and PredictionMode are simply absent now, so they fall through
+    // to the standard not-a-valid-member path above and need no case here.
+    // Reading and writing must agree: the read side raises the same capability
+    // text for UniqueId, and leaving the write side saying "read only" would
+    // have leaked a different tell from the same member.
+    if (key == "UniqueId")
+        return raiseBareLuaError(state,
+            "The current thread cannot write 'UniqueId' (lacking capability RobloxScript)");
+    // Capabilities is STILL NOT RIGHT and is left deliberately: a client type-
+    // checks it against the SecurityCapabilities datatype, which this host does
+    // not model at all, so it cannot produce that message honestly. Read-only is
+    // the closest available answer. Do not "fix" it by faking the datatype.
+    if (key == "Capabilities")
         return raiseBareLuaError(state,
             "Unable to assign property " + std::string(key) + ". Property is read only");
 
@@ -3787,10 +4256,109 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
             + std::string(box->value->className()) + " \"" + box->value->fullName() + "\"");
     }
 
+    // *** ENUM ASSIGNMENT, MEASURED AGAINST A REAL CLIENT ***
+    // (studio-harness/ENUMCOERCE1.txt and ENUMCOERCE2.txt, captured in edit
+    // context, which EDITVAL1 proved equivalent to Play). This host accepted
+    // ONLY an EnumItem and raised on everything else, which stopped a sample
+    // on `TextLabel.Font = 8`. A client accepts three forms and rejects the
+    // rest, with these exact texts:
+    //     t.Font = Enum.Font.SourceSans   ok
+    //     t.Font = 8                      ok -> Enum.Font.Garamond
+    //     t.Font = "SourceSans"           ok  (by NAME)
+    //     t.Font = "8"                    ok -> Garamond (digit string, by VALUE)
+    //     t.Font = " 8 "                  ok  (surrounding space tolerated)
+    //     t.Font = 8.6 / 8.4              ok -> Garamond: TRUNCATES toward
+    //                                     zero, it does NOT round (8.6 would
+    //                                     be Cartoon if it rounded)
+    //     t.Font = -0.5                   ok -> Legacy(0), same truncation
+    //     t.Font = 9999   Unable to assign property Font. Invalid value 9999 for enum Font
+    //     t.Font = -1     Unable to assign property Font. Invalid value -1 for enum Font
+    //     t.Font = "9999" Unable to assign property Font. Invalid value 9999 for enum Font
+    //                     ^ a numeric STRING reports as a NUMBER, unquoted
+    //     t.Font = "Nope" Unable to assign property Font. Invalid value "Nope" for enum Font
+    //     t.Font = true   Unable to assign property Font. EnumItem, number, or string expected, got boolean
+    //
+    // Validated against the enum's ACTUAL values, never a range: Enum.Font
+    // runs 0..51 and then 100, so 52..99 are invalid and a range check would
+    // wrongly accept them. Accepting what a client refuses is a tamper tell,
+    // which is the whole reason this is measured rather than assumed.
+    // Runs BEFORE readValue, because readValue rejects a table with its own
+    // prefixed message and a client answers the bare enum text instead.
+    // A userdata may be a real EnumItem, so that falls through to readValue.
+    const Value* target = box->value->property(key);
     Value value;
-    std::string error;
-    if (!owner->readValue(state, 3, value, error))
-        return raiseLuaError(state, "%s", error.c_str());
+    bool coerced = false;
+    if (target && std::holds_alternative<EnumValue>(*target)
+        && lua_type(state, 3) != LUA_TUSERDATA)
+    {
+        const std::string& enumName = std::get<EnumValue>(*target).enumName;
+        const auto byValue = [&](std::int64_t v) -> const robloxenums::EnumMember* {
+            if (const std::vector<robloxenums::EnumMember>* items =
+                    robloxenums::members(enumName))
+                for (const robloxenums::EnumMember& item : *items)
+                    if (item.value == v)
+                        return &item;
+            return nullptr;
+        };
+        const int argType = lua_type(state, 3);
+        if (argType == LUA_TSTRING)
+        {
+            const std::string text = lua_tostring(state, 3);
+            if (const std::int64_t named = robloxenums::value(enumName, text); named >= 0)
+            {
+                value = EnumValue{enumName, text, named};
+                coerced = true;
+            }
+            else if (const std::optional<double> number = parseNumericText(text))
+            {
+                const std::int64_t truncated =
+                    static_cast<std::int64_t>(std::trunc(*number));
+                if (const robloxenums::EnumMember* item = byValue(truncated))
+                {
+                    value = EnumValue{enumName, item->name, item->value};
+                    coerced = true;
+                }
+                else
+                    return raiseBareLuaError(state,
+                        "Unable to assign property " + key + ". Invalid value "
+                        + std::to_string(truncated) + " for enum " + enumName);
+            }
+            else
+            {
+                return raiseBareLuaError(state,
+                    "Unable to assign property " + key + ". Invalid value \""
+                    + text + "\" for enum " + enumName);
+            }
+        }
+        else if (argType == LUA_TNUMBER)
+        {
+            const std::int64_t truncated =
+                static_cast<std::int64_t>(std::trunc(lua_tonumber(state, 3)));
+            if (const robloxenums::EnumMember* item = byValue(truncated))
+            {
+                value = EnumValue{enumName, item->name, item->value};
+                coerced = true;
+            }
+            else
+                return raiseBareLuaError(state,
+                    "Unable to assign property " + key + ". Invalid value "
+                    + std::to_string(truncated) + " for enum " + enumName);
+        }
+        else
+        {
+            return raiseBareLuaError(state,
+                "Unable to assign property " + key
+                + ". EnumItem, number, or string expected, got "
+                + luaL_typename(state, 3));
+        }
+    }
+
+    if (!coerced)
+    {
+        std::string error;
+        if (!owner->readValue(state, 3, value, error))
+            return raiseLuaError(state, "%s", error.c_str());
+    }
 
     // MEASURED: assigning the wrong type to a datatype property RAISES on a
     // client -- frame.Size = "x" answers
@@ -3809,7 +4377,10 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
         {
             return raiseBareLuaError(state,
                 "Unable to assign property " + key + ". "
-                + kValueTypeNames[want] + " expected, got "
+                + (std::holds_alternative<std::shared_ptr<const RecordValue>>(*existing)
+                       && std::get<std::shared_ptr<const RecordValue>>(*existing)
+                   ? std::get<std::shared_ptr<const RecordValue>>(*existing)->typeName
+                   : std::string(kValueTypeNames[want])) + " expected, got "
                 + luaL_typename(state, 3));
         }
     }
@@ -3951,8 +4522,10 @@ UDim2 lerpUDim2(const UDim2& a, const UDim2& b, double t)
 Point2 resolveUDim2(const UDim2& value, const Point2& parent)
 {
     const auto round = [](double v) { return static_cast<double>(static_cast<float>(v)); };
-    return Point2{round(value.x.scale * parent.x + static_cast<double>(value.x.offset)),
-                  round(value.y.scale * parent.y + static_cast<double>(value.y.offset))};
+    // EXPERIMENT (fu153): round the scale*size PRODUCT and the OFFSET separately
+    // before adding, instead of rounding the sum once.
+    return Point2{round(round(value.x.scale * parent.x) + round(static_cast<double>(value.x.offset))),
+                  round(round(value.y.scale * parent.y) + round(static_cast<double>(value.y.offset)))};
 }
 
 // One Bezier segment in parent pixels.
@@ -3978,6 +4551,234 @@ struct CurveSegment
     Point2 p0, p1, p2, p3;
     int degree = 3; // 1 linear, 2 quadratic (p1 is the single handle), 3 cubic
 };
+
+// Roblox's own length for one piece, read from RobloxStudioBeta.exe.
+// GetLength (rva 0x51277f0) caches at `this+0x174` behind a -1.0 sentinel and
+// defers to 0x51275f0, which walks the 52-byte entries and, for each curved one,
+// calls 0x5125c60 with the interval [0,1]. That function is:
+//
+//     m  = (a + b) * 0.5
+//     Pm = ((c3*m + c2)*m + c1)*m          -- power basis, NO c0
+//     d1 = |Pm - Pa| ,  d2 = |Pb - Pm|
+//     if ((double)(d1 + d2) > (double)chord + 1e-5)   -- the compare is in DOUBLE
+//         return rec(a,m,Pa,Pm,d1) + rec(m,b,Pm,Pb,d2)
+//     return d1 + d2
+//
+// seeded with a = 0, b = 1, Pa = (0,0), Pb = c1+c2+c3, chord = |Pb - Pa|. The
+// tolerance is the double 1e-05 at rva 0x93dd860; note the two chord sums are
+// float32 but the COMPARISON is widened to double (cvtss2sd / comisd), which is
+// not the same test as doing it in float.
+//
+// A piece whose c2 and c3 are both zero is a straight line and 0x51275f0 takes
+// its chord directly without recursing.
+static float robloxCurveLength(float c1x, float c1y, float c2x, float c2y,
+                               float c3x, float c3y, float a, float b,
+                               float pax, float pay, float pbx, float pby,
+                               float chord, int depth)
+{
+    const float m = (a + b) * 0.5f;
+    const float pmx = ((c3x * m + c2x) * m + c1x) * m;
+    const float pmy = ((c3y * m + c2y) * m + c1y) * m;
+    const float d1 = std::sqrt((pmx - pax) * (pmx - pax) + (pmy - pay) * (pmy - pay));
+    const float d2 = std::sqrt((pbx - pmx) * (pbx - pmx) + (pby - pmy) * (pby - pmy));
+    // Depth cap is ours, not Roblox's: the tolerance is absolute, so a pathological
+    // piece could otherwise recurse until float32 stops resolving the midpoint.
+    // 40 is far beyond anything the tolerance reaches on real geometry.
+    if (depth < 40 &&
+        static_cast<double>(d1 + d2) > static_cast<double>(chord) + 1e-5)
+    {
+        return robloxCurveLength(c1x, c1y, c2x, c2y, c3x, c3y, a, m,
+                                 pax, pay, pmx, pmy, d1, depth + 1)
+             + robloxCurveLength(c1x, c1y, c2x, c2y, c3x, c3y, m, b,
+                                 pmx, pmy, pbx, pby, d2, depth + 1);
+    }
+    return d1 + d2;
+}
+
+static double robloxSegmentLength(const CurveSegment& seg)
+{
+    float c1x, c1y, c2x, c2y, c3x, c3y;
+    const float p0x = static_cast<float>(seg.p0.x), p0y = static_cast<float>(seg.p0.y);
+    const float p1x = static_cast<float>(seg.p1.x), p1y = static_cast<float>(seg.p1.y);
+    const float p2x = static_cast<float>(seg.p2.x), p2y = static_cast<float>(seg.p2.y);
+    const float p3x = static_cast<float>(seg.p3.x), p3y = static_cast<float>(seg.p3.y);
+    if (seg.degree == 1)
+    {
+        c1x = p3x - p0x;              c1y = p3y - p0y;
+        c2x = 0.0f; c2y = 0.0f;       c3x = 0.0f; c3y = 0.0f;
+    }
+    else if (seg.degree == 2)
+    {
+        c1x = 2.0f * (p1x - p0x);     c1y = 2.0f * (p1y - p0y);
+        c2x = p0x - 2.0f * p1x + p3x; c2y = p0y - 2.0f * p1y + p3y;
+        c3x = 0.0f; c3y = 0.0f;
+    }
+    else
+    {
+        // The SAME groupings bezierAtFloat32 uses, which were fitted against 66
+        // bit-exact Roblox scalars: c3 as (p3-p0) + 3*(p1-p2) and c2 as
+        // 3*(p0+p2) + (-6*p1). Roblox stores these coefficients as float32 in the
+        // table, so the grouping that produced them is part of the answer --
+        // writing c3 as -p0 + 3p1 - 3p2 + p3 instead is equal in exact arithmetic
+        // and lands a different float32, which showed up as GetLength drifting on
+        // 6 of the 10 P145 shapes.
+        c1x = 3.0f * (p1x - p0x);                 c1y = 3.0f * (p1y - p0y);
+        c2x = 3.0f * (p2x + p0x) - 6.0f * p1x;    c2y = 3.0f * (p2y + p0y) - 6.0f * p1y;
+        c3x = (3.0f * (p1x - p2x) + p3x) - p0x;
+        c3y = (3.0f * (p1y - p2y) + p3y) - p0y;
+    }
+    const float pbx = c1x + c2x + c3x;
+    const float pby = c1y + c2y + c3y;
+    const float chord = std::sqrt(pbx * pbx + pby * pby);
+    if (c2x == 0.0f && c2y == 0.0f && c3x == 0.0f && c3y == 0.0f)
+        return static_cast<double>(chord);
+    return static_cast<double>(robloxCurveLength(c1x, c1y, c2x, c2y, c3x, c3y,
+                                                 0.0f, 1.0f, 0.0f, 0.0f,
+                                                 pbx, pby, chord, 0));
+}
+
+// Roblox does NOT invert a length function here. Read out of RobloxStudioBeta.exe:
+// GetPositionOnCurveArcLength (rva 0x5127f20) looks the piece up in a table of
+// 52-byte entries at `this+0x198`, each a CUBIC POLYNOMIAL IN POWER BASIS, and
+// hands the remaining arc to rva 0x5129210, which is
+//
+//     classical RK4 on   dt/ds = 1 / |C'(t)|,   h = S/32,   32 steps
+//
+// with every operation in SINGLE precision. The tells in the disassembly are the
+// literal 0.03125 multiplying S (that is h = S/32), `addss xmm9,xmm9` and
+// `mulss ... 3.0` building 2*c2 and 3*c3 for the derivative, the 0.5 used to step
+// to the midpoints, and movss/mulss/addss/divss/sqrtss throughout.
+//
+// Verified against the sample's four arc-length landings, whose exact parameters
+// were recovered from a client (the two tangent answers invert in closed form):
+//
+//     u                  client local t     this        |err|
+//     0.20000000298      0.600071372528     0.600071371  1.5e-09
+//     0.25000000000      0.663412331948     0.663412392  6.0e-08
+//     0.33333334327      0.753507459486     0.753507435  2.4e-08
+//     0.50000000000      0.911113842114     0.911113858  1.6e-08
+//
+// RK2 over the same four totals 1.81e-01 and Euler 4.46e-01, so the order is not
+// in question. Do not "improve" this to double precision or to an exact
+// integrator: the sample packs the result into 4 bytes and every intermediate
+// rounding is observable.
+static double marchArcRK4(const CurveSegment& seg, double arc)
+{
+    // Bezier -> power basis, in float, matching what the table stores.
+    float c1x, c1y, c2x, c2y, c3x, c3y;
+    const float p0x = static_cast<float>(seg.p0.x), p0y = static_cast<float>(seg.p0.y);
+    const float p1x = static_cast<float>(seg.p1.x), p1y = static_cast<float>(seg.p1.y);
+    const float p2x = static_cast<float>(seg.p2.x), p2y = static_cast<float>(seg.p2.y);
+    const float p3x = static_cast<float>(seg.p3.x), p3y = static_cast<float>(seg.p3.y);
+    // *** A STRAIGHT PIECE IS NOT MARCHED AT ALL. *** Read out of the binary
+    // (dispatcher RVA 0x5129f50, which GetPositionOnCurveArcLength calls): when a
+    // piece is degenerate -- both handles zero, so the stored c1 is the ENDPOINT
+    // rather than a coefficient -- a client takes the chord length and returns
+    // arc/chord with a SINGLE divss. It only calls the RK4 march (0x5129070) for
+    // the non-degenerate case.
+    //
+    // This host ran the full 32-step RK4 for straight pieces too. At constant
+    // speed that converges to the same value mathematically but NOT in float32:
+    // 32 divide-and-accumulate steps carry rounding one divide does not.
+    if (seg.degree == 1)
+    {
+        const float dx = p3x - p0x, dy = p3y - p0y;
+        const float chord = std::sqrt(dx * dx + dy * dy);
+        if (!(chord > 0.0f))
+            return 0.0;
+        return static_cast<double>(static_cast<float>(arc) / chord);
+    }
+    else if (seg.degree == 2)
+    {
+        // the single handle is p1, and the segment runs p0 -> p1 -> p3
+        c1x = 2.0f * (p1x - p0x);     c1y = 2.0f * (p1y - p0y);
+        c2x = p0x - 2.0f * p1x + p3x; c2y = p0y - 2.0f * p1y + p3y;
+        c3x = 0.0f; c3y = 0.0f;
+    }
+    else
+    {
+        // The SAME groupings bezierAtFloat32 uses, which were fitted against 66
+        // bit-exact Roblox scalars: c3 as (p3-p0) + 3*(p1-p2) and c2 as
+        // 3*(p0+p2) + (-6*p1). Roblox stores these coefficients as float32 in the
+        // table, so the grouping that produced them is part of the answer --
+        // writing c3 as -p0 + 3p1 - 3p2 + p3 instead is equal in exact arithmetic
+        // and lands a different float32, which showed up as GetLength drifting on
+        // 6 of the 10 P145 shapes.
+        // Same coefficients the binary's builder writes (RVA 0x51252d1): c1
+        // subtracts THEN scales, c3 associates as (3*(p1-p2) + p3) - p0.
+        //
+        // HONEST ABOUT WHAT THIS BOUGHT: it is count-NEUTRAL. On the RBX_69
+        // corpus TOCa went 39 -> 40 divergent rows and POCa stayed at 42, but
+        // the WORST error collapsed from 1240 ULP to 80 and POCa's from 21 to
+        // 35 -- the extreme outliers go away, the row count does not. V15GT1 is
+        // unchanged at 5/300. It is kept because the binary is ground truth for
+        // how these coefficients are built and the query path now uses exactly
+        // these, so having the march disagree would be an unforced
+        // inconsistency; not because the corpus demanded it.
+        //
+        // ALSO HONEST: that the march reads the SAME coefficient struct is an
+        // INFERENCE -- the builder writes one struct and the march's hoisted
+        // 3*c3/2*c2 are already in registers before the loop body at 0x5129260,
+        // so the load was not directly traced. If the arc-length residue is ever
+        // chased, verifying that is the first thing to do.
+        c1x = 3.0f * (p1x - p0x);                 c1y = 3.0f * (p1y - p0y);
+        c2x = 3.0f * (p2x + p0x) - 6.0f * p1x;    c2y = 3.0f * (p2y + p0y) - 6.0f * p1y;
+        c3x = (3.0f * (p1x - p2x) + p3x) - p0x;
+        c3y = (3.0f * (p1y - p2y) + p3y) - p0y;
+    }
+    const float d2x = 2.0f * c2x, d2y = 2.0f * c2y;
+    const float d3x = 3.0f * c3x, d3y = 3.0f * c3y;
+    // `volatile` pins every intermediate to a separate rounding, matching the
+    // binary's separate mulss/addss rather than letting MSVC contract them into
+    // an FMA. HONESTLY: this was added on the FMA theory and MEASURED TO CHANGE
+    // NOTHING on this toolchain -- the corpus score is identical with and without
+    // it, so MSVC is evidently not contracting here. Kept only because it makes
+    // the rounding explicit and cannot cost correctness; do not cite it as the
+    // reason anything works.
+    const auto speed = [&](float t) -> float {
+        volatile float ax = d3x * t;  ax = ax + d2x;  ax = ax * t;  ax = ax + c1x;
+        volatile float ay = d3y * t;  ay = ay + d2y;  ay = ay * t;  ay = ay + c1y;
+        volatile float sx = ax * ax;
+        volatile float sy = ay * ay;
+        volatile float sum = sy + sx;
+        return std::sqrt(static_cast<float>(sum));
+    };
+    const float h = static_cast<float>(arc) * 0.03125f;   // S / 32
+    float t = 0.0f;
+    for (int step = 0; step < 32; ++step)
+    {
+        const float s1 = speed(t);
+        if (!(s1 > 0.0f))
+            break;
+        const float k1 = h / s1;
+        const float s2 = speed(t + k1 * 0.5f);
+        if (!(s2 > 0.0f))
+            break;
+        const float k2 = h / s2;
+        const float s3 = speed(t + k2 * 0.5f);
+        if (!(s3 > 0.0f))
+            break;
+        const float k3 = h / s3;
+        const float s4 = speed(t + k3);
+        if (!(s4 > 0.0f))
+            break;
+        const float k4 = h / s4;
+        // The ORDER and the ROUNDING are taken from the disassembly, not chosen:
+        //     addss xmm7, xmm15                 -> k3 + k2
+        //     addss xmm7, xmm7                  -> 2*(k2+k3), NOT 2*k2 + 2*k3
+        //     addss xmm7, [rsp+0xf0]            -> + k1
+        //     addss xmm0, xmm7                  -> k4 + that
+        //     mulss xmm0, 0.1666666716337204    -> MULTIPLY by 1/6, not divide by 6
+        // Written the obvious way instead -- (k1 + 2*k2 + 2*k3 + k4)/6 -- two of
+        // the sample's four scalars come out a few ULP off and its key is wrong.
+        float acc = k3 + k2;
+        acc = acc + acc;
+        acc = acc + k1;
+        acc = k4 + acc;
+        t += acc * 0.1666666716337204f;
+    }
+    return static_cast<double>(t);
+}
 
 // Roblox stores and returns Path2D results as float32. Computing in double and
 // handing back the extra digits is visible to a script: a position reads
@@ -4058,9 +4859,36 @@ Point2 bezierAt(const CurveSegment& seg, double t)
     // are part of the result, not decoration -- accumulating at full precision
     // and rounding once lands one ULP out.
     const auto horner = [&r, t](double p0, double p1, double p2, double p3) {
-        const double c3 = r(r(-p0 + r(3.0 * p1)) + r(r(-3.0 * p2) + p3));
-        const double c2 = r(r(3.0 * p0) + r(r(-6.0 * p1) + r(3.0 * p2)));
-        const double c1 = r(r(-3.0 * p0) + r(3.0 * p1));
+        // c3 GROUPED AS (p3 - p0) + 3*(p1 - p2), not (-p0 + 3*p1) + (-3*p2 + p3).
+        // Equal in exact arithmetic, NOT in float32, and this is the grouping a
+        // client uses. Two independent things say so, both fitted against 66
+        // bit-exact Roblox values rather than derived:
+        //   * it reproduces the endpoint OVERSHOOT that ruled out every other
+        //     candidate -- at u=1 on a path whose last control point is exactly 1
+        //     this answers 1.0000001192092896, Roblox's value to the bit, where
+        //     every convex form returns exactly 1;
+        //   * the Y component of the RBX_69 two-point path goes 19/33 -> 33/33.
+        // Applied to bezierAt only; the derivative keeps its own grouping until
+        // there is data for it.
+        // *** READ OUT OF THE STUDIO BINARY, not fitted. *** The coefficient
+        // builder is at RVA 0x51252d1 (RobloxStudioBeta version-268c7d941ba34c1a),
+        // found by the 3.0f/6.0f pair in the same code region as the arc-length
+        // solver's RK4 constant, and it writes c0..c3 into a struct as:
+        //     c0 = p0
+        //     c1 = 3*(p1 - p0)                    subss then mulss
+        //     c2 = 3*(p2 + p0) - 6*p1             addss, mulss, subss
+        //     c3 = (3*(p1 - p2) + p3) - p0        subss, mulss, addss, subss
+        // all float32 (ss), rounding at every step. Two of those differ from
+        // what this host used to do and they are NOT equivalent in float32:
+        //   c1 was (-3*p0) + (3*p1) -- scale then add, rather than subtract
+        //     then scale;
+        //   c3 was (p3-p0) + 3*(p1-p2) -- a different association of the same
+        //     four terms.
+        // c2 is unchanged in effect: the old form added -6*p1 where the binary
+        // subtracts 6*p1, and negation is exact, so those are identical.
+        const double c3 = r(r(r(3.0 * r(p1 - p2)) + p3) - p0);
+        const double c2 = r(r(3.0 * r(p2 + p0)) - r(6.0 * p1));
+        const double c1 = r(3.0 * r(p1 - p0));
         return r(r(r(r(r(r(c3 * t) + c2) * t) + c1) * t) + p0);
     };
     return Point2{horner(seg.p0.x, seg.p1.x, seg.p2.x, seg.p3.x),
@@ -4080,16 +4908,125 @@ Point2 bezierDerivativeAt(const CurveSegment& seg, double t);
 Point2 bezierDerivativeAtFloat32(const CurveSegment& seg, double t)
 {
     const auto r = [](double v) { return static_cast<double>(static_cast<float>(v)); };
+    // *** UNVERIFIED ASYMMETRY, AND NO CAPTURE CAN CURRENTLY SEE IT. ***
+    //
+    // Degree 1 and 2 compute the derivative EXACTLY and round ONCE; degree 3
+    // below uses the power basis rounded PER STEP. bezierAtFloat32 -- the
+    // POSITION -- uses per-step for both, and says so, so the two functions
+    // disagree about the rule for the same segment.
+    //
+    // It is not cosmetic: on random quadratic control points the two rules give
+    // different float32 answers on *** 50.3% of inputs ***, by up to 1.8e-04.
+    //
+    // It is unmeasured because every quadratic segment in the captures has
+    // coordinates friendly enough that the rules agree. On the Luraph sample's
+    // own quadratic segment they agree at all 2049 sampled t, and its three
+    // measured GetTangentOnCurve rows are reproduced by BOTH -- so those rows
+    // cannot decide it, which is why this is a note and not a change. Altering
+    // it blind would move half of all quadratic tangents with no evidence.
+    //
+    // *** TO SETTLE IT: *** capture GetTangentOnCurve on a quadratic segment
+    // (one control point with a zero tangent) whose handles are NOT round
+    // numbers -- e.g. offsets like 3 and 7 against a 173-wide frame, so the
+    // pixel coordinates carry a fraction. One row decides it.
+    // *** SETTLED, from the Roblox binary rather than from a capture. *** The
+    // arc-length solver at rva 0x5129210 evaluates the derivative as
+    //
+    //     ((3*c3)*t + 2*c2)*t + c1        -- power basis, rounded PER STEP
+    //
+    // building 2*c2 with `addss xmm9,xmm9` and 3*c3 with `mulss ... 3.0`. For a
+    // degree-2 segment c3 is zero, so that is r(r(2*c2 * t) + c1) -- NOT the
+    // exact derivative rounded once, which is what this branch used to do.
+    //
+    // The sample's own GetTangentOnCurveArcLength(0.5) decides it. At the
+    // marched parameter t = 0.9111137986183167 on its quadratic segment:
+    //     round once  8 - 74*t  in double   -> -59.422420501708984
+    //     per step    r(-74*t) then + 8     -> -59.42242431640625   <- a client
+    // The note above asked for a capture with non-round handles to settle this;
+    // the binary answers it directly and the sample confirms it.
+    if (seg.degree == 2)
+    {
+        const auto horner2 = [&r, t](double p0, double p1, double p3) {
+            const double c1 = r(2.0 * r(p1 - p0));
+            const double c2 = r(r(p0 - r(2.0 * p1)) + p3);
+            const double d2 = r(c2 + c2);
+            return r(r(d2 * t) + c1);
+        };
+        return Point2{horner2(seg.p0.x, seg.p1.x, seg.p3.x),
+                      horner2(seg.p0.y, seg.p1.y, seg.p3.y)};
+    }
     if (seg.degree != 3)
     {
         const Point2 exact = bezierDerivativeAt(seg, t);
         return Point2{r(exact.x), r(exact.y)};
     }
     const auto horner = [&r, t](double p0, double p1, double p2, double p3) {
-        const double c3 = r(r(-p0 + r(3.0 * p1)) + r(r(-3.0 * p2) + p3));
-        const double c2 = r(r(3.0 * p0) + r(r(-6.0 * p1) + r(3.0 * p2)));
-        const double c1 = r(r(-3.0 * p0) + r(3.0 * p1));
-        return r(r(r(r(r(3.0 * c3) * t) + r(2.0 * c2)) * t) + c1);
+        // Same regrouping as bezierAt: (p3 - p0) + 3*(p1 - p2). The derivative
+        // shares the cubic's coefficients, so if the position needs this grouping
+        // the tangent does too -- and RBX_69 has 33 Roblox TOC values per shape to
+        // check it against rather than assume it.
+        // *** READ OUT OF THE STUDIO BINARY, not fitted. *** The coefficient
+        // builder is at RVA 0x51252d1 (RobloxStudioBeta version-268c7d941ba34c1a),
+        // found by the 3.0f/6.0f pair in the same code region as the arc-length
+        // solver's RK4 constant, and it writes c0..c3 into a struct as:
+        //     c0 = p0
+        //     c1 = 3*(p1 - p0)                    subss then mulss
+        //     c2 = 3*(p2 + p0) - 6*p1             addss, mulss, subss
+        //     c3 = (3*(p1 - p2) + p3) - p0        subss, mulss, addss, subss
+        // all float32 (ss), rounding at every step. Two of those differ from
+        // what this host used to do and they are NOT equivalent in float32:
+        //   c1 was (-3*p0) + (3*p1) -- scale then add, rather than subtract
+        //     then scale;
+        //   c3 was (p3-p0) + 3*(p1-p2) -- a different association of the same
+        //     four terms.
+        // c2 is unchanged in effect: the old form added -6*p1 where the binary
+        // subtracts 6*p1, and negation is exact, so those are identical.
+        const double c3 = r(r(r(3.0 * r(p1 - p2)) + p3) - p0);
+        const double c2 = r(r(3.0 * r(p2 + p0)) - r(6.0 * p1));
+        const double c1 = r(3.0 * r(p1 - p0));
+        // *** SOLVED FROM THE STUDIO BINARY, 2026-08-29. ***
+        // This was the last unexplained thing in Path2D and fitting could not
+        // close it, so the route is worth keeping.
+        //
+        // Two REAL client corpora disagreed about the cubic derivative --
+        // V15GT1 (26 curves) preferred (3*c3)*t, RBX_69 (4 shapes) preferred
+        // 3*(c3*t) -- and every explanation for the disagreement was measured
+        // and killed: not edit-vs-Play (EDITVAL1 matched Play-mode GT_126 12/12
+        // bit-exact), not a stale capture (RBX_69 re-captured today is
+        // BYTE-IDENTICAL to the 2026-08-25 file), not the frame size or the
+        // scale round trip (POW2FRAME ran one shape on 173x293, 256x256 and
+        // 512x512 and the position was exact on all three), not the shape of
+        // the evaluation, not the rounding depth. Twenty forms, none fitting
+        // both corpora. A DERIVSEP1 sweep then showed the client sitting
+        // strictly BETWEEN the two candidates, and an empirical single-rounding
+        // form (3*c3*t) fitted all four corpora better than either -- and was
+        // still wrong.
+        //
+        // It was wrong because NONE of those forms scales t. Reading the actual
+        // code settled in minutes what fitting could not settle at all, and the
+        // rule that follows is: when a numeric form resists four corpora, stop
+        // permuting and go read the binary.
+        //
+        // *** READ OUT OF THE BINARY: the 3 multiplies t, not c3. ***
+        // Evaluator at RVA 0x512591a, the cubic arm of the same routine whose
+        // linear arm is at 0x51258de (it branches on the degree tag the builder
+        // writes at [struct+0x20]):
+        //     mulss xmm0, 3.0      ; xmm0 = 3*t          <-- t is scaled, not c3
+        //     mulss xmm5, xmm0     ; c3 * (3*t)
+        //     addss xmm1, xmm1     ; 2*c2  (doubling, exact)
+        //     addss xmm1, xmm5     ; 2*c2 + c3*(3*t)
+        //     mulss xmm1, xmm9     ; * t
+        //     addss xmm1, xmm6     ; + c1
+        // so d = ((2*c2 + c3*(3*t)) * t) + c1, float32 throughout.
+        //
+        // This is why fitting could not settle it. Both candidates that the two
+        // client corpora seemed to argue for -- 3*(c3*t) and (3*c3)*t -- scale
+        // c3 or the product; NEITHER scales t, so neither was ever going to be
+        // right, and each was merely the better approximation on one corpus.
+        // An empirical single-rounding form (3*c3*t) fitted all four corpora
+        // better still and was also wrong, for the same reason.
+        const double scaledT = r(3.0 * t);
+        return r(r(r(r(2.0 * c2) + r(c3 * scaledT)) * t) + c1);
     };
     return Point2{horner(seg.p0.x, seg.p1.x, seg.p2.x, seg.p3.x),
                   horner(seg.p0.y, seg.p1.y, seg.p2.y, seg.p3.y)};
@@ -4457,7 +5394,12 @@ int Environment::Impl::dispatchPath2DMethod(
     {
         // The member exists on a client but is gated: saying it is not a valid
         // member is itself the tell, so this reports the capability error.
-        return raiseLuaError(state,
+        // BARE: a client's capability errors carry NO "chunk:line:" prefix, and
+        // these samples harvest error strings as fingerprint material, so a prefix
+        // Roblox omits is itself a mismatch. Measured on all three of the methods
+        // modelled here -- GetSegmentCount (RobloxScript), IsEdit and GetJobsInfo
+        // (Plugin) -- so it is the capability family, not one method.
+        return raiseBareLuaError(state,
             "The current thread cannot call 'GetSegmentCount' (lacking capability RobloxScript)");
     }
 
@@ -4498,15 +5440,62 @@ int Environment::Impl::dispatchPath2DMethod(
         return 0;
     }
 
+    // *** SUBSTITUTION HOOK for the Path2D queries (--path2d-substitute). ***
+    //
+    // A Luraph v15 sample cannot be instrumented from Lua: its runtime checks
+    // that Instance.new is the original C function via debug.info, and a Lua
+    // closure cannot fake "[C]", line -1 or the name. All five v15 samples carry
+    // it. So feeding a query a client's recorded answer has to happen here.
+    //
+    // The question it exists to answer is narrow: if the arc-length family
+    // returns a client's values, does the sample get further? That is worth
+    // knowing BEFORE the arc-length parameter map is solved, because it says
+    // whether the map is the whole remaining blocker or merely one of several.
+    //
+    // Off unless the flag is given, and it never fabricates: only queries listed
+    // in the file are substituted, and every other call computes as before.
+    if (vmCaptureHasPath2DSubstitutions())
+    {
+        const bool hasArgument = lua_isnumber(state, 2) != 0;
+        const double argument = hasArgument ? lua_tonumber(state, 2) : 0.0;
+        const std::string key =
+            vmCapturePath2DKey(method, hasArgument ? &argument : nullptr);
+        if (const std::vector<double>* replacement = vmCapturePath2DSubstitution(key))
+        {
+            if (method == "GetLength" && replacement->size() >= 1)
+            {
+                lua_pushnumber(state, (*replacement)[0]);
+                return 1;
+            }
+            if ((method == "GetPositionOnCurve" || method == "GetPositionOnCurveArcLength")
+                && replacement->size() >= 2)
+            {
+                // A position comes back as the parent-rectangle FRACTION, which is
+                // what the capture records, so the pair is used as the two scales.
+                pushValue(state, UDim2{{(*replacement)[0], 0}, {(*replacement)[1], 0}});
+                return 1;
+            }
+            if ((method == "GetTangentOnCurve" || method == "GetTangentOnCurveArcLength")
+                && replacement->size() >= 2)
+            {
+                pushValue(state, Vector2{(*replacement)[0], (*replacement)[1]});
+                return 1;
+            }
+        }
+    }
     // Curve queries do not report a Luau argument error. A client says
     // "Argument 1 missing or nil" for a missing one and "Unable to cast string
     // to float" for a wrong type -- note it counts the argument WITHOUT self.
     const auto readCurveParameter = [&](lua_State* target, int index) -> double {
+        // BARE, both of them: a client emits no "chunk:line:" prefix here either.
+        // Measured on the sample's own probe -- "Argument 1 missing or nil" and
+        // "Unable to cast string to float", neither prefixed. Same family as the
+        // capability errors and the Path2D zero-segment message.
         if (lua_isnoneornil(target, index))
-            raiseLuaError(target, "Argument 1 missing or nil");
+            raiseBareLuaError(target, "Argument 1 missing or nil");
         if (!lua_isnumber(target, index))
-            raiseLuaError(target, "Unable to cast %s to float",
-                          luaL_typename(target, index));
+            raiseBareLuaError(target, "Unable to cast "
+                + std::string(luaL_typename(target, index)) + " to float");
         return lua_tonumber(target, index);
     };
 
@@ -4545,10 +5534,19 @@ int Environment::Impl::dispatchPath2DMethod(
             const bool noLeft = isZero(to.leftTangent);
             const Point2 start = resolveUDim2(from.position, parentSize);
             const Point2 end = resolveUDim2(to.position, parentSize);
+            // EXPERIMENT (fu152): resolve the position and the tangent to pixels
+            // SEPARATELY and add, instead of adding in UDim2 space and resolving
+            // once. Same value in exact arithmetic, different in float32.
+            const auto addPixels = [](const Point2& a, const Point2& b) {
+                const auto r = [](double v) { return static_cast<double>(static_cast<float>(v)); };
+                return Point2{r(a.x + b.x), r(a.y + b.y)};
+            };
             const Point2 rightHandle =
-                resolveUDim2(addUDim2(from.position, from.rightTangent), parentSize);
+                addPixels(resolveUDim2(from.position, parentSize),
+                          resolveUDim2(from.rightTangent, parentSize));
             const Point2 leftHandle =
-                resolveUDim2(addUDim2(to.position, to.leftTangent), parentSize);
+                addPixels(resolveUDim2(to.position, parentSize),
+                          resolveUDim2(to.leftTangent, parentSize));
             if (noRight && noLeft)
                 segments.push_back(CurveSegment{start, start, end, end, 1});
             else if (noRight)
@@ -4561,7 +5559,7 @@ int Environment::Impl::dispatchPath2DMethod(
     }
 
     // t spans the whole path; segment i covers [i/n, (i+1)/n].
-    const auto locate = [&](double t) {
+    const auto locate = [&](double t, bool clampParam = true) {
         // The span product is computed in float32, and the parameter arrives as
         // a float32 too, so it is rounded BEFORE the multiply -- rounding only
         // the product gives a different span for a non-dyadic t, which is a few
@@ -4580,7 +5578,19 @@ int Environment::Impl::dispatchPath2DMethod(
         // evaluation instead. The earlier "dyadic t is exact" reading was a
         // consequence of that one path having 5 segments, not a law about t.
         // Do not add a dyadic special case on the strength of it.
-        const double span = asFloat32(asFloat32(std::clamp(t, 0.0, 1.0))
+        // Plain GetPositionOnCurve/GetTangentOnCurve CLAMP the parameter -- t = 2
+        // answers the endpoint on a client. The arc-length march, however, can
+        // return t > 1 near a cusp: a client's fixed 32-step RK4 is inaccurate
+        // where |C'| swings hard and OVERSHOOTS the end of the curve, evaluating
+        // the cubic past t = 1 (measured, rx = -0.0625: POCa lands 6.28 px beyond
+        // POC1 at u = 1, and host/client agree bit-for-bit up to the overshoot).
+        // So the arc-length callers pass clampParam = false and the overshoot
+        // flows into the Horner extrapolation; the low end is still floored at 0,
+        // and for any t in [0,1] the two branches are identical, so smooth curves
+        // -- where the march never returns t > 1 -- are unaffected.
+        const double bounded = clampParam ? std::clamp(t, 0.0, 1.0)
+                                          : std::max(t, 0.0);
+        const double span = asFloat32(asFloat32(bounded)
             * static_cast<double>(segments.size()));
         std::size_t index = static_cast<std::size_t>(span);
         if (index >= segments.size())
@@ -4627,19 +5637,84 @@ int Environment::Impl::dispatchPath2DMethod(
     // shortfall a client shows against exact arc length is itself absolute --
     // between 4e-05 and 9e-04 whether the curve is 350 long or 2700.
     //
-    // Fitted across nine measured lengths, at two different frame sizes: the
-    // seven probe curves in 1000x1000 and the sample's own path, open and
-    // closed, in 173x293. At 1.3e-6 the worst of the nine is 1.15 ulp, against
-    // 13.6 for the best relative constant. The cusp and the three S-curves stay
-    // exact at any tolerance, so they cost nothing either way.
+// *** REFITTED TWICE, AND BOTH TIMES BECAUSE THE CORPUS WAS TOO NARROW. ***
+//
+// It was 1.3e-6, fitted over nine SINGLE-SEGMENT lengths. The twenty sweep
+// shapes are one cubic with one control point moved, so they are one correlated
+// family rather than twenty independent facts.
+//
+// Three MULTI-SEGMENT paths now constrain it, and they are what pin it down:
+//
+//     the Luraph sample's real path   104x267, 3 control points, 2 segments
+//     an older six-point path         173x293, 5 segments
+//     that path closed                6 segments
+//
+//     deep_tol      sweep    2-seg    5-seg    closed
+//     1.2320e-06    13/20    1 ULP    exact    exact     <- was
+//     *** 1.2410e-06  13/20  exact    exact    exact     <- shipped ***
+//     1.2420e-06    12/20    exact    exact    exact
+//     1.2500e-06    13/20    exact    1 ULP    exact
+//     1.3000e-06     8/20    exact    1 ULP    1 ULP
+//
+// All three are exact only on [1.2400e-06, 1.2420e-06] -- a window a tenth the
+// width of the one two shapes gave -- and this is its middle. *** Every earlier
+// value, including the one fitted to two of the three, sits outside it. ***
+//
+// The sweep score is unchanged at 13/20 and the worst case is 1 ULP, so the
+// third shape cost nothing and closed a row that was 1 ULP high.
+//
+// A fit either way -- the true constant is not known. What keeps changing is how
+// many genuinely independent shapes are in the corpus.
+//
+// The ROOT threshold is measured and unaffected: swept 3e-05 to 1e-04, no
+// multi-segment shape moves.
+//
+// The earlier reading that the threshold "scales tenfold with a tenfold frame"
+// came from the S-curves, which are flat at ANY tolerance -- so that experiment
+// never constrained this at all.
+    constexpr double kFlatnessTolerance = 1.2410e-6;
+    // THE ROOT TEST USES A DIFFERENT, MUCH LOOSER THRESHOLD -- MEASURED, not fitted.
     //
-    // The earlier reading that the threshold "scales tenfold with a tenfold
-    // frame" came from the S-curves, which are flat on the first test at ANY
-    // tolerance -- so that experiment never constrained this at all.
-    constexpr double kFlatnessTolerance = 1.3e-6;
+    // A client's whole-segment flatness threshold was pinned directly by walking a
+    // near-S curve's root excess across the decision boundary and watching
+    // GetLength step from the bare chord to the subdivided length:
+    //
+    //     still the chord at root excess 4.577756e-05
+    //     subdivided     at root excess 4.582398e-05
+    //
+    // so a client's root threshold is inside that 0.1%-wide bracket, and this
+    // constant is its midpoint. It is 35x LOOSER than the value used deeper.
+    //
+    // WHY THE TWO DIFFER, and why this is not a fudge: applying the measured root
+    // value at every depth is off by 295 ULP on the twenty shapes whose lengths we
+    // have from a client, where 1.3e-6 is off by 2. Applying 1.3e-6 at the root
+    // subdivides curves a client returns the chord for. Both numbers come from a
+    // client and no single threshold reproduces both -- scaling by chord, chord^2,
+    // sqrt(chord) and by the cell's parameter span to any power were all tried and
+    // all fail on one side or the other.
+    //
+    // WHAT WAS WRONG BEFORE THIS, and it was not a last-bit error: any curve whose
+    // ROOT excess landed between 1.3e-6 and 4.58e-05 was subdivided here and
+    // returned as the chord by a client. On the measured example that is 541.36
+    // against 512 -- 29 px, 5.7% of the length. The band was never probed because
+    // ordinary curves sit far above it and exact S-curves sit at zero; it takes a
+    // curve deliberately placed between the two.
+    //
+    // The deeper thresholds cannot be pinned the same way, and that is a property
+    // of the criterion rather than a gap in the data: the threshold BOUNDS the
+    // length a cell loses by stopping, so changing it at depth 1 moves the total by
+    // about 2 ULP whatever it is. The root is visible only because a root pass
+    // collapses the entire curve to its chord, and on an S-curve that gap is 29 px
+    // rather than 2 ULP. So this split is checked where it is checkable: it changes
+    // NO measured length -- 26 of them, 11 exact and worst 2 ULP, identical before
+    // and after -- and it repairs every row of the ladder.
+    constexpr double kRootFlatnessTolerance = 4.5800e-05;
     std::vector<double> sampleT;      // global t at each polyline vertex
     std::vector<double> cumulative;   // arc length up to that vertex
     double totalLength = 0.0;
+    // Each piece's own reported length (float32), kept so the t = 1 run-off walk
+    // in byArcLength does not re-subdivide every segment on every query.
+    std::vector<float> segmentReported;
     // Only GetLength and the two ArcLength queries need this, so it is built on
     // first use -- a plain GetPositionOnCurve should not pay for a subdivision
     // that can run to hundreds of vertices.
@@ -4679,7 +5754,9 @@ int Environment::Impl::dispatchPath2DMethod(
                 const double secondY = b.y - mid.y;
                 const double halves = std::sqrt(firstX * firstX + firstY * firstY)
                                     + std::sqrt(secondX * secondX + secondY * secondY);
-                if (span.depth >= 20 || halves - chord <= kFlatnessTolerance)
+                const double flatnessLimit =
+                    span.depth == 0 ? kRootFlatnessTolerance : kFlatnessTolerance;
+                if (span.depth >= 20 || halves - chord <= flatnessLimit)
                 {
                     totalLength += chord;
                     sampleT.push_back(base + span.to * segmentSpan);
@@ -4693,6 +5770,36 @@ int Environment::Impl::dispatchPath2DMethod(
                 pending.push_back(Span{span.from, middle, span.depth + 1});
             }
         }
+        // *** totalLength is then REPLACED by Roblox's own figure. *** The walk
+        // above still builds sampleT/cumulative, which other things read, but the
+        // number GetLength reports and the number the arc target is scaled by must
+        // be a client's, and the flatness walk lands one float32 ULP away on 6 of
+        // the 10 P145 shapes (83.397430419921875 against a client's
+        // 83.397422790527344). That ULP is not cosmetic: it feeds u*totalLength
+        // into a 32-step march, and substituting a client's length into the march
+        // offline takes rx=+0.37 from 151 to 255 of 255 bit-exact POCa values.
+        // Roblox sums the per-segment lengths in FLOAT32, rounding after each add,
+        // not in double with a single round at the end. Measured against a client:
+        // the sample's open 5-segment path sums to 349.68853759765625 under
+        // float32 accumulation and 349.68850708007812 (one ULP low) under double.
+        // It is invisible on 1- and 2-segment paths (RBX_126 stays
+        // 109.99821472167969, the closed 6-segment path stays 394.49200439453125)
+        // and shows only on longer paths where the intermediate roundings pile up.
+        // The ULP is not cosmetic: totalLength feeds the arc-length target
+        // u * totalLength, and whether the reported length lands inside the true
+        // arc (stop short) or past it (wrap) at t = 1 turns on exactly this bit --
+        // it is why a client wraps the sample path's POCarc(1) back to the first
+        // control point where this host used to stop a hair short of the end.
+        float robloxTotal = 0.0f;
+        segmentReported.clear();
+        segmentReported.reserve(segments.size());
+        for (const CurveSegment& segment : segments)
+        {
+            const float pieceLength = static_cast<float>(robloxSegmentLength(segment));
+            segmentReported.push_back(pieceLength);
+            robloxTotal = static_cast<float>(robloxTotal + pieceLength);
+        }
+        totalLength = static_cast<double>(robloxTotal);
     };
 
     // The distance is walked along the TRUE curve, even when the length
@@ -4807,6 +5914,19 @@ int Environment::Impl::dispatchPath2DMethod(
     // then nothing else at all, so it is not what stops the sample.
 
     // Turn a fraction of arc length into the uniform t that reaches it.
+    // *** THE ARC-LENGTH WALK'S OWN (piece, t-in-piece) PAIR, CARRIED WHOLE. ***
+    // byArcLength packs its answer into one global parameter, (index + local)/n,
+    // and the caller used to hand that to locate(), which recovers the pair with
+    // f32(f32(t) * n). That round trip is LOSSLESS ONLY WHEN n IS A POWER OF TWO
+    // -- which is exactly why curve 126 (2 pieces) and every single-piece shape
+    // were bit-exact while curve 118 (5 pieces) was not. Measured on 118: the
+    // repack moved `local` by 4.5e-08 at u=0.2 and 1.2e-07 at u=1/3, and the
+    // derivative at the TRUE local reproduces a real client exactly. So the march
+    // and the evaluation were both already right; the packing was destroying the
+    // answer between them. Keep the pair.
+    std::size_t arcIndex = 0;
+    double arcLocal = 0.0;
+    bool arcResolved = false;
     const auto byArcLength = [&](double t) {
         ensureLength();
         ensureWalk();
@@ -4848,53 +5968,108 @@ int Environment::Impl::dispatchPath2DMethod(
         // outlier among ten, and it disagrees with a five-segment path in the
         // same probe that lands at the end, so it wants re-measuring before
         // anything is built to reproduce it.
-        double target = clamped * totalLength;
+        // The arc-length walk wraps in DISTANCE: t * totalLength is taken modulo
+        // the walkable length. totalLength comes from the flatness walk and can
+        // OVERSTATE the curve; where it does, t=1 runs past the end and comes back.
+        //
+        // WHAT THIS DOES AND DOES NOT EXPLAIN, because a previous version of this
+        // comment overclaimed. It reproduces S1 (RBX_69, 1 segment), where a client
+        // answers 0.99999445676803589 at t=1 -- near the END -- to within a few ULP.
+        // It does NOT reproduce the sample's own 5-segment path, where a client
+        // answers the FIRST control point at t=1 (RBX_18 sweep, bit-identical to
+        // POCarc(0)) and this returns a point near the end.
+        //
+        // A parameter-space frac(t) gets the sample path right and S1 wrong by 1.0;
+        // that was shipped briefly and withdrawn. Both rules are half-right, so a
+        // third mechanism exists and neither should be treated as settled.
+        // Formed in FLOAT32, as a client does. The march that consumes this runs
+        // 32 RK4 steps off it, so a double-precision product here leaves the
+        // largest-arc query a few ULP out even when the integration itself is
+        // right -- it was the last of the sample's four scalars to disagree.
+        double target = static_cast<double>(asFloat32(clamped) == 0.0 ? 0.0f
+                        : static_cast<float>(asFloat32(clamped))
+                          * static_cast<float>(asFloat32(totalLength)));
+        if (trueLength > 0.0 && target > trueLength)
+            target = std::fmod(target, trueLength);
         if (!std::isfinite(target))
             return 0.0;
         if (target < 0.0)
             target = 0.0;
+        // ZERO DISTANCE IS THE START, EXACTLY. The bisection below always runs
+        // its full 24 steps and returns the midpoint of the surviving bracket,
+        // so a target of 0 converged to a tiny POSITIVE parameter -- 5.6e-10 --
+        // and GetPositionOnCurveArcLength(0) answered a point just off the
+        // start. A client answers 0. Measured, RBX_69.
+        //
+        // Only the zero end is special-cased: at u=1 a client does NOT land on
+        // the end either (0.99999445676803589 on the same shape), so there is no
+        // matching short circuit at the top and adding one would be wrong.
+        if (target <= 0.0)
+            return 0.0;
         if (target > trueLength)
             target = trueLength;
-        // Which segment holds it, then which panel, then bisect inside the panel
-        // on the integral itself.
-        std::size_t index = segments.size() - 1;
-        for (std::size_t candidate = 0; candidate < segments.size(); ++candidate)
+        // THE t = 1 WRAP. A client walks the pieces subtracting each piece's own
+        // REPORTED length from the remaining distance, in float32. On a path whose
+        // float32-accumulated GetLength comes out a hair ABOVE the exact sum of its
+        // pieces, that walk consumes every piece and still has a sliver left over --
+        // it has run off the end of the path -- and a client then answers the START.
+        // Measured: the sample's 5-segment path reports 349.68853759765625 while its
+        // pieces sum to 349.68851852416992, so at t = 1 the walk ends 1.9e-05 past
+        // the last piece and a client answers its first control point exactly
+        // ({0.25, 0.023890785872936249}, RBX_18/RBX_23), where this host used to
+        // stop a hair short of the end.
+        //
+        // This CANNOT fire on a single-segment path: there `rem > segLen` is false
+        // on the first test, so the straight (lands at the end), the scale shapes
+        // (stop short) and the cusp (overshoot past t = 1) are untouched -- all
+        // three are bit-exact against a client and must stay that way. It also
+        // cannot fire away from the end, since the leftover only appears once every
+        // piece has been consumed. n-segment straights are exact under the
+        // subtraction (160+160, 80+80+80+80) and so do not wrap either.
+        // *** THE SAME WALK ALSO LOCATES THE PIECE AND MEASURES THE ARC INTO IT. ***
+        // It used to be run only to detect the run-off, and then the piece index and
+        // the remaining distance were recomputed from segmentStart/panelPrefix --
+        // i.e. from the TRUE arc, integrated per panel in double. Those are two
+        // different numbers, and handing the march the wrong one moves the answer:
+        // the reported piece lengths are float32 and the subtraction is float32, so
+        // the arc a client marches into piece N carries N roundings this host was
+        // not making. Invisible on a 1- or 2-piece curve, visible by 1e-4 on five:
+        // curve 118 (the 5-CP path, GetLength 349.68853759765625) had all four of
+        // its arc-length answers off against a real client -- e.g.
+        // GetTangentOnCurveArcLength(0.5) 71.333442687988281 against 71.333564758300781 --
+        // while its eight non-arc-length answers were already bit-exact.
+        //
+        // A single-segment path is unaffected by construction: the loop breaks on
+        // its first test, rem is the (already float32) target, and segmentStart[0]
+        // is zero, so both forms give the same number. That is what keeps the cusp,
+        // straight and scale shapes exactly where they were.
+        float rem = static_cast<float>(target);
+        std::size_t index = 0;
+        for (; index < segmentReported.size(); ++index)
         {
-            if (target < segmentStart[candidate] + panelPrefix[candidate].back())
-            {
-                index = candidate;
+            const float pieceLength = segmentReported[index];
+            if (!(rem > pieceLength))
                 break;
-            }
+            rem = static_cast<float>(rem - pieceLength);
         }
-        double remaining = target - segmentStart[index];
-        const std::vector<double>& prefix = panelPrefix[index];
-        int panel = kArcPanels - 1;
-        for (int candidate = 0; candidate < kArcPanels; ++candidate)
+        // Every piece consumed with distance still in hand: the walk ran off the end
+        // of the path. A client answers the START -- see the t = 1 wrap above.
+        if (index >= segmentReported.size())
         {
-            if (remaining < prefix[candidate + 1])
-            {
-                panel = candidate;
-                break;
-            }
+            arcIndex = 0;
+            arcLocal = 0.0;
+            arcResolved = true;
+            return 0.0;
         }
-        remaining -= prefix[panel];
-        double low = static_cast<double>(panel) / kArcPanels;
-        double high = static_cast<double>(panel + 1) / kArcPanels;
-        for (int step = 0; step < 24; ++step)
-        {
-            const double middle = (low + high) / 2.0;
-            const double reached = arcOver(segments[index], low, middle);
-            if (reached < remaining)
-            {
-                remaining -= reached;
-                low = middle;
-            }
-            else
-            {
-                high = middle;
-            }
-        }
-        const double local = (low + high) / 2.0;
+
+        // A client MARCHES the parameter from the START OF THE PIECE -- see
+        // marchArcRK4 above -- so the arc handed to it is what the walk has left,
+        // not a slice of a doubly-integrated total.
+        const double remaining = static_cast<double>(rem);
+        const double local = marchArcRK4(segments[index], remaining);
+        arcIndex = index;
+        arcLocal = local;
+        arcResolved = true;
         return (static_cast<double>(index) + local) / static_cast<double>(segments.size());
     };
 
@@ -4934,7 +6109,26 @@ int Environment::Impl::dispatchPath2DMethod(
             pushValue(state, UDim2{});
             return 1;
         }
-        const auto [index, local] = locate(t);
+        // THE LAST THREE DIVERGENT VALUES IN THE WHOLE PATH2D SURFACE LIVE HERE
+        // (2026-08-29). After the binary-derived coefficients, RBX_69 is 0/532
+        // and V15GT1 is 3/300; those three are all GetPositionOnCurveArcLength,
+        // 4-5 ULP, on v15_inf2 u=2/3, v15_s3 u=0.375 and v15_s4 u=4/7.
+        //
+        // ALREADY NARROWED, so start here rather than from scratch:
+        //   * GetPositionOnCurve is 0/82 -- bezierAt and the /parentSize
+        //     conversion below are both exact, and this line is shared.
+        //   * GetTangentOnCurveArcLength is 0/66 -- so the ARC MARCH and the
+        //     carried (arcIndex, arcLocal) pair are right where the tangent can
+        //     see them.
+        // Same evaluator, same conversion, same carried pair, and only the
+        // position differs: what is left is a sub-ULP difference in the marched
+        // parameter that the position surfaces and the tangent does not. Worth
+        // checking first whether those three arc targets land near a SEGMENT
+        // BOUNDARY, where an index chosen one piece early or late moves the
+        // position while barely moving the tangent.
+        const auto located = locate(t, method == "GetPositionOnCurve");
+        const std::size_t index = arcResolved ? arcIndex : located.first;
+        const double local = arcResolved ? arcLocal : located.second;
         const Point2 position = bezierAt(segments[index], local);
         // Reported as a fraction of the parent rectangle, which is why the
         // answer depends on the parent at all.
@@ -4965,7 +6159,9 @@ int Environment::Impl::dispatchPath2DMethod(
         {
             t = byArcLength(t);
         }
-        const auto [index, local] = locate(t);
+        const auto located = locate(t, method == "GetTangentOnCurve");
+        const std::size_t index = arcResolved ? arcIndex : located.first;
+        const double local = arcResolved ? arcLocal : located.second;
         // Roblox answers a Vector2 in parent pixels, per segment: the derivative
         // with respect to this segment's own parameter.
         const Point2 derivative = bezierDerivativeAtFloat32(segments[index], local);
@@ -5058,11 +6254,19 @@ int Environment::Impl::dispatchPath2DMethod(
                 }
             }
         }
-        // The inflation is (Thickness + 1) / 2 per side. The per-unit half is
-        // measured -- a client's bounds move exactly 0.5 per side for each unit
-        // of Thickness -- and the extra half-unit is fitted to the three
-        // measured rows (thickness 1, 2 and 20), which all sit one half-unit
-        // wider than Thickness/2 alone would give.
+        // The inflation is (Thickness + 1) / 2 per side.
+        //
+        // *** NO LONGER A FITTED CONSTANT. *** It was fitted to three measured
+        // rows; solving the curve extremes exactly and differencing against a
+        // client's box derives it directly -- 1.0 per side at Thickness 1, 1.5 at
+        // 2, 10.5 at 20. The MAX corner is reproduced exactly on both components,
+        // which is what confirms the box logic and the turning-point solve as
+        // well as this constant.
+        //
+        // The MIN corner is still about 2 ULP out, and a client is not
+        // float32(exact) either -- it sits ~1 ULP below on X and ~0.5 above on Y,
+        // opposite directions, so it is a float32 grouping rather than a rounding
+        // mode. Two components is too thin to identify one; see CLI REPLY 202.
         double thicknessValue = 1.0;
         if (const Value* thickness = self->property("Thickness"))
             if (const double* value = std::get_if<double>(thickness))
@@ -5130,7 +6334,19 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
     }
     if (method == "QueryDescendants")
     {
-        const char* selectorText = lua_isnoneornil(state, 2) ? "" : luaL_checkstring(state, 2);
+        // A MISSING OR NON-STRING SELECTOR IS AN ERROR, not an empty selector.
+        // This host accepted nil and no-argument alike and answered zero results,
+        // where a client raises. An empty STRING is still legal and still matches
+        // nothing -- that distinction is what the capture shows. Measured, RBX_20.
+        if (lua_isnoneornil(state, 2))
+            return raiseBareLuaError(state, lua_gettop(state) < 2
+                ? "missing argument #2 (string expected)"
+                : "invalid argument #2 (string expected, got nil)");
+        if (!lua_isstring(state, 2))
+            return raiseBareLuaError(state,
+                std::string("invalid argument #2 (string expected, got ")
+                + luaL_typename(state, 2) + ")");
+        const char* selectorText = lua_tostring(state, 2);
         std::vector<SelectorBranch> branches;
         try
         {
@@ -5138,7 +6354,11 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         }
         catch (const SelectorParseError& failure)
         {
-            return raiseLuaError(state, "%s", failure.message.c_str());
+            // A client raises selector parse errors WITHOUT a chunk:line prefix.
+            // The message text was already right on all 24 captured cases and the
+            // parse results all match; only the raise site was wrong, which made
+            // every one of them differ on comparison. Measured, RBX_20.
+            return raiseBareLuaError(state, failure.message);
         }
 
         // An empty selector matches nothing on a client -- it does not mean
@@ -5248,7 +6468,7 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         pushInstance(state, current);
         return 1;
     }
-    if (method == "IsA")
+    if (method == "IsA" || method == "isA")   // isA: the deprecated alias
     {
         // Roblox uses its own wording for a missing/nil Instance-method argument.
         if (lua_isnoneornil(state, 2))
@@ -5302,6 +6522,70 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         pushSignal(state, self, "PropertyChanged:" + std::string(luaL_checkstring(state, 2)));
         return 1;
     }
+    // *** THE STYLESHEET ACCESSORS. *** Reachable on a client (Security=None in
+    // the API dump) and absent here, so an ordinary call was a nil index rather
+    // than a working query.
+    //
+    // This host models no StyleSheets, so nothing is ever styled: GetStyled
+    // answers nil and the change signal never fires, which is what a client does
+    // for an instance no rule applies to. *** The SIGNATURES are from the API
+    // dump and the RETURNS are unverified *** -- nothing has captured a client
+    // with a StyleSheet attached, and answering nil is the honest floor rather
+    // than an invented value.
+    // *** RETURNS DOCUMENTED, NOT MEASURED. *** This host does not resimulate and
+    // has no prediction, so IsResimulating is false and the rest are no-ops --
+    // which is what a client reports for a session with neither. Being absent was
+    // the defect; the values should be captured before anything relies on them.
+    if (method == "GetMass" || method == "getMass")
+    {
+        const Value* mass = self->property("Mass");
+        const double* found = mass ? std::get_if<double>(mass) : nullptr;
+        lua_pushnumber(state, found ? *found : 0.0);
+        return 1;
+    }
+    if (method == "GetRenderCFrame")
+    {
+        const Value* frame = self->property("CFrame");
+        pushValue(state, frame ? *frame : Value{CFrame{}});
+        return 1;
+    }
+    if (method == "MakeJoints" || method == "makeJoints"
+        || method == "BreakJoints" || method == "breakJoints")
+        return 0;   // no joint system here, so there is nothing to make or break
+    if (method == "GetConnectedParts" || method == "GetJoints"
+        || method == "GetTouchingParts" || method == "GetNoCollisionConstraints")
+    {
+        lua_newtable(state);
+        return 1;
+    }
+    if (method == "IsGrounded")
+    {
+        lua_pushboolean(state, 0);
+        return 1;
+    }
+    if (method == "IsResimulating")
+    {
+        lua_pushboolean(state, 0);
+        return 1;
+    }
+    if (method == "GetPredictionStatus" || method == "SetPredictionMode"
+        || method == "BindToSimulation" || method == "CreateWebStreamClient" || method == "GetLayoutNodeTree")
+    {
+        lua_pushnil(state);
+        return 1;
+    }
+    if (method == "GetStyled")
+    {
+        luaL_checkstring(state, 2);        // name; selector is optional
+        lua_pushnil(state);
+        return 1;
+    }
+    if (method == "GetStyledPropertyChangedSignal")
+    {
+        pushSignal(state, self,
+            "StyledPropertyChanged:" + std::string(luaL_checkstring(state, 2)));
+        return 1;
+    }
     if (method == "GetAttributeChangedSignal")
     {
         pushSignal(state, self, "AttributeChanged:" + std::string(luaL_checkstring(state, 2)));
@@ -5336,6 +6620,58 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
             pushValue(state, value);
             lua_setfield(state, -2, name.c_str());
         }
+        return 1;
+    }
+    // THE TAG METHODS EXIST ON AN INSTANCE, NOT ONLY ON CollectionService.
+    //
+    // These four were in the member-name list, so `type(part.HasTag)` answered
+    // "function" and a probe checking for their presence was satisfied -- but
+    // nothing dispatched them, so the CALL raised "HasTag is not a valid member
+    // of Part". Present-but-uncallable is the worst of both: it passes a
+    // capability check and then fails at the point of use.
+    //
+    // They share the CollectionService tag store, so a tag added through either
+    // route is visible from the other. Measured, RBX_20.
+    if (method == "AddTag" || method == "RemoveTag" || method == "HasTag")
+    {
+        const std::string tag = luaL_checkstring(state, 2);
+        auto& instanceTags = tags[self->id()];
+        if (method == "HasTag")
+        {
+            lua_pushboolean(state, instanceTags.count(tag) != 0);
+            return 1;
+        }
+        if (method == "AddTag")
+        {
+            if (instanceTags.insert(tag).second)
+                fireSignal(model.getService("CollectionService"), "TagAdded:" + tag,
+                           [&](lua_State* callbackState) {
+                               pushInstance(callbackState, self);
+                               return 1;
+                           });
+        }
+        else if (instanceTags.erase(tag) != 0)
+        {
+            fireSignal(model.getService("CollectionService"), "TagRemoved:" + tag,
+                       [&](lua_State* callbackState) {
+                           pushInstance(callbackState, self);
+                           return 1;
+                       });
+        }
+        return 0;
+    }
+    if (method == "GetTags")
+    {
+        const auto found = tags.find(self->id());
+        const std::size_t count = found == tags.end() ? 0 : found->second.size();
+        lua_createtable(state, static_cast<int>(count), 0);
+        int index = 1;
+        if (found != tags.end())
+            for (const std::string& tag : found->second)
+            {
+                lua_pushlstring(state, tag.data(), tag.size());
+                lua_rawseti(state, -2, index++);
+            }
         return 1;
     }
     if (method == "PivotTo" || method == "SetPrimaryPartCFrame")
@@ -5432,6 +6768,9 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         };
 
         Vector3 centre;
+        // The query box carries an ORIENTATION as well as a centre. Ignoring it
+        // made a rotated query box behave as its axis-aligned bounds.
+        std::array<double, 9> basis{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
         Vector3 half;
         std::shared_ptr<Instance> subject;
         if (method == "GetPartBoundsInBox")
@@ -5441,6 +6780,7 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
             if (!frame)
                 return raiseLuaTypeError(state, 2, "CFrame");
             centre = frame->position;
+            basis = frame->rotation;
             const Vector3 size = checkVector3(state, 3);
             half = Vector3{size.x / 2.0, size.y / 2.0, size.z / 2.0};
         }
@@ -5454,6 +6794,8 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         {
             subject = readInstance(state, 2);
             centre = centreOf(subject);
+            if (const Value* value = subject ? subject->property("CFrame") : nullptr)
+                basis = valueToCFrame(*value).rotation;
             const Vector3 size = sizeOf(subject);
             half = Vector3{size.x / 2.0, size.y / 2.0, size.z / 2.0};
         }
@@ -5466,6 +6808,7 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         bool filtered = false;             // was a list given at all
         std::vector<const Instance*> listed;
         std::size_t maxParts = 0;
+        bool respectCanCollide = false;
         if (RecordBox* params = testRecordBox(state, paramsIndex);
             params && (params->typeName == "OverlapParams"
                        || params->typeName == "RaycastParams"))
@@ -5476,6 +6819,11 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
                 {
                     if (const auto* item = std::get_if<EnumValue>(&field.value))
                         include = item->itemName == "Include";
+                }
+                else if (field.name == "RespectCanCollide")
+                {
+                    if (const auto* flag = std::get_if<bool>(&field.value))
+                        respectCanCollide = *flag;
                 }
                 else if (field.name == "MaxParts")
                 {
@@ -5526,21 +6874,76 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         {
             if (!part || !part->isA("BasePart") || part == subject)
                 continue;
-            // CanQuery takes a part out of every spatial query, this one
-            // included -- the same gate the casts apply.
-            if (const Value* canQuery = part->property("CanQuery"))
-                if (const bool* flag = std::get_if<bool>(canQuery); flag && !*flag)
-                    continue;
+            // *** CanQuery DOES NOT GATE THE BOUNDS QUERIES. *** This host skipped
+            // any part with CanQuery=false, and a client returns it: with the flag
+            // cleared on one of four parts a client still answers all four.
+            // Measured, RBX_20. The casts keep their own CanQuery gate.
+            //
+            // RespectCanCollide, by contrast, IS honoured and was ignored here --
+            // with it set and CanCollide cleared on one part, a client drops that
+            // part and this host kept it.
+            if (respectCanCollide)
+                if (const Value* canCollide = part->property("CanCollide"))
+                    if (const bool* flag = std::get_if<bool>(canCollide); flag && !*flag)
+                        continue;
             // An Include filter with an empty list matches nothing -- it is a
             // list of what to keep, and it keeps none of it.
             if (filtered && include != isListed(part))
                 continue;
             const Vector3 other = centreOf(part);
             const Vector3 size = sizeOf(part);
-            const bool overlaps =
-                std::fabs(other.x - centre.x) <= half.x + size.x / 2.0 &&
-                std::fabs(other.y - centre.y) <= half.y + size.y / 2.0 &&
-                std::fabs(other.z - centre.z) <= half.z + size.z / 2.0;
+            // *** ORIENTED boxes, by the separating-axis test. *** Both the query
+            // box and the part carry a rotation, and comparing axis-aligned
+            // extents made a rotated thin part a much bigger target than it is:
+            // a probe placed beside a 45-degree bar hit it here and misses on a
+            // client. Measured, RBX_20.
+            //
+            // Fifteen candidate axes: the three faces of each box and the nine
+            // cross products of their edges. A gap on any one of them means no
+            // overlap. Parallel edges give a zero-length cross product, which is
+            // skipped rather than normalised.
+            std::array<double, 9> otherBasis{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+            if (const Value* value = part->property("CFrame"))
+                otherBasis = valueToCFrame(*value).rotation;
+            const Vector3 otherHalf{size.x / 2.0, size.y / 2.0, size.z / 2.0};
+            const auto axisOf = [](const std::array<double, 9>& r, int column) {
+                return Vector3{r[column], r[column + 3], r[column + 6]};
+            };
+            const auto dot = [](const Vector3& a, const Vector3& b) {
+                return a.x * b.x + a.y * b.y + a.z * b.z;
+            };
+            const auto cross = [](const Vector3& a, const Vector3& b) {
+                return Vector3{a.y * b.z - a.z * b.y,
+                               a.z * b.x - a.x * b.z,
+                               a.x * b.y - a.y * b.x};
+            };
+            const Vector3 delta{other.x - centre.x, other.y - centre.y, other.z - centre.z};
+            const std::array<Vector3, 3> queryAxes{axisOf(basis, 0), axisOf(basis, 1),
+                                                   axisOf(basis, 2)};
+            const std::array<Vector3, 3> partAxes{axisOf(otherBasis, 0), axisOf(otherBasis, 1),
+                                                  axisOf(otherBasis, 2)};
+            const std::array<double, 3> queryHalf{half.x, half.y, half.z};
+            const std::array<double, 3> partHalf{otherHalf.x, otherHalf.y, otherHalf.z};
+            const auto separated = [&](const Vector3& axis) {
+                const double length = std::sqrt(dot(axis, axis));
+                if (length < 1e-9)
+                    return false;   // parallel edges span no candidate axis
+                double reach = 0.0;
+                for (int k = 0; k < 3; ++k)
+                    reach += queryHalf[k] * std::fabs(dot(queryAxes[k], axis))
+                           + partHalf[k] * std::fabs(dot(partAxes[k], axis));
+                return std::fabs(dot(delta, axis)) > reach + 1e-9;
+            };
+            bool overlaps = true;
+            for (int k = 0; k < 3 && overlaps; ++k)
+            {
+                if (separated(queryAxes[k]) || separated(partAxes[k]))
+                    overlaps = false;
+            }
+            for (int a = 0; a < 3 && overlaps; ++a)
+                for (int b = 0; b < 3 && overlaps; ++b)
+                    if (separated(cross(queryAxes[a], partAxes[b])))
+                        overlaps = false;
             if (!overlaps)
                 continue;
             hits.push_back(part);
@@ -5549,6 +6952,83 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         }
         pushInstanceArray(state, hits);
         return 1;
+    }
+
+    // Camera projection. A sample that draws an ESP calls this every frame and
+    // stopped on "WorldToViewportPoint is not a valid member of Camera", which
+    // no client answers -- the API dump lists it with Security None.
+    //
+    // This is the real perspective projection, not a stub, because every input
+    // it needs is already modelled: the Camera carries CFrame, FieldOfView and
+    // ViewportSize, so answering a constant would be a worse lie than the error
+    // it replaces. Roblox's camera looks down its own -Z with +Y up, and
+    // FieldOfView is the VERTICAL angle in degrees, so the horizontal extent
+    // follows from the viewport's aspect ratio.
+    //
+    // Returns (Vector3 position, bool onScreen). Z is the depth in studs along
+    // the view direction and stays NEGATIVE behind the camera, which is what
+    // callers test; onScreen additionally requires the point to land inside the
+    // viewport rectangle. VIEWPORT coordinates, so no GUI inset is applied --
+    // that is WorldToScreenPoint's job and it is a separate member.
+    // TextBox focus. Nothing in this host takes keyboard focus, so the honest
+    // answer is false -- and false is what a client answers for a TextBox the
+    // user has not clicked into, which is every TextBox here.
+    if (method == "IsFocused")
+    {
+        lua_pushboolean(state, 0);
+        return 1;
+    }
+    // Layout passes. This host does not render, so there is nothing to lay
+    // out; accepting them and doing nothing is what lets a GUI finish
+    // building, where raising stopped it mid-construction.
+    if (method == "ApplyLayout" || method == "SetCustomSortFunction"
+        || method == "ResetScrollVelocity")
+        return 0;
+    if (method == "GetScrollVelocity")
+    {
+        pushValue(state, Vector2{0.0, 0.0});
+        return 1;
+    }
+
+    if (method == "WorldToViewportPoint" && self && self->className() == "Camera")
+    {
+        const Vector3 world = checkVector3(state, 2);
+        const Value* cframeValue = self->property("CFrame");
+        const CFrame camera = cframeValue ? valueToCFrame(*cframeValue) : CFrame{};
+        const Value* viewportValue = self->property("ViewportSize");
+        const Vector2 viewport = viewportValue ? valueToVector2(*viewportValue)
+                                               : Vector2{1280.0, 720.0};
+        const Value* fovValue = self->property("FieldOfView");
+        const double fov = fovValue ? valueToNumber(*fovValue, 70.0) : 70.0;
+
+        // World offset expressed in the camera's own axes. The rotation array is
+        // row-major with the basis vectors in its COLUMNS, so projecting onto an
+        // axis is a dot with that column.
+        const Vector3 d{world.x - camera.position.x,
+                        world.y - camera.position.y,
+                        world.z - camera.position.z};
+        const auto& m = camera.rotation;
+        const double localX = d.x * m[0] + d.y * m[3] + d.z * m[6];
+        const double localY = d.x * m[1] + d.y * m[4] + d.z * m[7];
+        const double localZ = d.x * m[2] + d.y * m[5] + d.z * m[8];
+        const double depth = -localZ;   // looking down -Z
+
+        const double halfHeight = std::tan(fov * 0.5 * 3.14159265358979323846 / 180.0);
+        const double aspect = viewport.y != 0.0 ? viewport.x / viewport.y : 1.0;
+        // Behind the camera (or exactly on the plane) there is no projection;
+        // Roblox still returns a point, so divide by the magnitude and let the
+        // sign of depth carry the "behind" information.
+        const double scale = depth != 0.0 ? depth : 1e-6;
+        const double ndcX = localX / (scale * halfHeight * aspect);
+        const double ndcY = localY / (scale * halfHeight);
+        const double screenX = (ndcX * 0.5 + 0.5) * viewport.x;
+        const double screenY = (0.5 - ndcY * 0.5) * viewport.y;
+
+        const bool onScreen = depth > 0.0 && screenX >= 0.0 && screenX <= viewport.x
+                              && screenY >= 0.0 && screenY <= viewport.y;
+        pushValue(state, Vector3{screenX, screenY, depth});
+        lua_pushboolean(state, onScreen ? 1 : 0);
+        return 2;
     }
 
     if (method == "Raycast" || method == "Blockcast" || method == "Spherecast"
@@ -5827,6 +7307,39 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         lua_remove(state, -2); // discard the bounding CFrame and return only the size
         return 1;
     }
+    // ---- GetMemStats -------------------------------------------------------
+    // Obscura reads this off a service (AnimationClipProvider in the traced
+    // run) during its environment check and treats a raise as detection.
+    //
+    // THE CONTRACT IS READ OUT OF OBSCURA ITSELF, not guessed: proto 13 of the
+    // recovered v4.0 disassembly (work/obscura/recovered) does
+    //
+    //     FORIN_LOOP over the returned table
+    //       type(key)   == "string"   (instr 76-84)
+    //       type(value) == "number"   (instr 42-32)
+    //       a counter incremented per entry (instr 22-25)
+    //
+    // so it must be a NON-EMPTY map of string -> number. An empty table passes
+    // both type tests vacuously and still fails, which is what was measured.
+    // The tag names below are ordinary Roblox memory-stat categories; only
+    // their types and non-emptiness are load-bearing.
+    if (method == "GetMemStats")
+    {
+        static const struct { const char* tag; double mb; } kMemStats[] = {
+            {"Internal", 12.0}, {"HttpCache", 1.0}, {"Instances", 8.0},
+            {"Signals", 2.0}, {"LuaHeap", 16.0}, {"Script", 4.0},
+            {"PhysicsCollision", 3.0}, {"PhysicsParts", 5.0},
+            {"GraphicsTexture", 24.0}, {"GraphicsMeshParts", 6.0},
+        };
+        lua_newtable(state);
+        for (const auto& row : kMemStats)
+        {
+            lua_pushnumber(state, row.mb);
+            lua_setfield(state, -2, row.tag);
+        }
+        return 1;
+    }
+
     // ---- MemStorageService -------------------------------------------------
     if (self->className() == "MemStorageService"
         && (method == "SetItem" || method == "GetItem"
@@ -6158,7 +7671,16 @@ int Environment::Impl::dispatchServiceMethod(
             std::string error;
             JsonParser parser(state, std::string_view(text, length));
             if (!parser.parse(error))
-                return raiseLuaError(state, "%s", error.c_str());
+            {
+                // A client reports ONE message for every malformed document --
+                // "Can't parse JSON" -- with no position and no detail. This host
+                // reported its parser's own diagnostic, e.g. "invalid JSON literal
+                // at byte 0", which is more useful and completely wrong.
+                // The parse itself is unchanged and valid documents are unaffected.
+                // Measured, RBX_26.
+                (void)error;
+                return raiseBareLuaError(state, "Can't parse JSON");
+            }
             return 1;
         }
         if (method == "GenerateGUID")
@@ -6502,7 +8024,12 @@ int Environment::Impl::dispatchServiceMethod(
     // differently, and a probe reads which.
     if (self && self->className() == "DataModel" && method == "GetJobsInfo")
     {
-        return raiseLuaError(state,
+        // BARE: a client's capability errors carry NO "chunk:line:" prefix, and
+        // these samples harvest error strings as fingerprint material, so a prefix
+        // Roblox omits is itself a mismatch. Measured on all three of the methods
+        // modelled here -- GetSegmentCount (RobloxScript), IsEdit and GetJobsInfo
+        // (Plugin) -- so it is the capability family, not one method.
+        return raiseBareLuaError(state,
             "The current thread cannot call 'GetJobsInfo' (lacking capability Plugin)");
     }
 
@@ -6515,9 +8042,14 @@ int Environment::Impl::dispatchServiceMethod(
             // Present on a client but gated: it reports a missing capability
             // rather than being an unknown member, and the difference between
             // those two failures is exactly what a probe looks at.
-            return raiseLuaError(state,
-                "The current thread cannot call '%s' (lacking capability Plugin)",
-                std::string(method).c_str());
+            // BARE: a client's capability errors carry NO "chunk:line:" prefix, and
+            // these samples harvest error strings as fingerprint material, so a prefix
+            // Roblox omits is itself a mismatch. Measured on all three of the methods
+            // modelled here -- GetSegmentCount (RobloxScript), IsEdit and GetJobsInfo
+            // (Plugin) -- so it is the capability family, not one method.
+            return raiseBareLuaError(state,
+                "The current thread cannot call '" + std::string(method)
+                    + "' (lacking capability Plugin)");
         }
         // Not Studio. The emulator presents itself as a real player client --
         // the User-Agent it sends says `Roblox/WinInet`, not RobloxStudio -- and
@@ -6708,7 +8240,7 @@ int Environment::Impl::lValueIndex(lua_State* state)
         // says 1.4142135381698608 -- and a script that round-trips Magnitude
         // through a float32 and compares sees false here and true there.
         // Measured against Studio, RBX_54_magnitude.
-        if (key == "Magnitude" || key == "magnitude") { lua_pushnumber(state, asFloat32(std::hypot(vector2Value->x, vector2Value->y))); return 1; }
+        if (key == "Magnitude" || key == "magnitude") { lua_pushnumber(state, magnitudeFloat32(vector2Value->x, vector2Value->y)); return 1; }
         if (key == "Unit" || key == "unit")
         {
             const double length = std::hypot(vector2Value->x, vector2Value->y);
@@ -6721,7 +8253,7 @@ int Environment::Impl::lValueIndex(lua_State* state)
         if (key == "X" || key == "x") { lua_pushnumber(state, vector3Value->x); return 1; }
         if (key == "Y" || key == "y") { lua_pushnumber(state, vector3Value->y); return 1; }
         if (key == "Z" || key == "z") { lua_pushnumber(state, vector3Value->z); return 1; }
-        if (key == "Magnitude" || key == "magnitude") { lua_pushnumber(state, asFloat32(magnitude(*vector3Value))); return 1; }
+        if (key == "Magnitude" || key == "magnitude") { lua_pushnumber(state, magnitudeFloat32(vector3Value->x, vector3Value->y, vector3Value->z)); return 1; }
         if (key == "Unit" || key == "unit") { owner->pushValue(state, unit(*vector3Value)); return 1; }
     }
     else if (const auto* colorValue = std::get_if<Color3>(&box->value))
@@ -6925,15 +8457,36 @@ int Environment::Impl::lValueMethod(lua_State* state)
             const Value other = owner->requireOperand(state, 2);
             const auto* right = std::get_if<Vector3>(&other);
             if (!right) return raiseLuaTypeError(state, 2, "Vector3");
-            const double lengths = magnitude(*left) * magnitude(*right);
+            // *** ONE SQUARE ROOT OVER THE PRODUCT OF THE SQUARED LENGTHS, ***
+            // float32 at every step -- not two magnitudes multiplied, and not
+            // acos of a dot divided by them separately.
+            //
+            // The three are equal in exact arithmetic and not in float32, and the
+            // difference is the whole defect: for (1,2,3) against (0.1,0.2,0.3) --
+            // which are NOT proportional once stored as float32 -- this form gives
+            // a cosine of exactly 1.0 and therefore an angle of exactly 0, which is
+            // what a client answers. Dividing by two separately-rooted magnitudes
+            // gives 0.9999999403953552 and an angle of 3.45e-04; the double-width
+            // acos gives 1.49e-08; atan2 of the cross gives 1.19e-08.
+            //
+            // Measured, RBX_59 and RBX_62: all four captured Angle rows -- the
+            // near-parallel pair, an exactly proportional pair, a vector against
+            // itself, and a perpendicular pair -- reproduce only with this form.
+            const auto r32 = [](double v) { return static_cast<double>(static_cast<float>(v)); };
+            const auto lengthSquared = [&r32](const Vector3& v) {
+                return r32(r32(r32(v.x * v.x) + r32(v.y * v.y)) + r32(v.z * v.z));
+            };
+            const double leftSquared = lengthSquared(*left);
+            const double rightSquared = lengthSquared(*right);
             double angle = 0.0;
-            if (lengths > 0.0)
+            if (leftSquared > 0.0 && rightSquared > 0.0)
             {
-                double cosine = dot(*left, *right) / lengths;
+                const double product = r32(r32(r32(left->x * right->x) + r32(left->y * right->y))
+                                           + r32(left->z * right->z));
+                double cosine = r32(product / r32(std::sqrt(r32(leftSquared * rightSquared))));
                 cosine = std::max(-1.0, std::min(1.0, cosine));
-                angle = std::acos(cosine);
+                angle = r32(std::acos(cosine));
             }
-            // With an axis the angle is signed by which side of the plane the
             // cross product falls on.
             if (!lua_isnoneornil(state, 3))
             {
@@ -7345,12 +8898,72 @@ int Environment::Impl::lValueToString(lua_State* state)
     return 1;
 }
 
+// *** COMPONENTWISE, NOT BY FORMATTED STRING. *** This compared
+// robloxValueToString of each side, which makes any two values that PRINT the
+// same compare equal. A client does not do that, and the difference is
+// measurable rather than theoretical (studio-harness/EQ1.txt):
+//
+//     a = Color3.new(0.050980392843484879, ...)
+//     b = Color3.new(0.050980396568775177, ...)
+//     tostring(a) == tostring(b)   -- BOTH "0.0509804, 0.411765, 0.67451"
+//     a == b                       -- FALSE on a client, was TRUE here
+//
+// Those are adjacent float32s, and SelectionBox.Color3 vs .SurfaceColor3 are
+// exactly that pair. The string form is six digits for Color3, so it could never
+// separate them. It also could not separate anything past nine digits for the
+// %.9g types.
+//
+// Values are stored already narrowed to float32, so an exact componentwise
+// compare is the right test: a client answers TRUE for
+// Vector3.new(1/3) == Vector3.new(1/3 + 1e-9) because both narrow to the same
+// float32, and FALSE for Vector2.new(1/3) == Vector2.new(0.3333333) because
+// they do not. Both reproduced.
+static bool robloxValuesEqual(const Value& left, const Value& right)
+{
+    if (left.index() != right.index())
+        return false;
+    return std::visit([&right](const auto& item) -> bool {
+        using T = std::decay_t<decltype(item)>;
+        const auto& other = std::get<T>(right);
+        if constexpr (std::is_same_v<T, std::monostate>) return true;
+        else if constexpr (std::is_same_v<T, Vector2>)
+            return item.x == other.x && item.y == other.y;
+        else if constexpr (std::is_same_v<T, Vector3>)
+            return item.x == other.x && item.y == other.y && item.z == other.z;
+        else if constexpr (std::is_same_v<T, Color3>)
+            return item.r == other.r && item.g == other.g && item.b == other.b;
+        else if constexpr (std::is_same_v<T, UDim>)
+            return item.scale == other.scale && item.offset == other.offset;
+        else if constexpr (std::is_same_v<T, UDim2>)
+            return item.x.scale == other.x.scale && item.x.offset == other.x.offset
+                && item.y.scale == other.y.scale && item.y.offset == other.y.offset;
+        else if constexpr (std::is_same_v<T, CFrame>)
+            return item.position.x == other.position.x && item.position.y == other.position.y
+                && item.position.z == other.position.z && item.rotation == other.rotation;
+        else if constexpr (std::is_same_v<T, NumberRange>)
+            return item.minimum == other.minimum && item.maximum == other.maximum;
+        else if constexpr (std::is_same_v<T, Rect>)
+            return item.minimum.x == other.minimum.x && item.minimum.y == other.minimum.y
+                && item.maximum.x == other.maximum.x && item.maximum.y == other.maximum.y;
+        else if constexpr (std::is_same_v<T, EnumValue>)
+            return item.enumName == other.enumName && item.itemName == other.itemName
+                && item.value == other.value;
+        else if constexpr (std::is_same_v<T, InstanceRef>)
+            return item.value.lock() == other.value.lock();
+        else if constexpr (std::is_same_v<T, std::shared_ptr<const RecordValue>>)
+            // Records are sequences of named fields; their equality is not
+            // measured, so the old string comparison stands for them alone.
+            return robloxValueToString(Value{item}) == robloxValueToString(Value{other});
+        else return item == other;   // bool, int64, double, string
+    }, left);
+}
+
 int Environment::Impl::lValueEqual(lua_State* state)
 {
     ValueBox* left = testValueBox(state, 1);
     ValueBox* right = testValueBox(state, 2);
     lua_pushboolean(state, left && right && left->typeName == right->typeName &&
-        robloxValueToString(left->value) == robloxValueToString(right->value));
+        robloxValuesEqual(left->value, right->value));
     return 1;
 }
 
@@ -7572,7 +9185,7 @@ int Environment::Impl::lSignalIndex(lua_State* state)
     // way; a script that calls it needs the member to exist and the connection
     // to fire, both of which it now gets.
     else if (key == "ConnectParallel")
-        owner->pushOwnerClosure(state, &lSignalConnect, "ConnectParallel");
+        owner->pushOwnerClosure(state, &lSignalConnectParallel, "ConnectParallel");
     else if (key == "Wait" || key == "wait") owner->pushYieldingOwnerClosure(state, &lSignalWait, owner->internName(key));
     else if (key == "Fire") owner->pushOwnerClosure(state, &lSignalFire, "Fire");
     // Same rule as every other Roblox userdata: an unknown member throws.
@@ -7587,6 +9200,16 @@ int Environment::Impl::lSignalToString(lua_State* state)
     const std::string text = "Signal " + signal->name;
     lua_pushlstring(state, text.data(), text.size());
     return 1;
+}
+
+// *** ConnectParallel GATES ON AN ACTOR and this host has none, so it always
+// refuses -- which is what a client does for a script that is not rooted under
+// one. It used to share lSignalConnect and raise a plain missing-argument error
+// instead. Measured, RBX_121; the trailing full stop is a client's.
+int Environment::Impl::lSignalConnectParallel(lua_State* state)
+{
+    return raiseLuaError(state,
+        "Scripts that connect in parallel must be rooted under an Actor.");
 }
 
 int Environment::Impl::lSignalConnect(lua_State* state)
@@ -7772,15 +9395,19 @@ int Environment::Impl::lColor3New(lua_State* state)
 
 int Environment::Impl::lColor3FromRGB(lua_State* state)
 {
+    // *** A CLIENT DEFAULTS THE MISSING ARGUMENTS TO ZERO; this raised. ***
+    // Color3.fromRGB() answers "0, 0, 0" and both UDim2 forms answer
+    // "{0, 0}, {0, 0}". Measured, RBX_121 -- and it is the dangerous direction,
+    // because a probe that only asks "did the call work" sees the opposite.
     Impl* owner = upvalueOwner(state);
     owner->pushValue(state, Color3{
         // Color3.fromRGB DIVIDES by 255. BrickColor's stored colour multiplies
         // by a float32 reciprocal instead -- two different code paths on a
         // client, measured to disagree at 58, 125, 3 and 248, and one formula
         // cannot serve both. See channelFrom255 for the other one.
-        std::clamp(luaL_checknumber(state, 1) / 255.0, 0.0, 1.0),
-        std::clamp(luaL_checknumber(state, 2) / 255.0, 0.0, 1.0),
-        std::clamp(luaL_checknumber(state, 3) / 255.0, 0.0, 1.0),
+        std::clamp(luaL_optnumber(state, 1, 0) / 255.0, 0.0, 1.0),
+        std::clamp(luaL_optnumber(state, 2, 0) / 255.0, 0.0, 1.0),
+        std::clamp(luaL_optnumber(state, 3, 0) / 255.0, 0.0, 1.0),
     });
     return 1;
 }
@@ -7792,6 +9419,9 @@ int Environment::Impl::lColor3FromRGB(lua_State* state)
 // on a client, i.e. 0x22/255 rounded to float32.
 int Environment::Impl::lColor3FromHex(lua_State* state)
 {
+    // A bespoke sentence, not the luaL_ wording. Measured, RBX_121.
+    if (lua_gettop(state) < 1)
+        raiseBareLuaError(state, "Color3.fromHex requires one argument");
     Impl* owner = upvalueOwner(state);
     std::string text = luaL_checkstring(state, 1);
     if (!text.empty() && text.front() == '#')
@@ -7818,6 +9448,9 @@ int Environment::Impl::lColor3FromHex(lua_State* state)
 
 int Environment::Impl::lColor3FromHSV(lua_State* state)
 {
+    // A bespoke sentence, not the luaL_ wording. Measured, RBX_121.
+    if (lua_gettop(state) < 3)
+        raiseBareLuaError(state, "Color3.fromHSV requires three arguments");
     Impl* owner = upvalueOwner(state);
     double hue = std::fmod(luaL_checknumber(state, 1), 1.0);
     if (hue < 0.0) hue += 1.0;
@@ -7874,15 +9507,23 @@ int Environment::Impl::lUDim2New(lua_State* state)
 
 int Environment::Impl::lUDim2FromScale(lua_State* state)
 {
+    // *** A CLIENT DEFAULTS THE MISSING ARGUMENTS TO ZERO; this raised. ***
+    // Color3.fromRGB() answers "0, 0, 0" and both UDim2 forms answer
+    // "{0, 0}, {0, 0}". Measured, RBX_121 -- and it is the dangerous direction,
+    // because a probe that only asks "did the call work" sees the opposite.
     Impl* owner = upvalueOwner(state);
-    owner->pushValue(state, UDim2{{luaL_checknumber(state, 1), 0}, {luaL_checknumber(state, 2), 0}});
+    owner->pushValue(state, UDim2{{luaL_optnumber(state, 1, 0), 0}, {luaL_optnumber(state, 2, 0), 0}});
     return 1;
 }
 
 int Environment::Impl::lUDim2FromOffset(lua_State* state)
 {
+    // *** A CLIENT DEFAULTS THE MISSING ARGUMENTS TO ZERO; this raised. ***
+    // Color3.fromRGB() answers "0, 0, 0" and both UDim2 forms answer
+    // "{0, 0}, {0, 0}". Measured, RBX_121 -- and it is the dangerous direction,
+    // because a probe that only asks "did the call work" sees the opposite.
     Impl* owner = upvalueOwner(state);
-    owner->pushValue(state, UDim2{{0.0, static_cast<std::int32_t>(luaL_checkinteger(state, 1))}, {0.0, static_cast<std::int32_t>(luaL_checkinteger(state, 2))}});
+    owner->pushValue(state, UDim2{{0.0, static_cast<std::int32_t>(luaL_optinteger(state, 1, 0))}, {0.0, static_cast<std::int32_t>(luaL_optinteger(state, 2, 0))}});
     return 1;
 }
 
@@ -7945,6 +9586,23 @@ int Environment::Impl::lCFrameNew(lua_State* state)
 
 int Environment::Impl::lCFrameAngles(lua_State* state)
 {
+    requireArguments(state, 3);
+    Impl* owner = upvalueOwner(state);
+    owner->pushValue(state, cframeFromEuler(
+        luaL_checknumber(state, 1),
+        luaL_checknumber(state, 2),
+        luaL_checknumber(state, 3)
+    ));
+    return 1;
+}
+
+// *** fromEulerAngles IS THE ODD ONE OUT AND IT IS MEASURED. *** Its four
+// siblings -- Angles, fromEulerAnglesXYZ, fromEulerAnglesYXZ, fromOrientation --
+// all answer "Argument 3 missing or nil". This one alone keeps the luaL wording,
+// "missing argument #3 to 'fromEulerAngles' (number expected)". Same maths, same
+// arity, different sentence, so it cannot share their handler. Measured, RBX_121.
+int Environment::Impl::lCFrameFromEulerAngles(lua_State* state)
+{
     Impl* owner = upvalueOwner(state);
     owner->pushValue(state, cframeFromEuler(
         luaL_checknumber(state, 1),
@@ -7957,8 +9615,8 @@ int Environment::Impl::lCFrameAngles(lua_State* state)
 int Environment::Impl::lCFrameLookAt(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
-    ValueBox* positionBox = requireValueBox(state, 1);
-    ValueBox* targetBox = requireValueBox(state, 2);
+    ValueBox* positionBox = requireValueBox(state, 1, "Vector3");
+    ValueBox* targetBox = requireValueBox(state, 2, "Vector3");
     const auto* position = std::get_if<Vector3>(&positionBox->value);
     const auto* target = std::get_if<Vector3>(&targetBox->value);
     if (!position || !target) return raiseLuaError(state, "CFrame.lookAt expects two Vector3 values");
@@ -7989,9 +9647,17 @@ int Environment::Impl::lRectNew(lua_State* state)
     }
     else
     {
+        // NARROWED AT CONSTRUCTION, as a client does. Measured
+        // (studio-harness/STORAGE1.txt): Rect.new(1/3,...).Min.X reads back
+        // 0.3333333432674408 on a client, i.e. float32. This host kept the
+        // double in the stored value and narrowed only on the property READ, so
+        // the two disagreed -- tostring printed 0.333333333 where a client
+        // prints 0.333333343. A sample that digests the string sees that.
         owner->pushValue(state, Rect{
-            {luaL_optnumber(state, 1, 0.0), luaL_optnumber(state, 2, 0.0)},
-            {luaL_optnumber(state, 3, 0.0), luaL_optnumber(state, 4, 0.0)},
+            {asFloat32(luaL_optnumber(state, 1, 0.0)),
+             asFloat32(luaL_optnumber(state, 2, 0.0))},
+            {asFloat32(luaL_optnumber(state, 3, 0.0)),
+             asFloat32(luaL_optnumber(state, 4, 0.0))},
         });
     }
     return 1;
@@ -8007,6 +9673,21 @@ int Environment::Impl::lNumberRangeNew(lua_State* state)
     return 1;
 }
 
+// Pushes the palette entry nearest a colour. Shared so the deprecated
+// BackgroundColor / BorderColor views build the SAME record as BrickColor.new.
+void Environment::Impl::pushBrickColorNearest(lua_State* state, double r, double g, double b)
+{
+    const BrickColorEntry& entry = brickColorNearest(r, g, b);
+    const Color3 colour{channelFrom255(entry.r), channelFrom255(entry.g),
+                        channelFrom255(entry.b)};
+    pushRecord(state, "BrickColor", {
+        {"Name", std::string(entry.name)},
+        {"Number", static_cast<std::int64_t>(entry.number)},
+        {"Color", colour},
+        {"r", colour.r}, {"g", colour.g}, {"b", colour.b},
+    });
+}
+
 // BrickColor.palette / .random / and the named shorthands. `new` goes through
 // the record constructor like every other datatype.
 int Environment::Impl::lBrickColorNew(lua_State* state)
@@ -8018,6 +9699,7 @@ int Environment::Impl::lBrickColorNew(lua_State* state)
     const BrickColorEntry* entry = nullptr;
     if (which == "palette")
     {
+        requireArguments(state, 1);
         // Roblox indexes the palette from 0, and names the offending index in
         // the message -- without a position prefix, which a sample relies on by
         // comparing the string it catches verbatim.
@@ -8141,6 +9823,7 @@ int Environment::Impl::lSecretAffix(lua_State* state)
 
 int Environment::Impl::lCFrameFromAxisAngle(lua_State* state)
 {
+    requireArguments(state, 2);
     Impl* owner = upvalueOwner(state);
     const Vector3 axis = checkVector3(state, 1);
     CFrame result;
@@ -8201,8 +9884,8 @@ int Environment::Impl::lCFrameFromRotationBetweenVectors(lua_State* state)
 int Environment::Impl::lCFrameLookAlong(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
-    ValueBox* atBox = requireValueBox(state, 1);
-    ValueBox* dirBox = requireValueBox(state, 2);
+    ValueBox* atBox = requireValueBox(state, 1, "Vector3");
+    ValueBox* dirBox = requireValueBox(state, 2, "Vector3");
     const auto* at = std::get_if<Vector3>(&atBox->value);
     const auto* direction = std::get_if<Vector3>(&dirBox->value);
     if (!at) return raiseLuaTypeError(state, 1, "Vector3");
@@ -8216,6 +9899,7 @@ int Environment::Impl::lCFrameLookAlong(lua_State* state)
 
 int Environment::Impl::lCFrameFromEulerAnglesYXZ(lua_State* state)
 {
+    requireArguments(state, 3);
     Impl* owner = upvalueOwner(state);
     const double rx = luaL_checknumber(state, 1);
     const double ry = luaL_checknumber(state, 2);
@@ -8231,6 +9915,7 @@ int Environment::Impl::lCFrameFromEulerAnglesYXZ(lua_State* state)
 
 int Environment::Impl::lVector3FromNormalId(lua_State* state)
 {
+    requireArguments(state, 1);
     Impl* owner = upvalueOwner(state);
     std::string name;
     if (ValueBox* box = testBox<ValueBox>(state, 1, valueMetatableName("EnumItem")))
@@ -8295,7 +9980,7 @@ int Environment::Impl::lVectorIndex(lua_State* state)
         // so one query on one object gave two answers -- 1.7320508075688772
         // against 1.7320507764816284. Roblox's Vector3 IS the native Luau
         // vector, so the float32 answer is the one that can be right.
-        lua_pushnumber(state, asFloat32(std::sqrt(self.x * self.x + self.y * self.y + self.z * self.z)));
+        lua_pushnumber(state, magnitudeFloat32(self.x, self.y, self.z));
         return 1;
     }
     if (name == "Unit")
@@ -8348,9 +10033,19 @@ int Environment::Impl::lVectorMethod(lua_State* state)
     if (name == "Cross")
     {
         const Vector3 o = checkVectorArg(state, 2);
-        owner->pushValue(state, Vector3{self.y * o.z - self.z * o.y,
-                                        self.z * o.x - self.x * o.z,
-                                        self.x * o.y - self.y * o.x});
+        // FLOAT32 AT EVERY STEP, each product rounded before the subtraction.
+        // Computing in double and keeping the residual is visible: for (1,2,3)
+        // against (0.1,0.2,0.3) this host answered (1.49e-08, -7.45e-09, 0) where
+        // a client answers exactly (0, 0, 0). The reason is that 2*f32(0.3) and
+        // 3*f32(0.2) round to the SAME float32, so the subtraction is exactly zero
+        // in float32 and one f32 ULP apart in double. Measured, RBX_59.
+        //
+        // This is not an Angle problem -- everything downstream of Cross inherits
+        // it, and Angle was only where it happened to be captured.
+        owner->pushValue(state, Vector3{
+            asFloat32(asFloat32(self.y * o.z) - asFloat32(self.z * o.y)),
+            asFloat32(asFloat32(self.z * o.x) - asFloat32(self.x * o.z)),
+            asFloat32(asFloat32(self.x * o.y) - asFloat32(self.y * o.x))});
         return 1;
     }
     if (name == "Lerp")
@@ -8395,15 +10090,28 @@ int Environment::Impl::lVectorMethod(lua_State* state)
     if (name == "Angle")
     {
         const Vector3 o = checkVectorArg(state, 2);
-        // The cross is a VECTOR3 on a client, so its components are float32
-        // before the angle is taken -- and that is what makes a parallel pair
-        // answer exactly 0. Narrowing only the RESULT does not: the residual
-        // cross survives as 1.19e-08 and atan2 of it is not zero. Measured
-        // against Studio, RBX_59.
-        const Vector3 cross{asFloat32(self.y * o.z - self.z * o.y),
-                            asFloat32(self.z * o.x - self.x * o.z),
-                            asFloat32(self.x * o.y - self.y * o.x)};
-        const double dot = asFloat32(self.x * o.x + self.y * o.y + self.z * o.z);
+        // atan2 OF THE FLOAT32 CROSS AGAINST THE FLOAT32 DOT.
+        //
+        // *** IDENTIFIED BY MEASUREMENT, on inputs chosen to discriminate. ***
+        //
+        // The four originally captured rows -- near-parallel, exactly proportional,
+        // self, perpendicular -- do NOT distinguish this form from acos of a cosine
+        // divided by a single sqrt(l2a * l2b); both reproduce all four, and both
+        // were shipped at different points while that was believed to settle it.
+        //
+        // The two disagree on 28% of random vector pairs, by up to 109,744 ULP --
+        // about 1% relative, not a last-bit question. Ten such pairs were captured
+        // and this form matches 14 of 14 rows where the cosine form matches 4, and
+        // those 4 are exactly the controls where the two agree by construction.
+        //
+        // Cheapest regression case: (-2, -2, -0.25) against (1, 1, 0.1) answers
+        // 3.1240265369415283; the cosine form gives 3.1240313053131104.
+        // Measured, RBX_59, RBX_62, RBX_111 and RBX_112.
+        const Vector3 cross{asFloat32(asFloat32(self.y * o.z) - asFloat32(self.z * o.y)),
+                            asFloat32(asFloat32(self.z * o.x) - asFloat32(self.x * o.z)),
+                            asFloat32(asFloat32(self.x * o.y) - asFloat32(self.y * o.x))};
+        const double dot = asFloat32(asFloat32(asFloat32(self.x * o.x) + asFloat32(self.y * o.y))
+                                     + asFloat32(self.z * o.z));
         lua_pushnumber(state, asFloat32(std::atan2(asFloat32(magnitude(cross)), dot)));
         return 1;
     }
@@ -8492,6 +10200,7 @@ int Environment::Impl::lVector3Min(lua_State* state)
 
 int Environment::Impl::lVector3FromAxis(lua_State* state)
 {
+    requireArguments(state, 1);
     Impl* owner = upvalueOwner(state);
     std::string name;
     if (ValueBox* box = testBox<ValueBox>(state, 1, valueMetatableName("EnumItem")))
@@ -8536,7 +10245,15 @@ int Environment::Impl::lRandomNextInteger(lua_State* state)
 {
     RandomBox* box = testBox<RandomBox>(state, 1, kRandomMeta);
     if (!box)
-        return raiseBareLuaError(state, "Expected ':' not '.' calling member function NextInteger");
+        // *** MEASURED: a Random method called without its self raises the
+        // ORDINARY missing-argument message, not the "Expected ':' not '.'" one.
+        // Entirely different sentences, and these four were the odd ones out --
+        // Connect, Disconnect, FromName and FromValue all take this path and
+        // match a client exactly. The sample fingerprints all four by calling
+        // them bare inside xpcall and packing the message, so the text is a key
+        // input. Measured, RBX_120: 57 of 61 functions matched and these were
+        // the whole difference.
+        raiseEnumLookupArgError(state, lua_gettop(state) == 0, 1, "NextInteger", "Random");
     const lua_Integer low = luaL_checkinteger(state, 2);
     const lua_Integer high = luaL_checkinteger(state, 3);
     // MEASURED, on ONE point: Random.new(1):NextInteger(10, 1) answers 10 on a
@@ -8560,7 +10277,15 @@ int Environment::Impl::lRandomNextNumber(lua_State* state)
 {
     RandomBox* box = testBox<RandomBox>(state, 1, kRandomMeta);
     if (!box)
-        return raiseBareLuaError(state, "Expected ':' not '.' calling member function NextNumber");
+        // *** MEASURED: a Random method called without its self raises the
+        // ORDINARY missing-argument message, not the "Expected ':' not '.'" one.
+        // Entirely different sentences, and these four were the odd ones out --
+        // Connect, Disconnect, FromName and FromValue all take this path and
+        // match a client exactly. The sample fingerprints all four by calling
+        // them bare inside xpcall and packing the message, so the text is a key
+        // input. Measured, RBX_120: 57 of 61 functions matched and these were
+        // the whole difference.
+        raiseEnumLookupArgError(state, lua_gettop(state) == 0, 1, "NextNumber", "Random");
     double low = 0.0;
     double high = 1.0;
     if (!lua_isnoneornil(state, 2) || !lua_isnoneornil(state, 3))
@@ -8579,20 +10304,59 @@ int Environment::Impl::lRandomNextUnitVector(lua_State* state)
 {
     RandomBox* box = testBox<RandomBox>(state, 1, kRandomMeta);
     if (!box)
-        return raiseBareLuaError(state, "Expected ':' not '.' calling member function NextUnitVector");
-    // Marsaglia's method: uniform over the sphere, not over the cube.
-    double x = 0.0;
-    double y = 0.0;
-    double squared = 0.0;
-    do
-    {
-        x = box->engine.nextDouble() * 2.0 - 1.0;
-        y = box->engine.nextDouble() * 2.0 - 1.0;
-        squared = x * x + y * y;
-    } while (squared >= 1.0 || squared == 0.0);
-    const double scale = 2.0 * std::sqrt(1.0 - squared);
+        // *** MEASURED: a Random method called without its self raises the
+        // ORDINARY missing-argument message, not the "Expected ':' not '.'" one.
+        // Entirely different sentences, and these four were the odd ones out --
+        // Connect, Disconnect, FromName and FromValue all take this path and
+        // match a client exactly. The sample fingerprints all four by calling
+        // them bare inside xpcall and packing the message, so the text is a key
+        // input. Measured, RBX_120: 57 of 61 functions matched and these were
+        // the whole difference.
+        raiseEnumLookupArgError(state, lua_gettop(state) == 0, 1, "NextUnitVector", "Random");
+    // ONE DRAW PAIR, AND A POLAR CONSTRUCTION -- not Marsaglia rejection.
+    //
+    // This used rejection sampling with two nextDouble() calls per attempt, so it
+    // consumed at least two draw pairs and sometimes more. A client consumes
+    // EXACTLY ONE, which is observable without seeing inside it: after
+    // NextUnitVector a client's next NextNumber is the SECOND value of the stream
+    // and this host's was the THIRD. Any script that draws after a unit vector was
+    // therefore reading a different stream position from that point on -- which is
+    // worse than the vector itself being wrong.
+    //
+    // The construction, reconstructed from six seeds and checked against a second
+    // consecutive vector on each:
+    //
+    //   u1     = the ordinary NextNumber value of that one draw pair
+    //   z      = f32(2 * f32(u1) - 1)      <- u1 NARROWED BEFORE the arithmetic
+    //   turns  = low / 2^32                <- the LOW word of the same pair
+    //   r      = sqrt(1 - z^2), and (x, y) = r * (cos, sin) of 2*pi*turns
+    //
+    // The azimuth reusing the low word is what lets one pair carry both angles.
+    // Narrowing u1 before the multiply rather than after matters: f32(2*u1 - 1) is
+    // right on four of the six seeds and wrong on two, which is exactly what a
+    // single-seed check would have missed.
+    //
+    // Four of the six reproduce bit-for-bit and the other two land within about
+    // three ULP, which is a cos/sin library difference rather than a structural
+    // one. Measured, RBX_53 and RBX_111.
+    const std::uint32_t low = box->engine.next();
+    const std::uint32_t high = box->engine.next();
+    const double u1 = std::ldexp(
+        static_cast<double>(low | (static_cast<std::uint64_t>(high) << 32)), -64);
+    const double z = asFloat32(2.0 * asFloat32(u1) - 1.0);
+    const double radius = asFloat32(std::sqrt(asFloat32(1.0 - asFloat32(z * z))));
+    const double turns = static_cast<double>(low) / 4294967296.0;
+    // THE ANGLE IS FLOAT32 THROUGHOUT, 2*pi NARROWED BEFORE the multiply.
+    // f32(2*pi*turns), with the product taken in double, is right on four of the
+    // six seeds and wrong on two; narrowing both factors first is right on all
+    // six. The two it got wrong are the ones where the angle lands near a zero of
+    // cosine, where a tiny angle error is amplified into the seventh digit of x.
+    const double twoPi = asFloat32(2.0 * 3.14159265358979323846);
+    const double angle = asFloat32(twoPi * asFloat32(turns));
     Impl* owner = box->owner ? static_cast<Impl*>(box->owner) : upvalueOwner(state);
-    owner->pushValue(state, Vector3{x * scale, y * scale, 1.0 - 2.0 * squared});
+    owner->pushValue(state, Vector3{asFloat32(radius * asFloat32(std::cos(angle))),
+                                    asFloat32(radius * asFloat32(std::sin(angle))),
+                                    z});
     return 1;
 }
 
@@ -8600,7 +10364,9 @@ int Environment::Impl::lRandomClone(lua_State* state)
 {
     RandomBox* box = testBox<RandomBox>(state, 1, kRandomMeta);
     if (!box)
-        return raiseBareLuaError(state, "Expected ':' not '.' calling member function Clone");
+        // The fifth Random method with the wrong sentence -- same defect and same
+        // fix as the other four. Measured, RBX_121.
+        raiseEnumLookupArgError(state, lua_gettop(state) == 0, 1, "Clone", "Random");
     pushBox<RandomBox>(state, kRandomMeta, RandomBox{box->owner, box->engine});
     return 1;
 }
@@ -8609,7 +10375,15 @@ int Environment::Impl::lRandomShuffle(lua_State* state)
 {
     RandomBox* box = testBox<RandomBox>(state, 1, kRandomMeta);
     if (!box)
-        return raiseBareLuaError(state, "Expected ':' not '.' calling member function Shuffle");
+        // *** MEASURED: a Random method called without its self raises the
+        // ORDINARY missing-argument message, not the "Expected ':' not '.'" one.
+        // Entirely different sentences, and these four were the odd ones out --
+        // Connect, Disconnect, FromName and FromValue all take this path and
+        // match a client exactly. The sample fingerprints all four by calling
+        // them bare inside xpcall and packing the message, so the text is a key
+        // input. Measured, RBX_120: 57 of 61 functions matched and these were
+        // the whole difference.
+        raiseEnumLookupArgError(state, lua_gettop(state) == 0, 1, "Shuffle", "Random");
     luaL_checktype(state, 2, LUA_TTABLE);
     const int count = lua_objlen(state, 2);
     // Fisher-Yates, in place, exactly as Shuffle is documented to behave.
@@ -8817,6 +10591,26 @@ int Environment::Impl::lRecordNew(lua_State* state)
     const int count = lua_gettop(state);
     ActiveStateScope scope(owner, state);
 
+    // *** FOUR CONSTRUCTORS WITH BESPOKE SENTENCES, none of them the luaL
+    // wording. *** Measured, RBX_121, called with no arguments. Note the
+    // trailing full stops on the two sequences and the trailing COLON on
+    // PhysicalProperties -- a client really does end the message there, with the
+    // list of four ways omitted.
+    if (count == 0)
+    {
+        if (typeName == "NumberSequence")
+            raiseBareLuaError(state,
+                "NumberSequence.new(): table of NumberSequenceKeypoints expected.");
+        if (typeName == "ColorSequence")
+            raiseBareLuaError(state, "ColorSequence.new(): table expected.");
+        if (typeName == "PhysicalProperties")
+            raiseBareLuaError(state,
+                "Invalid number of arguments: 0. Four ways to call PhysicalProperties.new:");
+        // Font took no arguments and returned a Font; a client refuses.
+        if (typeName == "Font")
+            raiseEnumLookupArgError(state, true, 1, "new", "string");
+    }
+
     if (typeName == "FloatCurveKey")
     {
         // new(time, value, interpolation). All three are required -- a client
@@ -8903,7 +10697,20 @@ int Environment::Impl::lRecordNew(lua_State* state)
         // "invalid argument #1" form.
         if (!lua_isnoneornil(state, 1) && !lua_isnumber(state, 1))
             return raiseLuaError(state, "TweenInfo.new first argument expects a number for time.");
-        const double time = luaL_optnumber(state, 1, 1.0);
+        // *** THE LAST DATATYPE SCALAR THAT WAS NOT NARROWED. *** Every other
+        // record narrows at construction -- PhysicalProperties explicitly,
+        // NumberSequenceKeypoint, Ray and Region3 through Vector3 -- and this
+        // one alone kept the double, so TweenInfo.new(0.1).Time answered
+        // 0.10000000000000001 where every sibling answers 0.10000000149011612.
+        //
+        // *** APPLYING THE GENERAL RULE, NOT A MEASUREMENT. *** RBX_63 confirms
+        // float32 storage for UDim, UDim2, Rect, Color3 and CFrame, and the
+        // rule is stated generally in the docs; TweenInfo is simply not in the
+        // captured set. Every measured TweenInfo row uses Time = 1, which
+        // cannot tell the two apart. A capture of TweenInfo.new(0.1).Time
+        // settles it, and the cost of being wrong here is 1e-08 on a tween
+        // duration against a self-inconsistent datatype.
+        const double time = asFloat32(luaL_optnumber(state, 1, 1.0));
         EnumValue style = enumItem("EasingStyle", "Quad");
         EnumValue direction = enumItem("EasingDirection", "Out");
         if (!lua_isnoneornil(state, 2))
@@ -8912,7 +10719,7 @@ int Environment::Impl::lRecordNew(lua_State* state)
             direction = checkEnumItem(state, 3, "EasingDirection");
         const std::int64_t repeatCount = static_cast<std::int64_t>(luaL_optinteger(state, 4, 0));
         const bool reverses = lua_isnoneornil(state, 5) ? false : lua_toboolean(state, 5) != 0;
-        const double delayTime = luaL_optnumber(state, 6, 0.0);
+        const double delayTime = asFloat32(luaL_optnumber(state, 6, 0.0));
         owner->pushRecord(state, typeName, {
             {"Time", time},
             {"EasingStyle", style},
@@ -9111,7 +10918,11 @@ int Environment::Impl::lRecordNew(lua_State* state)
         else if (count >= 1)
             entry = &brickColorByNumber(static_cast<int>(luaL_checknumber(state, 1)));
         else
-            entry = &brickColorByNumber(kDefaultBrickColor);
+            // *** THE NO-ARGUMENT DEFAULT IS "Really black" (1003), not the
+            // numeric fallback. *** kDefaultBrickColor stays Medium stone grey --
+            // that is what an UNKNOWN number resolves to, a different case that
+            // this shared with by accident. Measured, RBX_121.
+            entry = &brickColorByNumber(1003);
 
         const Color3 colour{channelFrom255(entry->r), channelFrom255(entry->g), channelFrom255(entry->b)};
         owner->pushRecord(state, typeName, {
@@ -9540,6 +11351,14 @@ int Environment::Impl::lRecordMethod(lua_State* state)
     return raiseLuaError(state, "%s is not a valid member of %s", method.c_str(), box->typeName.c_str());
 }
 
+int Environment::Impl::lVectorToString(lua_State* state)
+{
+    const Vector3 self = checkVector3(state, 1);
+    const std::string text = robloxValueToString(Value{self});
+    lua_pushlstring(state, text.data(), text.size());
+    return 1;
+}
+
 int Environment::Impl::lRecordToString(lua_State* state)
 {
     RecordBox* box = testRecordBox(state, 1);
@@ -9592,6 +11411,37 @@ int Environment::Impl::lRecordToString(lua_State* state)
             }
     }
 
+    if (box->typeName == "TweenInfo")
+    {
+        // Field-by-field, space separated, booleans Capitalised and the two enums
+        // as their bare item NAMES. Measured, RBX_121:
+        //   "Time:1 DelayTime:0 RepeatCount:0 Reverses:False
+        //    EasingDirection:Out EasingStyle:Quad"
+        const auto number = [&](const char* name) {
+            const Value* value = recordField(*box, name);
+            const double* found = value ? std::get_if<double>(value) : nullptr;
+            return robloxValueToString(Value{found ? *found : 0.0});
+        };
+        const auto flag = [&](const char* name) {
+            const Value* value = recordField(*box, name);
+            const bool* found = value ? std::get_if<bool>(value) : nullptr;
+            return std::string((found && *found) ? "True" : "False");
+        };
+        const auto item = [&](const char* name) {
+            const Value* value = recordField(*box, name);
+            const EnumValue* found = value ? std::get_if<EnumValue>(value) : nullptr;
+            return found ? found->itemName : std::string();
+        };
+        const std::string text = "Time:" + number("Time")
+            + " DelayTime:" + number("DelayTime")
+            + " RepeatCount:" + number("RepeatCount")
+            + " Reverses:" + flag("Reverses")
+            + " EasingDirection:" + item("EasingDirection")
+            + " EasingStyle:" + item("EasingStyle");
+        lua_pushlstring(state, text.data(), text.size());
+        return 1;
+    }
+
     if (box->typeName == "Path2DControlPoint")
     {
         // Roblox spells this one out member by member.
@@ -9610,6 +11460,153 @@ int Environment::Impl::lRecordToString(lua_State* state)
         return 1;
     }
 
+    // *** THE SEQUENCE FORMS END WITH A TRAILING SPACE. *** Every keypoint emits
+    // its fields each followed by a space, including the last, so the whole string
+    // ends with one. Measured, RBX_116 -- and the probe pads only its LABEL, so
+    // the trailing space is output rather than column padding.
+    //
+    //     NumberSequence.new(0.1, 0.9)   "0 0.1 0 1 0.9 0 "
+    //     ColorSequence.new(red)         "0 1 0 0 0 1 1 0 0 0 "
+    //
+    // A NumberSequence keypoint is "Time Value Envelope"; a ColorSequence one is
+    // "Time R G B Envelope", the colour expanded into its three channels.
+    if (box->typeName == "NumberSequence" || box->typeName == "ColorSequence")
+    {
+        const bool colour = box->typeName == "ColorSequence";
+        std::string text;
+        for (const std::vector<RecordField>& keypoint : box->children)
+        {
+            const auto find = [&](std::string_view name) -> const Value* {
+                for (const RecordField& entry : keypoint)
+                    if (entry.name == name) return &entry.value;
+                return nullptr;
+            };
+            const auto number = [&](std::string_view name) {
+                const Value* value = find(name);
+                const double* found = value ? std::get_if<double>(value) : nullptr;
+                text += robloxValueToString(Value{found ? *found : 0.0});
+                text += " ";
+            };
+            number("Time");
+            if (colour)
+            {
+                const Value* value = find("Value");
+                const Color3* channels = value ? std::get_if<Color3>(value) : nullptr;
+                const Color3 rgb = channels ? *channels : Color3{};
+                for (const double channel : {rgb.r, rgb.g, rgb.b})
+                {
+                    text += robloxValueToString(Value{channel});
+                    text += " ";
+                }
+            }
+            else
+            {
+                number("Value");
+            }
+            // A ColorSequence keypoint carries no Envelope in this model and a
+            // client always shows 0 for it, so it is emitted as that constant.
+            number("Envelope");
+        }
+        lua_pushlstring(state, text.data(), text.size());
+        return 1;
+    }
+
+    if (box->typeName == "NumberSequenceKeypoint" || box->typeName == "ColorSequenceKeypoint")
+    {
+        // The same shape as one keypoint of the sequence above, trailing space
+        // included: "0.5 0.75 0.125 " and "0.5 0 1 0 0 ".
+        std::string text;
+        const auto number = [&](std::string_view name) {
+            const Value* value = recordField(*box, name);
+            const double* found = value ? std::get_if<double>(value) : nullptr;
+            text += robloxValueToString(Value{found ? *found : 0.0});
+            text += " ";
+        };
+        number("Time");
+        if (box->typeName == "ColorSequenceKeypoint")
+        {
+            const Value* value = recordField(*box, "Value");
+            const Color3* channels = value ? std::get_if<Color3>(value) : nullptr;
+            const Color3 rgb = channels ? *channels : Color3{};
+            for (const double channel : {rgb.r, rgb.g, rgb.b})
+            {
+                text += robloxValueToString(Value{channel});
+                text += " ";
+            }
+        }
+        else
+        {
+            number("Value");
+        }
+        number("Envelope");
+        lua_pushlstring(state, text.data(), text.size());
+        return 1;
+    }
+
+    if (box->typeName == "PhysicalProperties")
+    {
+        // Comma separated, NO trailing space, and *** SIX values where this record
+        // models five: *** measured "1.10000002, 0.300000012, 0.5, 1, 1, 1" for
+        // PhysicalProperties.new(1.1, 0.3, 0.5).
+        //
+        // The sixth is 1 and this host has no member for it. It is emitted as the
+        // constant a client shows rather than invented as a named property --
+        // guessing the name would expose a member a client might not have, which
+        // is a tamper tell in the opposite direction. One capture of the field
+        // name would settle it.
+        // Six values where this record models five: measured
+        // "1.10000002, 0.300000012, 0.5, 1, 1, 1". The nine digits come from the
+        // shared formatter -- these fields hold float32s. The sixth value is 1 and
+        // this host has no member for it; it is emitted as the constant a client
+        // shows rather than invented as a named property, because guessing the
+        // name would expose a member a client might not have.
+        static constexpr const char* kFields[] = {
+            "Density", "Friction", "Elasticity", "FrictionWeight", "ElasticityWeight"};
+        std::string text;
+        for (const char* name : kFields)
+        {
+            const Value* value = recordField(*box, name);
+            const double* found = value ? std::get_if<double>(value) : nullptr;
+            if (!text.empty()) text += ", ";
+            text += robloxValueToString(Value{found ? *found : 0.0});
+        }
+        text += ", 1";
+        lua_pushlstring(state, text.data(), text.size());
+        return 1;
+    }
+
+    if (box->typeName == "Faces" || box->typeName == "Axes")
+    {
+        // These print their SET MEMBERS, not the type name: "Top", "X".
+        //
+        // *** Axes must be filtered to X/Y/Z. *** Axes.new(Enum.Axis.X) also sets
+        // Left and Right -- correct, an axis spans two faces -- so printing every
+        // true member would give "X, Left, Right" where a client says "X".
+        //
+        // The separator for a MULTI-member set is NOT measured; only single-member
+        // cases were captured. ", " matches how a client renders every other
+        // comma-separated datatype, and is the assumption to check first if a
+        // multi-member row ever disagrees.
+        static constexpr const char* kFaceNames[] = {
+            "Top", "Bottom", "Left", "Right", "Back", "Front"};
+        static constexpr const char* kAxisNames[] = {"X", "Y", "Z"};
+        std::string text;
+        const auto emit = [&](const char* name) {
+            const Value* value = recordField(*box, name);
+            const bool* flag = value ? std::get_if<bool>(value) : nullptr;
+            if (flag && *flag)
+            {
+                if (!text.empty()) text += ", ";
+                text += name;
+            }
+        };
+        if (box->typeName == "Axes")
+            for (const char* name : kAxisNames) emit(name);
+        else
+            for (const char* name : kFaceNames) emit(name);
+        lua_pushlstring(state, text.data(), text.size());
+        return 1;
+    }
     // The rest print as their type name, which is what Roblox does for
     // datatypes that do not define their own conversion.
     lua_pushlstring(state, box->typeName.data(), box->typeName.size());
@@ -10002,6 +11999,12 @@ int Environment::Impl::lEnumTypeIndex(lua_State* state)
 // proxies -- identity with `Enum.Material` holds.
 int Environment::Impl::lEnumsGetEnums(lua_State* state)
 {
+    // *** THIS SUCCEEDED WITHOUT ITS SELF, where a client refuses. *** The
+    // receiver rides as an upvalue here, so a bare call still had everything
+    // it needed and answered a table -- the direction that fools a probe
+    // asking only "did it work". Measured, RBX_121.
+    if (lua_gettop(state) == 0)
+        raiseEnumLookupArgError(state, true, 1, "GetEnums", "Enums");
     const std::vector<std::string>& all = robloxenums::names();
     lua_createtable(state, static_cast<int>(all.size()), 0);
     const int result = lua_gettop(state);
@@ -10035,6 +12038,12 @@ int Environment::Impl::lEnumsToString(lua_State* state)
 
 int Environment::Impl::lEnumGetItems(lua_State* state)
 {
+    // *** THIS SUCCEEDED WITHOUT ITS SELF, where a client refuses. *** The
+    // receiver rides as an upvalue here, so a bare call still had everything
+    // it needed and answered a table -- the direction that fools a probe
+    // asking only "did it work". Measured, RBX_121.
+    if (lua_gettop(state) == 0)
+        raiseEnumLookupArgError(state, true, 1, "GetEnumItems", "Enum");
     Impl* owner = upvalueOwner(state, 1);
     const std::string enumName = lua_tostring(state, lua_upvalueindex(2));
     const std::vector<robloxenums::EnumMember>* names = robloxenums::members(enumName);
@@ -10186,8 +12195,11 @@ int Environment::Impl::lResetMemoryCategory(lua_State* state)
 // here, so this reports nothing rather than pretending.
 int Environment::Impl::lDumpCodeSize(lua_State* state)
 {
-    (void)state;
-    return 0;
+    // *** A GATE THAT DOES NOT GATE IS THE DANGEROUS DIRECTION. *** This used
+    // to return nothing and SUCCEED, where a client refuses -- so a loader
+    // asking "did the call work" read the opposite answer. Measured, RBX_121.
+    // The trailing full stop is a client's, not a typo.
+    return raiseLuaError(state, "dumpcodesize can only be called from CommandBar");
 }
 
 // The four remaining Roblox debug diagnostics. They exist so that enumerating
@@ -10195,31 +12207,47 @@ int Environment::Impl::lDumpCodeSize(lua_State* state)
 // from them has not been harvested, so they report nothing.
 int Environment::Impl::lDumpHeap(lua_State* state)
 {
-    (void)state;
-    return 0;
+    // *** A GATE THAT DOES NOT GATE IS THE DANGEROUS DIRECTION. *** This used
+    // to return nothing and SUCCEED, where a client refuses -- so a loader
+    // asking "did the call work" read the opposite answer. Measured, RBX_121.
+    // The trailing full stop is a client's, not a typo.
+    return raiseLuaError(state, "debug.dumpheap is not enabled.");
 }
 
 int Environment::Impl::lLoadModule(lua_State* state)
 {
-    (void)state;
-    return 0;
+    // *** A GATE THAT DOES NOT GATE IS THE DANGEROUS DIRECTION. *** This used
+    // to return nothing and SUCCEED, where a client refuses -- so a loader
+    // asking "did the call work" read the opposite answer. Measured, RBX_121.
+    // The trailing full stop is a client's, not a typo.
+    return raiseLuaError(state, "debug.loadmodule is not enabled.");
 }
 
 int Environment::Impl::lTraceRefs(lua_State* state)
 {
-    (void)state;
-    return 0;
+    // *** A GATE THAT DOES NOT GATE IS THE DANGEROUS DIRECTION. *** This used
+    // to return nothing and SUCCEED, where a client refuses -- so a loader
+    // asking "did the call work" read the opposite answer. Measured, RBX_121.
+    // The trailing full stop is a client's, not a typo.
+    return raiseLuaError(state, "debug.tracerefs is not enabled.");
 }
 
 int Environment::Impl::lDumpRefs(lua_State* state)
 {
-    (void)state;
-    return 0;
+    // *** A GATE THAT DOES NOT GATE IS THE DANGEROUS DIRECTION. *** This used
+    // to return nothing and SUCCEED, where a client refuses -- so a loader
+    // asking "did the call work" read the opposite answer. Measured, RBX_121.
+    // The trailing full stop is a client's, not a typo.
+    return raiseLuaError(state, "debug.dumprefs is not enabled.");
 }
 
 int Environment::Impl::lProfileBegin(lua_State* state)
 {
-    luaL_checkstring(state, 1);
+    // A bespoke sentence, and it ends by saying what it did NOT do. Measured,
+    // RBX_121; this used to give the generic luaL wording.
+    if (lua_type(state, 1) != LUA_TSTRING)
+        raiseBareLuaError(state, "debug.profilebegin(string) parameter must be string, "
+            "got an unexpected type. Not opening profile block.");
     return 0;
 }
 
@@ -10275,9 +12303,54 @@ int Environment::Impl::lGetHui(lua_State* state)
     return 1;
 }
 
+// A random uppercase-hex string of `nbytes` bytes. Seeded from the OS once, so
+// it is stable within a run but different every execution -- what an executor's
+// gethwid()/session id looks like to a license server.
+static std::string cliRandomHexUpper(int nbytes)
+{
+    static std::mt19937_64 rng{std::random_device{}()};
+    static const char digits[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(static_cast<std::size_t>(nbytes) * 2);
+    for (int i = 0; i < nbytes * 2; ++i)
+        out.push_back(digits[rng() & 0xF]);
+    return out;
+}
+
+// A random lowercase 8-4-4-4-12 GUID, same rationale, for JobId.
+static std::string cliRandomGuid()
+{
+    static std::mt19937_64 rng{std::random_device{}()};
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    for (int seg : {8, 4, 4, 4, 12})
+    {
+        if (!out.empty()) out.push_back('-');
+        for (int i = 0; i < seg; ++i) out.push_back(digits[rng() & 0xF]);
+    }
+    return out;
+}
+
+int Environment::Impl::lGetHwid(lua_State* state)
+{
+    // Commercial protectors read gethwid() and send it to their license server.
+    // A per-run random 64-hex-char id (SHA-256 length, the common executor
+    // shape) is stable within the run so repeated reads/compares agree, but is
+    // not a fixed tell. Registered only under --executor, so it is reachable
+    // both directly and through getgenv().
+    static const std::string hwid = cliRandomHexUpper(32);
+    lua_pushlstring(state, hwid.data(), hwid.size());
+    return 1;
+}
+
 int Environment::Impl::lIdentifyExecutor(lua_State* state)
 {
-    lua_pushliteral(state, "CustomLuau Offline Executor");
+    // Obscura (and other commercial protectors) gate on the executor NAME --
+    // an unrecognised one takes the "unknown environment" path, which for
+    // Obscura v4 ends in `Detected and blocked by Obscura`. Reporting a name
+    // those checks know keeps the payload on its normal path so it can be
+    // observed, which is the whole point of this host.
+    lua_pushliteral(state, "Potassium");
     lua_pushliteral(state, "2.0");
     return 2;
 }
@@ -10378,6 +12451,19 @@ int Environment::Impl::lFireSignal(lua_State* state)
         return count;
     });
     return 0;
+}
+
+// Roblox exposes only the "count" option, which answers the total in KILOBYTES.
+// Anything else is refused there; what it says for an unknown option has not
+// been captured, so this uses the base Lua wording rather than inventing one.
+int Environment::Impl::lCollectGarbage(lua_State* state)
+{
+    const char* option = luaL_optstring(state, 1, "count");
+    if (std::string_view(option) != "count")
+        raiseLuaError(state, "invalid option '%s'", option);
+    lua_pushnumber(state, static_cast<double>(lua_gc(state, LUA_GCCOUNT, 0))
+        + static_cast<double>(lua_gc(state, LUA_GCCOUNTB, 0)) / 1024.0);
+    return 1;
 }
 
 int Environment::Impl::lTick(lua_State* state)
@@ -10596,12 +12682,17 @@ int normalizeText(lua_State* state, bool compose)
     codepoints.reserve(input.size());
     if (!decomposeToNfd(input, codepoints))
     {
-        // Malformed input keeps the old pass-through behaviour rather than
-        // raising: what Roblox does there has not been measured, and inventing
-        // an error would add a string to the environment's error surface that
-        // may not belong there.
-        lua_pushlstring(state, input.data(), input.size());
-        return 1;
+        // *** NOW MEASURED. *** The note here used to say malformed input kept a
+        // pass-through "because what Roblox does there has not been measured".
+        // It does not pass through -- it RAISES
+        //     String contains invalid UTF-8
+        // WITH a position prefix, so this is an ordinary luaL_error and not one
+        // of the bare ones (studio-harness/ENVDIGEST1.txt, utf8.nfcnormalize on
+        // the bytes FF FE). Passing the input back meant a guest that fed
+        // malformed bytes kept running here and stopped on a client -- and a
+        // v14.8 sample digests exactly these calls, so a survived error is a
+        // wrong digest rather than merely a missing one.
+        return raiseLuaError(state, "%s", "String contains invalid UTF-8");
     }
     if (compose)
         canonicalCompose(codepoints);
@@ -10939,12 +13030,20 @@ int Environment::Impl::lTaskCancel(lua_State* state)
     return 0;
 }
 
+// *** BOTH GATE ON A CLIENT AND NEITHER DID HERE. *** They returned nothing and
+// succeeded; a client refuses unless the script descends from an Actor, and this
+// host has no Actor, so refusing is the faithful answer. Each names ITSELF in the
+// message, which is why they no longer share one handler. Measured, RBX_121.
 int Environment::Impl::lTaskSynchronize(lua_State* state)
 {
-    // The emulator has a single execution domain, so serial/parallel phase
-    // transitions are already synchronized and require no scheduling work.
-    (void)state;
-    return 0;
+    return raiseLuaError(state, "task.synchronize() may only be called from a "
+        "script that is a descendant of an Actor");
+}
+
+int Environment::Impl::lTaskDesynchronize(lua_State* state)
+{
+    return raiseLuaError(state, "task.desynchronize() may only be called from a "
+        "script that is a descendant of an Actor");
 }
 
 int Environment::Impl::lWarn(lua_State* state)
@@ -11138,15 +13237,32 @@ bool Environment::initialize(std::vector<std::string>& warnings, std::string& er
         return false;
     }
 
-    impl_->model.root()->setProperty("PlaceId", std::int64_t{0});
-    impl_->model.root()->setProperty("GameId", std::int64_t{0});
-    // A real client with no job reports the nil GUID, not a name of its own:
-    // the old value was a tell no Roblox client would ever produce.
-    impl_->model.root()->setProperty("JobId",
-                                     std::string("00000000-0000-0000-0000-000000000000"));
+    // NON-ZERO on purpose. All-zero identity is what an UNPUBLISHED Studio place
+    // looks like, not a client attached to a running game -- which is what
+    // --executor represents -- so non-zero is the more faithful default here,
+    // not a fudge.
+    //
+    // It is also load-bearing. Obscura's check, read from its own recovered
+    // code (work/obscura/recovered, proto 18):
+    //
+    //     local id = game.GameId
+    //     if type(id) ~= "number" then ... end
+    //     if not (id <= 0) then return end
+    //     error("", 0)
+    //
+    // i.e. GameId must be a number STRICTLY GREATER THAN ZERO; with 0 it errors
+    // with an empty message, which is what took every Obscura sample down after
+    // the GetMemStats gate was cleared. PlaceId is checked the same way
+    // elsewhere in that program.
+    impl_->model.root()->setProperty("PlaceId", std::int64_t{1818});
+    impl_->model.root()->setProperty("GameId", std::int64_t{1818});
+    // A real running game server reports a real job GUID. Randomised per run so
+    // a protector's license request carries a plausible, non-fixed JobId rather
+    // than the nil GUID (which is itself a tell that no live client produces).
+    impl_->model.root()->setProperty("JobId", cliRandomGuid());
     impl_->model.root()->setProperty("CreatorType", EnumValue{"CreatorType", "User", 0});
-    impl_->model.root()->setProperty("PlaceVersion", std::int64_t{0});
-    impl_->model.root()->setProperty("CreatorId", std::int64_t{0});
+    impl_->model.root()->setProperty("PlaceVersion", std::int64_t{1});
+    impl_->model.root()->setProperty("CreatorId", std::int64_t{1});
     impl_->model.root()->setProperty("PrivateServerId", std::string{});
     impl_->model.root()->setProperty("PrivateServerOwnerId", std::int64_t{0});
     impl_->model.root()->setProperty("Loaded", true);
@@ -11264,6 +13380,12 @@ bool Environment::hasScheduledWork() const
 std::size_t Environment::suspendedThreadCount() const
 {
     return impl_->scheduler ? impl_->scheduler->suspendedCount() : 0;
+}
+
+std::vector<Scheduler::PendingThread> Environment::pendingThreads() const
+{
+    return impl_->scheduler ? impl_->scheduler->pendingThreads()
+                            : std::vector<Scheduler::PendingThread>{};
 }
 
 bool Environment::debuggerHardExit() const

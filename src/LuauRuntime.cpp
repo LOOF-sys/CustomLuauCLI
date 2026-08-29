@@ -31,6 +31,27 @@ void debuggerForwardDebugStep(lua_State* state, lua_Debug* ar);
 
 namespace
 {
+// Flatten the scheduler's still-queued coroutines into the capture's own struct.
+// The capture deliberately knows nothing about the Roblox scheduler, so the
+// translation lives here rather than pulling one layer into the other.
+std::vector<VmCapture::PendingThreadInfo> pendingThreadsFor(roblox::Environment* environment)
+{
+    std::vector<VmCapture::PendingThreadInfo> pending;
+    if (!environment)
+        return pending;
+    for (const roblox::Scheduler::PendingThread& parked : environment->pendingThreads())
+    {
+        VmCapture::PendingThreadInfo info;
+        info.thread = parked.thread;
+        info.reason = parked.reason;
+        info.resumeAt = parked.resumeAt;
+        info.waitStarted = parked.waitStarted;
+        info.signalKey = parked.signalKey;
+        pending.push_back(std::move(info));
+    }
+    return pending;
+}
+
 bool consumeConsoleEscape() noexcept
 {
 #ifdef _WIN32
@@ -537,8 +558,30 @@ ExecutionResult LuauRuntime::runBytecode(
     {
         robloxEnvironment_->setPrimaryThread(thread);
         robloxEnvironment_->runScheduledWork([this] {
-            return escapeCancelled_ || robloxEnvironment_->debuggerHardExit();
+            // The deadline is checked HERE as well as in the VM interrupt: once
+            // the script has returned, the scheduler can spin on task.wait
+            // forever while executing almost no Lua, and the interrupt-side
+            // check would never get around to sampling the clock.
+            return escapeCancelled_ || robloxEnvironment_->debuggerHardExit()
+                || (capture_ && capture_->deadlineExpired());
         });
+
+        // *** --capture-frames has to fire on THIS deadline too. *** When the
+        // scheduler is what notices the deadline, VmCapture::stop() never runs --
+        // the interrupt hook is the only other place that calls it, and a script
+        // parked in task.wait executes almost no Lua, so it is never reached.
+        // The frames dump was therefore silently absent for exactly the runs it
+        // is most wanted on: a script that stops making progress rather than one
+        // that loops hot. Reported from the field as "--capture-frames produced
+        // no frames-N.json on a --run-seconds deadline", and reproduced by
+        // `print("BEFORE"); task.wait(9999)` -- exits on time, dumps nothing.
+        //
+        // Safe to walk here: the thread YIELDED, so it is suspended rather than
+        // running, and its CallInfo chain is intact. This is the same frame walk
+        // the interrupt path does, just reached from the scheduler side.
+        if (capture_ && capture_->deadlineExpired())
+            capture_->dumpFramesWithPending(thread, "__deadline__",
+                                            pendingThreadsFor(robloxEnvironment_.get()));
 
         // fexit() tears the whole run down, so it is the run's outcome even
         // though the thread that asked for it has already unwound.
@@ -586,8 +629,25 @@ ExecutionResult LuauRuntime::runBytecode(
     if (robloxEnvironment_ && robloxEnvironment_->hasScheduledWork())
     {
         robloxEnvironment_->runScheduledWork([this] {
-            return escapeCancelled_ || robloxEnvironment_->debuggerHardExit();
+            // The deadline is checked HERE as well as in the VM interrupt: once
+            // the script has returned, the scheduler can spin on task.wait
+            // forever while executing almost no Lua, and the interrupt-side
+            // check would never get around to sampling the clock.
+            return escapeCancelled_ || robloxEnvironment_->debuggerHardExit()
+                || (capture_ && capture_->deadlineExpired());
         });
+
+        // Same as the yielded-thread case above: the scheduler, not the interrupt
+        // hook, is what noticed the deadline, so VmCapture::stop() never ran and
+        // --capture-frames would write nothing. This is the path a script takes
+        // when it RETURNS normally and leaves work behind -- a task.delay or an
+        // unfired connection -- which is what the Luraph samples do: the chunk
+        // completes, prints, and the scheduler then spins on the leftover task
+        // forever. Without this, the one run you most want frames from produces
+        // none.
+        if (capture_ && capture_->deadlineExpired())
+            capture_->dumpFramesWithPending(thread, "__deadline__",
+                                            pendingThreadsFor(robloxEnvironment_.get()));
     }
     if (robloxEnvironment_ && robloxEnvironment_->debuggerHardExit())
     {

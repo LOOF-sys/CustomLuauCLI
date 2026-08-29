@@ -7,8 +7,11 @@
 #include "lua.h"
 #include "lualib.h"
 
+#include "ldo.h"
 #include "lfunc.h"
 #include "lgc.h"
+#include "lmem.h"
+#include "lobject.h"
 #include "lstate.h"
 #include "lstring.h"
 
@@ -1354,6 +1357,13 @@ struct ExecutorEnvironment::Impl
                 // reaches xdebug.secure_call while running stealthed against the
                 // guest. The guest never sees it.
                 set("secure_call", &lSecureCall);
+                // Object identity is a DEBUGGER capability, not a guest one. It
+                // used to be three guest-visible entry points -- debug.addressof,
+                // debug.getaddress and a bare global getaddress -- none of which
+                // Roblox has, so each was a surface a script could fingerprint us
+                // by. Now it is xdebug.getaddress and it exists only when a
+                // debugger is attached.
+                set("getaddress", &lAddressOf);
             }
             lua_pop(globalState, 1);
 
@@ -1364,9 +1374,6 @@ struct ExecutorEnvironment::Impl
 
         setFunction("debug.getlocal", &lDebugGetLocal);
         setFunction("debug.setlocal", &lDebugSetLocal);
-        setFunction("debug.addressof", &lAddressOf);
-        setFunction("debug.getaddress", &lAddressOf);
-        setFunction("getaddress", &lAddressOf);
         setFunction("debug.getlocals", &lDebugGetLocals);
         setFunction("debug.gethook", &lDebugGetHook);
         setFunction("debug.sethook", &lDebugSetHook, true);
@@ -2376,10 +2383,20 @@ struct ExecutorEnvironment::Impl
         return 2;
     }
 
-    // debug.getlocals(level) -> { {index=, name=, value=}, ... }
+    // debug.getlocals(level) -> array of values, plus `n`, ALSO keyed by name.
     //
-    // Records rather than a name->value map: locals shadow each other, and a
-    // map would silently drop every shadowed binding.
+    // This comment used to describe `{index=, name=, value=}` records, and said
+    // they were records "because a map would silently drop every shadowed
+    // binding". That is not what this returns. Verified by running it against a
+    // frame holding two locals of the same name:
+    //     local alpha, beta, alpha = 1, "two", 3
+    //     t = debug.getlocals(1)
+    //     #t == 3, t.n == 3, t[1] == 1, t[2] == "two", t[3] == 3
+    //     t.alpha == 3          <- the LAST binding wins
+    //     t.beta  == "two"
+    // The ARRAY preserves every binding, shadowed ones included; the name keys
+    // keep only the last. The concern the old comment raised is real -- the
+    // array half is what answers it, not records.
     static int lDebugGetLocals(lua_State* state)
     {
         const int level = levelArgument(state, 1);
@@ -2460,8 +2477,11 @@ struct ExecutorEnvironment::Impl
         return 1;
     }
 
-    // debug.addressof(value) -> "0x..." for anything reference-shaped, nil for a
-    // plain scalar.
+    // xdebug.getaddress(value) -> a BARE uppercase hex string with no "0x"
+    // prefix (e.g. 000001A3FAE56140) for anything reference-shaped, nil
+    // otherwise. The old wording here said "0x..." and "plain scalar" and both
+    // are wrong: a STRING has an address, because Luau interns strings as
+    // collectable objects, so only numbers, booleans and nil answer nil.
     //
     // The point is identity across time: two tables sampled at different moments
     // cannot otherwise be told apart without comparing contents, which is
@@ -3266,11 +3286,69 @@ struct ExecutorEnvironment::Impl
         return 0;
     }
 
+    // What getgc collects on one pass over the allocator's pages. The objects
+    // are gathered first and pushed afterwards because building the result table
+    // allocates, and allocating during the walk would move the pages being
+    // walked.
+    struct GetGcCollect
+    {
+        global_State* global = nullptr;
+        bool includeTables = false;
+        std::vector<GCObject*> objects;
+    };
+
+    static bool getGcVisitor(void* context, lua_Page*, GCObject* gco)
+    {
+        GetGcCollect* collect = static_cast<GetGcCollect*>(context);
+        // A dead object is unreachable and due to be swept. Handing one to the
+        // guest is a use-after-free as soon as the next step runs, so it is
+        // skipped even though the page still holds it.
+        if (isdead(collect->global, gco))
+            return false;
+        const uint8_t tag = gco->gch.tt;
+        // Roblox executors return functions and userdata by default and add
+        // tables only when asked, because the table set is far larger and most
+        // callers are hunting closures.
+        const bool wanted = tag == LUA_TFUNCTION || tag == LUA_TUSERDATA ||
+                            (collect->includeTables && tag == LUA_TTABLE);
+        if (wanted)
+            collect->objects.push_back(gco);
+        return false;
+    }
+
+    // Real heap enumeration. This used to return a one-element table holding
+    // _G, which is present-but-dead: every caller that walked the result found
+    // exactly one object and concluded the heap was empty. The sampler's "u"
+    // array covers the closure-state case, but only for frames that are ON the
+    // stack -- getgc is the way to reach a closure that is merely reachable.
     static int lGetGc(lua_State* state)
     {
-        lua_createtable(state, 1, 0);
-        lua_pushvalue(state, LUA_GLOBALSINDEX);
-        lua_rawseti(state, -2, 1);
+        GetGcCollect collect;
+        collect.global = state->global;
+        collect.includeTables = lua_toboolean(state, 1) != 0;
+
+        // The collection walk must not allocate: luaM_visitgco iterates the
+        // allocator's own pages, and a GC step during it would free pages out
+        // from under the iteration. Building the table below DOES allocate, so
+        // the threshold stays raised until the last object has been stored.
+        const size_t savedThreshold = collect.global->GCthreshold;
+        collect.global->GCthreshold = SIZE_MAX;
+
+        luaM_visitgco(state, &collect, &getGcVisitor);
+
+        lua_createtable(state, static_cast<int>(collect.objects.size()), 0);
+        int written = 0;
+        for (GCObject* gco : collect.objects)
+        {
+            TValue value;
+            value.value.gc = gco;
+            value.tt = gco->gch.tt;
+            setobj2s(state, state->top, &value);
+            incr_top(state);
+            lua_rawseti(state, -2, ++written);
+        }
+
+        collect.global->GCthreshold = savedThreshold;
         return 1;
     }
 

@@ -275,9 +275,159 @@ each one, so there was nothing left for it to answer.)
   name in its error text as well, so a full path would otherwise appear twice on
   every error line and bury the part that varies.
 - **Strings are truncated** at 120 characters. Tables and other reference values
-  are shown as `type: address`, using the same addresses `debug.addressof` and
+  are shown as `type: address`, using the same addresses `xdebug.getaddress` and
   the other capture artefacts use, so a value here joins against them.
 
+## Recovering a sample's RC4 keys from the log
+
+An RC4 key schedule masks with `bit32.band(_, 255)` twice per iteration, so an
+`--envdump` carries it in the clear: 512 consecutive band results whose **even
+slots run exactly `0,1,...,255`**. That makes it invertible --
+
+```
+key[i % L] = (j_new - j_prev - S[i]) & 255
+```
+
+with `S` simulated forward from the identity permutation. No extra instrumentation
+and no capture of the key buffer, which is worth knowing because the key need never
+exist in one place for this to work.
+
+```
+custom-luau --executor --envdump --capture-dir work sample.lua
+python tools/recover_rc4_keys.py work/log.txt
+```
+
+The repeat period of the recovered stream **is** the key length -- a 44-byte key
+appears as a 44-byte period, because `key[i % L]` is all the schedule exposes.
+
+The script also matches each key block against every `string.pack("<f"/">f", x)`
+call in the same log, which answers the question that actually matters: *what is
+the key a digest of?* On the Luraph sample here it is a digest of *this host's own
+answers* -- 33 packed float32s, of which 25 come from twelve `Path2D` queries
+plus `GetLength` and 8 from the RNG. See
+"The arc-length map IS the anti-tamper check" in `ROBLOX_EMULATION.md`.
+
+On that sample it finds four schedules but only three distinct keys: two share the
+Path2D digest, and the other two are 44-byte keys containing no packed float at any
+offset, which is what embedded key material looks like rather than a digest.
+
+**Pack boundaries are not on a uniform 4-byte grid.** The packs are concatenated in
+call order, each keeping its own endianness. Walking a key block in 4-byte steps
+from a fixed origin reads across boundaries and yields half of one value and half
+of the next -- which decodes to a plausible float that is wrong by tens of percent.
+Two people hit this independently on the same block and both briefly believed in
+errors that did not exist. Use the offsets the script reports.
+
+## Dumping the heap, buffers included
+
+The string log answers *what was interned*. It does not answer *what is in memory
+right now*, and for a protected sample those are very different questions -- the
+decrypted stage lives in a `buffer`, not in the string table.
+
+```
+custom-luau --capture-heap --capture-status status.json --capture-dir work sample.luau
+```
+
+`work/heap.jsonl` gets one JSON record per line: every live table, and every live
+buffer.
+
+```json
+{"id":"000001F2...","a":[1,2,3],"h":[["k",{"$s":4}]]}
+{"id":"000001F2...","kind":"buffer","len":16777216,"b":"0001020304..."}
+```
+
+`len` is the true byte length and `b` is lowercase hex. `status.json` carries
+`heap_tables`, `heap_buffers` and `heap_buffer_bytes`; the byte count sums *true*
+lengths, so it works directly as a denominator when you are asking what fraction
+of a sample's data you actually recovered.
+
+**Buffers are dumped whether or not a table reaches them.** This is the whole
+point. The walk visits every GC object, so a buffer held only in an upvalue of a
+live closure -- which is exactly where Luraph v15 keeps its decrypted stage, and
+where no table points at it -- comes out. Before this it did not, and the dump was
+silent about the most interesting object in the process.
+
+Zero-length buffers are skipped, the same way empty tables are.
+
+### The size guard
+
+Hex **doubles** the payload. A single 16 MiB buffer writes a 32 MiB `heap.jsonl` on
+its own, and a protected sample holds several large buffers at once -- VM stack,
+constant pool, string pool, decrypted stage.
+
+```
+--capture-buffer-limit <n>     write at most n bytes of EACH buffer
+```
+
+The default is **unlimited**, deliberately: the reason to dump buffers is to catch
+the decrypted stage, and truncating it by default would defeat that. Reach for the
+limit only when the file size actually bites.
+
+Clipping is never silent. `len` stays the true length and a `clipped` field says
+how much reached the file:
+
+```json
+{"kind":"buffer","len":16777216,"clipped":4096,"b":"<8192 hex chars>"}
+```
+
+so a short record cannot be mistaken for a whole one, and the diagnostics line
+reports `(N clipped by --capture-buffer-limit)`. At `--capture-buffer-limit 4096`
+that 32 MiB file becomes 16 KiB.
+
+### Catching buffers that are dropped: `--capture-buffer-sweep`
+
+`--capture-heap` dumps at the **end** of the run. A buffer that is decrypted, used
+and then dropped is collected before that, so it never appears at all. Measured on
+a fixture that decrypts three stages in turn and drops each before the next:
+
+| file | contents |
+|---|---|
+| `heap.jsonl` (end-of-run) | **empty** -- all three collected |
+| `buffers.jsonl` (sweeps) | `STAGE-1`, `STAGE-2`, `STAGE-3` |
+
+Without the sweep you get nothing. Luraph decrypts stages progressively and drops
+the earlier ones, so the end of the run is precisely the wrong moment to look.
+
+This is the same problem the string sweep already solves -- see
+`stringSweepInterrupts`, *"so a constant that is decoded, used and dropped is still
+seen"* -- and it gets the same fix.
+
+```
+--capture-buffer-sweep <n>     sweep live buffers every n interrupts
+```
+
+Off by default, because each sweep costs a GC walk. Output goes to
+`buffers.jsonl`, one record per line, and `status.json` gains `buffer_sweeps` and
+`buffer_sweep_records`:
+
+```json
+{"sweep":13,"id":"000001F2...","len":16,"b":"53544147452d322d5041594c4f414400"}
+```
+
+`sweep` is the index of the sweep that saw it, so states can be ordered. A final
+sweep runs at the end, so a buffer alive at exit is in `buffers.jsonl` too.
+`--capture-buffer-limit` applies here as well, `clipped` field and all.
+
+**Deduplication is by CONTENT, not address.** Addresses are reused after a
+collection, so they identify nothing; hashing the bytes means each distinct *state*
+is written once. That includes the states a buffer passes through as it is
+decrypted in place, which is usually the interesting part. A buffer that never
+changes is written once no matter how many sweeps see it -- in the fixture above,
+three stages across 49 sweeps produce exactly three records.
+
+**It is sampling, so it can still miss things.** A buffer that lives and dies
+entirely between two sweeps is not seen. The fixture's first version demonstrated
+this: a buffer alive for roughly ten instructions was missed at
+`--capture-buffer-sweep 2000` and only appeared once it was kept live longer. Lower
+`n` narrows the window at the cost of more GC walks.
+
+### It survives an abnormal exit
+
+This matters more than it sounds, because the runs worth dumping never end
+cleanly: a protected sample is stopped by `--run-seconds` or dies on its own
+anti-tamper check. The dump fires on both, and is regression-tested on both -- the
+deadline case asserts elapsed time against the deadline, because an earlier version
+of that test died by error before the deadline fired and passed anyway.
 ## Cost
 
 Decoding calls needs the VM's stepping dispatch, so this is more expensive than

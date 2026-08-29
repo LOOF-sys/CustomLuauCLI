@@ -238,6 +238,13 @@ struct VmCapture::Impl
     std::chrono::steady_clock::time_point deadline{};
     std::uint64_t interrupts = 0;
     std::uint64_t nextStringSweep = 0;
+    std::uint64_t nextBufferSweep = 0;
+    std::ofstream buffersOut;
+    std::uint64_t bufferSweeps = 0;
+    std::uint64_t bufferSweepRecords = 0;
+    // content digests already written, so a long-lived buffer is not re-emitted
+    // every sweep while a buffer whose CONTENTS change still is
+    std::unordered_set<std::uint64_t> bufferSeen;
     std::chrono::steady_clock::time_point nextStackSample{};
     std::unordered_map<std::string, std::uint64_t> stackSamples;
     // (prototype, program counter) -> hits. The prototype pointer is
@@ -394,6 +401,8 @@ struct VmCapture::Impl
 
     // Heap -----------------------------------------------------------------
     std::uint64_t heapTables = 0;
+    std::uint64_t heapBuffers = 0;
+    std::uint64_t heapBufferBytes = 0;
 };
 
 namespace
@@ -486,7 +495,12 @@ VmCapture::VmCapture(CaptureConfig config)
     }
 }
 
-VmCapture::~VmCapture() = default;
+// Reports which substitutions were used. The destructor brackets the run, and
+// the flag forces the module on, so this always runs when the flag is given.
+VmCapture::~VmCapture()
+{
+    vmCaptureReportPath2DSubstitutions();
+}
 
 std::string_view VmCapture::onCompile(std::string_view source)
 {
@@ -1004,6 +1018,242 @@ bool VmCapture::wantsEnvGlobalLog() const noexcept
 // lookup because the raise path is on the error path of every environment
 // call and must cost nothing when the option is off.
 bool gEnvErrorsWanted = false;
+std::unordered_map<std::string, std::vector<double>> gPath2DSubstitutions;
+// Keys the guest ASKED for and we did not have. An unused map entry is almost
+// always a near-miss on the argument -- the guest passes float32(0.2) as the
+// double 0.20000000298023224 and a hand-written 0.20000000298023 matches nothing
+// -- so pairing the two turns a silent no-op into a self-fixing diagnostic.
+// *** WHICH ENTRIES WERE ACTUALLY USED. *** A map can load cleanly and answer
+// questions the guest never asks -- wrong argument, wrong curve -- and the
+// loading message cannot see that, because it counts what was READ from the
+// file rather than what was HIT. That failure cost a real experiment: a map
+// built for an older build's arguments reported "5 queries loaded" and
+// substituted nothing.
+std::unordered_map<std::string, std::size_t> gPath2DHits;
+std::unordered_set<std::string> gPath2DMisses;
+std::unordered_map<std::string, std::string> gPath2DLabels;
+
+// One "Method [arg] = v [v ...]" per line; # and blank lines ignored.
+//
+// *** The argument is keyed on its BIT PATTERN, not its text. *** Writing the
+// decimal the probe used is enough -- 0.77777779102325 in the file matches the
+// double the guest passes. Keying on text looked simpler and silently missed 4
+// of 5 real keys, because "%.17g" renders that value as 0.77777779102324995.
+// A miss is invisible (the query just computes), so the fragile form was worse
+// than useless.
+std::string vmCapturePath2DKey(std::string_view method, const double* argument)
+{
+    std::string key(method);
+    if (argument)
+    {
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, argument, sizeof(bits));
+        char buffer[32];
+        std::snprintf(buffer, sizeof(buffer), " %016llx",
+            static_cast<unsigned long long>(bits));
+        key += buffer;
+    }
+    return key;
+}
+
+void vmCaptureLoadPath2DSubstitutions(const std::filesystem::path& path,
+    std::vector<std::string>& diagnostics)
+{
+    gPath2DSubstitutions.clear();
+    gPath2DHits.clear();
+    gPath2DLabels.clear();
+    if (path.empty())
+        return;
+    std::ifstream input(path);
+    if (!input)
+    {
+        // *** LOUD, not a diagnostic. *** This flag exists to run a controlled
+        // experiment; silently computing as usual on a mistyped path would read as
+        // "substitution made no difference", which is the wrong answer to the only
+        // question the flag is for. Capture diagnostics are not printed on every
+        // run, so this goes straight to stderr.
+        std::fprintf(stderr, "[path2d-substitute] CANNOT READ '%s' -- no queries\n"
+            "                    will be substituted\n", path.string().c_str());
+        diagnostics.push_back("cannot read path2d substitution map");
+        return;
+    }
+    std::string line;
+    while (std::getline(input, line))
+    {
+        const std::size_t comment = line.find('#');
+        if (comment != std::string::npos)
+            line.erase(comment);
+        const std::size_t split = line.find('=');
+        if (split == std::string::npos)
+            continue;
+        std::istringstream head(line.substr(0, split));
+        std::string name;
+        if (!(head >> name))
+            continue;
+        double argument = 0.0;
+        const bool hasArgument = static_cast<bool>(head >> argument);
+        std::vector<double> values;
+        std::istringstream rest(line.substr(split + 1));
+        double value = 0.0;
+        while (rest >> value)
+            values.push_back(value);
+        if (values.empty())
+            continue;
+        const std::string key = vmCapturePath2DKey(name, hasArgument ? &argument : nullptr);
+        // the decimal as written, so the report names the row the reader wrote
+        std::ostringstream label;
+        label << name;
+        if (hasArgument)
+            label << ' ' << std::setprecision(17) << argument;
+        gPath2DLabels[key] = label.str();
+        gPath2DSubstitutions[key] = std::move(values);
+    }
+    std::fprintf(stderr, "[path2d-substitute] %zu queries loaded from '%s'\n",
+        gPath2DSubstitutions.size(), path.string().c_str());
+    if (gPath2DSubstitutions.empty())
+        std::fprintf(stderr, "[path2d-substitute] WARNING: the file parsed to zero "
+            "entries -- check the format is 'Method [arg] = value...'\n");
+    diagnostics.push_back("path2d substitutions loaded: "
+        + std::to_string(gPath2DSubstitutions.size()));
+}
+
+const std::vector<double>* vmCapturePath2DSubstitution(const std::string& key)
+{
+    const auto found = gPath2DSubstitutions.find(key);
+    if (found == gPath2DSubstitutions.end())
+    {
+        gPath2DMisses.insert(key);
+        return nullptr;
+    }
+    ++gPath2DHits[key];
+    return &found->second;
+}
+
+void vmCaptureReportPath2DSubstitutions()
+{
+    if (gPath2DSubstitutions.empty())
+        return;
+    std::vector<std::string> unused;
+    for (const auto& entry : gPath2DSubstitutions)
+        if (gPath2DHits.find(entry.first) == gPath2DHits.end())
+        {
+            const auto label = gPath2DLabels.find(entry.first);
+            unused.push_back(label == gPath2DLabels.end() ? entry.first : label->second);
+        }
+    std::sort(unused.begin(), unused.end());
+    std::fprintf(stderr, "[path2d-substitute] %zu of %zu entries were used\n",
+        gPath2DSubstitutions.size() - unused.size(), gPath2DSubstitutions.size());
+    for (const std::string& name : unused)
+    {
+        std::fprintf(stderr, "[path2d-substitute]   NEVER ASKED FOR: %s\n", name.c_str());
+        // Show what the guest DID ask for on the same method. The usual cause
+        // is a hand-written argument that is not the exact double: float32(0.2)
+        // is 0.20000000298023224, and 0.20000000298023 matches nothing at all.
+        const std::size_t space = name.find(' ');
+        const std::string method =
+            space == std::string::npos ? name : name.substr(0, space);
+        // Sorted, not set order: this is diagnostic output people compare
+        // between runs, so it must not depend on hash iteration order.
+        std::vector<std::string> misses(gPath2DMisses.begin(), gPath2DMisses.end());
+        std::sort(misses.begin(), misses.end());
+        for (const std::string& miss : misses)
+        {
+            if (miss.size() <= method.size() || miss[method.size()] != ' '
+                || miss.compare(0, method.size(), method) != 0)
+                continue;
+            unsigned long long bits = 0;
+            if (std::sscanf(miss.c_str() + method.size() + 1, "%llx", &bits) != 1)
+                continue;
+            double asked = 0.0;
+            std::memcpy(&asked, &bits, sizeof(asked));
+            std::fprintf(stderr, "[path2d-substitute]     the guest asked for"
+                " %.17g -- use that exact value\n", asked);
+        }
+    }
+    if (!unused.empty())
+        std::fprintf(stderr, "[path2d-substitute]   an unused entry usually means the "
+            "guest asks a different argument or builds a different curve\n");
+
+    // EVERY missed query, once, in the map file's own format.
+    //
+    // The per-entry detail above only reaches methods that happen to have an
+    // UNUSED entry, so a query on a method whose entries all matched is never
+    // named -- and that is precisely the query the next iteration needs.
+    //
+    // This matters more than it looks because the Path2D queries are an
+    // ANSWER-DEPENDENT CHAIN: measured on luraph-v15-1, substituting nothing
+    // asks three arguments, substituting a single one asks eight. There is no
+    // static list to capture; the list only exists relative to a set of answers,
+    // so a map has to be built by iterating -- run, read this block, capture
+    // those exact arguments, add them, run again.
+    //
+    // Split by whether a CLIENT is actually needed. Every plain-t query is
+    // bit-identical to a client already (measured: repro/_e126_cli.txt against
+    // _e126_rbx.txt), so only the arc-length family costs a capture. Sending
+    // someone to measure a GetPositionOnCurve wastes their time.
+    if (gPath2DMisses.empty())
+        return;
+    std::vector<std::string> all(gPath2DMisses.begin(), gPath2DMisses.end());
+    std::sort(all.begin(), all.end());
+
+    bool wroteExact = false;
+    bool wroteClient = false;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (const std::string& miss : all)
+        {
+            const std::size_t space = miss.find(' ');
+            if (space == std::string::npos)
+                continue;
+            const std::string method = miss.substr(0, space);
+            const bool needsClient = method.size() > 9
+                && method.compare(method.size() - 9, 9, "ArcLength") == 0;
+            if (needsClient != (pass == 1))
+                continue;
+
+            unsigned long long bits = 0;
+            if (std::sscanf(miss.c_str() + space + 1, "%llx", &bits) != 1)
+                continue;
+            double asked = 0.0;
+            std::memcpy(&asked, &bits, sizeof(asked));
+
+            if (pass == 0 && !wroteExact)
+            {
+                // NO ACTION for these, and saying so matters. An unlisted query
+                // computes natively, and for the plain-t family that answer is
+                // already bit-identical to a client -- so adding them to the map
+                // would achieve nothing. They are listed only so the chain can be
+                // read. Printing them in "= ? ?" form invited exactly the wasted
+                // capture this block exists to prevent.
+                std::fprintf(stderr, "[path2d-substitute] asked and not in the map,"
+                    " but NO ACTION NEEDED -- this host answers the plain-t family"
+                    " bit-exactly, and an unlisted query already computes natively:\n");
+                wroteExact = true;
+            }
+            if (pass == 1 && !wroteClient)
+            {
+                std::fprintf(stderr, "[path2d-substitute] ASKED BUT NOT IN THE MAP --"
+                    " these NEED A CLIENT. Capture each and paste the lines below in,"
+                    " replacing the question marks:\n");
+                wroteClient = true;
+            }
+            if (pass == 0)
+                std::fprintf(stderr, "[path2d-substitute]   (%s %.17g)\n",
+                    method.c_str(), asked);
+            else
+                std::fprintf(stderr, "[path2d-substitute]   %s %.17g = ? ?\n",
+                    method.c_str(), asked);
+        }
+    }
+    std::fprintf(stderr, "[path2d-substitute] the queries are an answer-dependent"
+        " chain, so expect this list to CHANGE once these are answered -- build the"
+        " map by iterating, not in one pass\n");
+}
+
+bool vmCaptureHasPath2DSubstitutions()
+{
+    return !gPath2DSubstitutions.empty();
+}
 
 bool vmCaptureWantsEnvironmentErrors()
 {
@@ -1828,9 +2078,75 @@ void VmCapture::onEnvStep(lua_State* state)
                 else
                     ownerName = "?";
                 noteEnvironmentWrite(state, site,
-                    ownerName + "." + std::string(getstr(key), key->len));
+                    ownerName + "." + std::string(getstr(key), key->len),
+                    hvalue(owner));
             }
         }
+        else if (config_.envLogGuestCalls && owner < ci->top
+                 && ttistable(owner))
+        {
+            // A write to one of the SCRIPT'S OWN tables. Normally out of
+            // scope -- env logging reports what a script does to its HOST --
+            // but the table-state rule needs every table ever written,
+            // including the guest's, or it cannot clear a single read.
+            if (const TString* key = constantString(proto,
+                                                    static_cast<int>(pc[1])))
+            {
+                std::string site;
+                appendEnvSite(site, proto,
+                              static_cast<int>(pc - proto->code));
+                noteEnvironmentWrite(state, site,
+                    "?." + std::string(getstr(key), key->len),
+                    hvalue(owner));
+            }
+        }
+        return;
+    }
+    // SETLIST fills a table constructor: `SHARED_T = {10, 20, 30}` never
+    // reaches SETTABLE at all, so without this the table is never recorded as
+    // written and `ext & written_tables` stays empty -- which let the junkfold
+    // mutation suite FOLD a function reading that shared table, on 12 of 14
+    // bases. Construction counts as a write for this rule: the question it
+    // answers is "did the script put contents in this table", and a
+    // script-filled table is not one whose reads can be pinned.
+    if (config_.envLogGuestCalls && opcode == LOP_SETLIST)
+    {
+        const StkId target = ci->base + LUAU_INSN_A(instruction);
+        if (target < ci->top && ttistable(target))
+        {
+            std::string site;
+            appendEnvSite(site, proto, static_cast<int>(pc - proto->code));
+            noteEnvironmentWrite(state, site, "?.{}", hvalue(target));
+        }
+        return;
+    }
+    // SETTABLE (dynamic key) and SETTABLEN (numeric key) write tables too.
+    // Covering only SETTABLEKS would be UNSOUND rather than conservative: the
+    // table-state rule reads "was this table ever written?", so a write it
+    // never sees makes a mutable table look frozen and clears a fold that
+    // should have been refused. Key text is not recoverable for these, and is
+    // not needed -- the rule turns on the table IDENTITY.
+    if (config_.envLogGuestCalls
+        && (opcode == LOP_SETTABLE || opcode == LOP_SETTABLEN))
+    {
+        const StkId owner = ci->base + LUAU_INSN_B(instruction);
+        if (owner < ci->top && ttistable(owner))
+        {
+            std::string site;
+            appendEnvSite(site, proto, static_cast<int>(pc - proto->code));
+            noteEnvironmentWrite(state, site, "?.[]", hvalue(owner));
+        }
+        return;
+    }
+    // GETTABLE (dynamic key) and GETTABLEN (numeric key) read tables too, and
+    // `SHARED_T[1]` -- the exact shape the leaking mutants used -- is a
+    // GETTABLEN. Covering only GETTABLEKS leaves those reads invisible.
+    if (config_.envLogGuestCalls
+        && (opcode == LOP_GETTABLE || opcode == LOP_GETTABLEN))
+    {
+        const StkId table = ci->base + LUAU_INSN_B(instruction);
+        if (table < ci->top && ttistable(table))
+            noteEnvironmentMemberRead(state, hvalue(table), "[]", 2);
         return;
     }
     if (opcode == LOP_GETTABLEKS)
@@ -2165,8 +2481,15 @@ void VmCapture::onEnvStep(lua_State* state)
     if (callee >= ci->top || !ttisfunction(callee))
         return;
     Closure* target = clvalue(callee);
-    if (!target->isC)
-        return; // a Lua callee is the script's own code
+    // A Lua callee is the script's own code. Logged only on request -- and
+    // EVERY union access below has to be guarded once it is, because Closure
+    // overlays its C and Lua halves. Relaxing this test alone segfaulted the
+    // run (exit 139): `target->c.f` and `c.debugname` are garbage for a Lua
+    // closure, and the crash presented through a pipe as rc=0 with an empty
+    // log, which reads like the flag simply doing nothing.
+    const bool calleeIsLua = !target->isC;
+    if (calleeIsLua && !config_.envLogGuestCalls)
+        return;
 
     // Every C closure call is environment surface, with ONE exclusion: the fake
     // C closures newcclosure builds to make a Lua function look native. That
@@ -2185,7 +2508,10 @@ void VmCapture::onEnvStep(lua_State* state)
     // Each such type needed its own special case, and a missing one was silent.
     // Inverting the test removes the whole category, and the per-call registry
     // scan with it.
-    if (roblox::executorIsForwardedClosure(reinterpret_cast<const void*>(target->c.f)))
+    // newcclosure's fake C closures are the one thing to reject here; a Lua
+    // callee cannot be one, and reading `c.f` to ask would be the union bug.
+    if (!calleeIsLua
+        && roblox::executorIsForwardedClosure(reinterpret_cast<const void*>(target->c.f)))
         return;
 
     // Naming, best effort. Never a filter: an unnamed call is still a call, and
@@ -2196,6 +2522,14 @@ void VmCapture::onEnvStep(lua_State* state)
         if (const auto byClosure = impl_->envClosures.find(fn);
             byClosure != impl_->envClosures.end())
             return byClosure->second;
+        if (!fn->isC)
+        {
+            // A guest closure names itself through its prototype. Same shape as
+            // RobloxDebugger's closureDebugName; the C lookups below would read
+            // the wrong half of the union.
+            return fn->l.p && fn->l.p->debugname ? getstr(fn->l.p->debugname)
+                                                 : "?";
+        }
         if (const auto byFunction =
                 impl_->envFunctions.find(reinterpret_cast<const void*>(fn->c.f));
             byFunction != impl_->envFunctions.end())
@@ -2511,6 +2845,35 @@ void VmCapture::noteEnvironmentGlobalHit(lua_State* state, const char* name, std
         impl_->envOut.flush();
 }
 
+// The reverse of environmentTableName: a name back to the table it stands for.
+//
+// An IMPORT read (`table.pack`, `http.request`) reaches the VM as a
+// global.field PAIR OF NAMES -- GETIMPORT never materialises the owner table,
+// so the read site has no pointer to log. That left every TABLE ACCESS line
+// name-only, and the purity analysis cannot answer "was a table this call read
+// ever written?" from a name: two different tables both reached as `x.field`
+// are the same text.
+//
+// Resolved by scanning the name maps rather than by asking the VM. Looking the
+// global up with lua_getglobal/lua_rawget would manipulate the Lua stack in the
+// middle of instruction dispatch, inside a log hook -- a good way to corrupt a
+// run in a way that reads like an obfuscator defence. The maps are small and
+// already in hand.
+const void* VmCapture::environmentTableByName(const char* name,
+                                              std::size_t len) const
+{
+    if (!name || len == 0)
+        return nullptr;
+    const std::string_view wanted(name, len);
+    for (const auto& entry : gIntegratedTableNames)
+        if (entry.second == wanted)
+            return entry.first;
+    for (const auto& entry : impl_->envTables)
+        if (entry.second == wanted)
+            return entry.first;
+    return nullptr;
+}
+
 const char* VmCapture::environmentTableName(void* table) const
 {
     // The T0 census first: it walks the whole graph and knows each table by its
@@ -2580,7 +2943,8 @@ void VmCapture::drainEnvLines(bool all)
 }
 
 void VmCapture::noteEnvironmentWrite(lua_State* state, const std::string& site,
-                                     const std::string& target)
+                                     const std::string& target,
+                                     const void* identity)
 {
     if (!wantsAnyEnvLog() || roblox::debuggerInCallback())
         return;
@@ -2593,6 +2957,12 @@ void VmCapture::noteEnvironmentWrite(lua_State* state, const std::string& site,
     line += site;
     line += "  :  ";
     line += target;
+    if (identity)
+    {
+        char buffer[32];
+        std::snprintf(buffer, sizeof(buffer), "  @%p", identity);
+        line += buffer;
+    }
     line.push_back('\n');
     emitEnvLine(std::move(line), impl_->envEntries);
 }
@@ -2601,9 +2971,15 @@ void VmCapture::noteEnvironmentMemberRead(lua_State* state, void* table, const c
 {
     if (!wantsEnvTableLog() || !key || len == 0)
         return;
-    if (!isEnvironmentTable(state, table))
+    // Under --envdump-guest the SCRIPT'S OWN tables count too. Logging reads of
+    // environment tables only made the table-state rule unsound rather than
+    // conservative: a function reading a shared script table reported an EMPTY
+    // read set, so nothing refused it and the mutation suite LEAKED 15 folds
+    // that must not happen (`shared_table_read` folded on 8 different bases).
+    if (!config_.envLogGuestCalls && !isEnvironmentTable(state, table))
         return;
-    noteEnvironmentTableAccess(state, environmentTableName(table), key, len);
+    noteEnvironmentTableAccess(state, environmentTableName(table), key, len,
+                               table);
 }
 
 void VmCapture::noteEnvironmentImportRead(lua_State* state, const char* owner, std::size_t ownerLen,
@@ -2611,7 +2987,8 @@ void VmCapture::noteEnvironmentImportRead(lua_State* state, const char* owner, s
 {
     if (!wantsEnvTableLog() || !owner || ownerLen == 0 || !key || len == 0)
         return;
-    noteEnvironmentTableAccess(state, owner, key, len);
+    noteEnvironmentTableAccess(state, owner, key, len,
+                               environmentTableByName(owner, ownerLen));
 }
 
 void VmCapture::noteEnvironmentGlobalMiss(lua_State* state, const char* name, std::size_t len)
@@ -2702,7 +3079,8 @@ bool VmCapture::wantsEnvTableLog() const noexcept
 }
 
 void VmCapture::noteEnvironmentTableAccess(lua_State* state, const char* owner,
-                                           const char* key, std::size_t len)
+                                           const char* key, std::size_t len,
+                                           const void* identity)
 {
     if (!wantsEnvTableLog() || !key || len == 0 || roblox::debuggerInCallback())
         return;
@@ -2742,6 +3120,17 @@ void VmCapture::noteEnvironmentTableAccess(lua_State* state, const char* owner,
         line += '.';
     }
     line.append(key, len);
+    // The table's ADDRESS, not just its name. The purity analysis has to
+    // decide "was a table this call read ever written?", and a name cannot
+    // answer it: two distinct tables both reached as `x.field` log the same
+    // text. Without this the analysis has to refuse every call that touches
+    // a table, which folds nothing at all.
+    if (identity)
+    {
+        char buffer[32];
+        std::snprintf(buffer, sizeof(buffer), "  @%p", identity);
+        line += buffer;
+    }
     line.push_back(0x0a);
     if (impl_->envLogToFile)
         emitEnvLine(std::move(line), impl_->envEntries);
@@ -2851,6 +3240,13 @@ bool VmCapture::wantsEnvLog() const noexcept
     return config_.envLog;
 }
 
+bool VmCapture::deadlineExpired() const noexcept
+{
+    if (config_.runSeconds <= 0.0)
+        return false;
+    return std::chrono::steady_clock::now() >= impl_->deadline;
+}
+
 void VmCapture::startRun()
 {
     if (config_.traceUpvalue >= 0 && impl_->trace.empty())
@@ -2872,7 +3268,9 @@ void VmCapture::startRun()
         else
             gEnvErrorsWanted = true;
     }
+    vmCaptureLoadPath2DSubstitutions(config_.path2dSubstitute, diagnostics_);
     impl_->nextStringSweep = config_.stringSweepInterrupts;
+    impl_->nextBufferSweep = config_.bufferSweepInterrupts;
     if (config_.stackProfileMs > 0)
     {
         impl_->nextStackSample = impl_->started +
@@ -2984,6 +3382,12 @@ const char* VmCapture::poll(lua_State* state)
     {
         impl_->nextStringSweep = impl_->interrupts + config_.stringSweepInterrupts;
         sweepStrings(state);
+    }
+
+    if (config_.bufferSweepInterrupts > 0 && impl_->interrupts >= impl_->nextBufferSweep)
+    {
+        impl_->nextBufferSweep = impl_->interrupts + config_.bufferSweepInterrupts;
+        sweepBuffers(state);
     }
 
     return nullptr;
@@ -3200,6 +3604,116 @@ void VmCapture::sweepStrings(lua_State* state)
     }
 }
 
+namespace
+{
+
+// One sweep's worth of buffer collection. Kept out of the visitor so the walk
+// itself stays a plain filter.
+struct BufferSweep
+{
+    std::ofstream* out = nullptr;
+    std::unordered_set<std::uint64_t>* seen = nullptr;
+    std::uint64_t limit = 0;
+    std::uint64_t sweep = 0;
+    std::uint64_t written = 0;
+    std::string line;
+};
+
+bool bufferSweepVisitor(void* context, lua_Page*, GCObject* gco)
+{
+    if (gco->gch.tt != LUA_TBUFFER)
+        return false;
+    BufferSweep* s = static_cast<BufferSweep*>(context);
+    Buffer* b = gco2buf(gco);
+    if (b->len == 0)
+        return false;
+
+    // DEDUPLICATE ON CONTENT, not address. A long-lived buffer would otherwise be
+    // re-emitted on every sweep, and addresses are reused after a collection so
+    // they identify nothing. Hashing the bytes means each distinct STATE is
+    // written once -- including the states a buffer passes through as it is
+    // decrypted in place, which is the interesting part.
+    std::uint64_t hash = 1469598103934665603ull;          // FNV-1a
+    for (unsigned i = 0; i < b->len; ++i)
+    {
+        hash ^= static_cast<unsigned char>(b->data[i]);
+        hash *= 1099511628211ull;
+    }
+    hash ^= static_cast<std::uint64_t>(b->len) * 1099511628211ull;
+    if (!s->seen->insert(hash).second)
+        return false;
+
+    const std::uint64_t total = static_cast<std::uint64_t>(b->len);
+    const std::uint64_t written = s->limit != 0 && total > s->limit ? s->limit : total;
+
+    char address[32];
+    std::snprintf(address, sizeof(address), "%p", static_cast<const void*>(b));
+
+    static const char* digits = "0123456789abcdef";
+    std::string& line = s->line;
+    line.clear();
+    line += "{\"sweep\":" + std::to_string(s->sweep);
+    line += ",\"id\":";
+    appendJsonString(line, address);
+    line += ",\"len\":" + std::to_string(total);
+    if (written < total)
+        line += ",\"clipped\":" + std::to_string(written);
+    line += ",\"b\":\"";
+    line.reserve(line.size() + std::size_t(written) * 2 + 8);
+    for (std::uint64_t i = 0; i < written; ++i)
+    {
+        const unsigned char c = static_cast<unsigned char>(b->data[i]);
+        line.push_back(digits[c >> 4]);
+        line.push_back(digits[c & 0xf]);
+    }
+    line += "\"}\n";
+    s->out->write(line.data(), static_cast<std::streamsize>(line.size()));
+    ++s->written;
+    return false;
+}
+
+} // namespace
+
+// A buffer that is decrypted, USED and DROPPED never reaches the end-of-run heap
+// dump -- it is collected first. Luraph decrypts stages progressively and drops
+// the earlier ones, so the end of the run is precisely the wrong moment to look.
+// This is the same problem the string sweep solves, and it gets the same fix.
+void VmCapture::sweepBuffers(lua_State* state)
+{
+    if (config_.bufferSweepInterrupts == 0 || !state)
+        return;
+    if (!impl_->buffersOut.is_open())
+    {
+        impl_->buffersOut.open(config_.directory / "buffers.jsonl",
+                               std::ios::binary | std::ios::trunc);
+        if (!impl_->buffersOut)
+        {
+            diagnostics_.push_back("cannot write buffers.jsonl");
+            return;
+        }
+    }
+
+    ++impl_->bufferSweeps;
+    BufferSweep sweep;
+    sweep.out = &impl_->buffersOut;
+    sweep.seen = &impl_->bufferSeen;
+    sweep.limit = config_.bufferLimit;
+    sweep.sweep = impl_->bufferSweeps;
+    sweep.line.reserve(1 << 16);
+    luaM_visitgco(state, &sweep, &bufferSweepVisitor);
+    impl_->bufferSweepRecords += sweep.written;
+}
+
+void VmCapture::reportBufferSweeps()
+{
+    if (config_.bufferSweepInterrupts == 0)
+        return;
+    diagnostics_.push_back("buffer sweeps: " + std::to_string(impl_->bufferSweeps)
+        + ", " + std::to_string(impl_->bufferSweepRecords)
+        + " distinct buffer states written to buffers.jsonl");
+}
+
+
 // ---------------------------------------------------------------------------
 // Heap walk. Every live table in the interpreter, keyed by address, so the
 // pipeline can find the guest's structures without the script having to
@@ -3214,6 +3728,10 @@ struct HeapWalk
     lua_State* state = nullptr;
     std::ofstream* out = nullptr;
     std::uint64_t tables = 0;
+    std::uint64_t buffers = 0;
+    std::uint64_t bufferBytes = 0;
+    std::uint64_t bufferLimit = 0;   // 0 = unlimited
+    std::uint64_t clipped = 0;
     std::string line;
 };
 
@@ -3264,6 +3782,64 @@ void appendTValue(std::string& out, const TValue* v)
 bool heapVisitor(void* context, lua_Page*, GCObject* gco)
 {
     HeapWalk* walk = static_cast<HeapWalk*>(context);
+
+    // BUFFERS ARE DUMPED DIRECTLY, not only where a table happens to reach them.
+    //
+    // appendTValue already serialises a buffer, so a buffer stored IN a table came
+    // out here before. That is not where an obfuscated sample keeps one: Luraph
+    // v15 holds its decrypted stage in an upvalue of the VM closure, so it is
+    // reachable from no table at all and the heap dump was silent about the single
+    // most interesting object in the process.
+    //
+    // luaM_visitgco already walks every GC object, buffers included, so emitting
+    // them costs one branch. The point is a SAME-RUN snapshot: pairing a string
+    // trace against the buffers live at the same instant is what gives string
+    // recovery a real denominator instead of a count of what was noticed.
+    if (gco->gch.tt == LUA_TBUFFER)
+    {
+        Buffer* b = gco2buf(gco);
+        if (b->len == 0)
+            return false;
+
+        char address[32];
+        std::snprintf(address, sizeof(address), "%p", static_cast<const void*>(b));
+
+        // Hex DOUBLES the payload, and a protected sample holds several large
+        // buffers at once, so --capture-buffer-limit can bound what is written.
+        // "len" stays the TRUE length and a clipped record says so, because a
+        // silently short buffer would read as a complete one.
+        const std::uint64_t total = static_cast<std::uint64_t>(b->len);
+        const std::uint64_t written =
+            walk->bufferLimit != 0 && total > walk->bufferLimit ? walk->bufferLimit : total;
+
+        static const char* digits = "0123456789abcdef";
+        std::string& line = walk->line;
+        line.clear();
+        line += "{\"id\":";
+        appendJsonString(line, address);
+        line += ",\"kind\":\"buffer\",\"len\":";
+        line += std::to_string(total);
+        if (written < total)
+        {
+            line += ",\"clipped\":";
+            line += std::to_string(written);
+            ++walk->clipped;
+        }
+        line += ",\"b\":\"";
+        line.reserve(line.size() + std::size_t(written) * 2 + 8);
+        for (std::uint64_t i = 0; i < written; ++i)
+        {
+            const unsigned char c = static_cast<unsigned char>(b->data[i]);
+            line.push_back(digits[c >> 4]);
+            line.push_back(digits[c & 0xf]);
+        }
+        line += "\"}\n";
+        walk->out->write(line.data(), static_cast<std::streamsize>(line.size()));
+        ++walk->buffers;
+        walk->bufferBytes += static_cast<std::uint64_t>(b->len);
+        return false;
+    }
+
     if (gco->gch.tt != LUA_TTABLE)
         return false;
 
@@ -3332,10 +3908,19 @@ void VmCapture::dumpHeap(lua_State* state)
     HeapWalk walk;
     walk.state = state;
     walk.out = &out;
+    walk.bufferLimit = config_.bufferLimit;
     walk.line.reserve(1 << 16);
     luaM_visitgco(state, &walk, &heapVisitor);
     impl_->heapTables = walk.tables;
-    diagnostics_.push_back("heap: " + std::to_string(walk.tables) + " tables");
+    impl_->heapBuffers = walk.buffers;
+    impl_->heapBufferBytes = walk.bufferBytes;
+    std::string note = "heap: " + std::to_string(walk.tables) + " tables, "
+        + std::to_string(walk.buffers) + " buffers, "
+        + std::to_string(walk.bufferBytes) + " buffer bytes";
+    if (walk.clipped != 0)
+        note += " (" + std::to_string(walk.clipped)
+             + " clipped by --capture-buffer-limit)";
+    diagnostics_.push_back(note);
 }
 
 namespace
@@ -3780,6 +4365,28 @@ void appendSampleValue(std::string& out, const TValue* v, int stringLimit)
     {
         char text[40];
         const double n = nvalue(v);
+        // NaN and the infinities have NO JSON spelling, and "%.17g" renders them
+        // as -nan(ind) / inf, which is not parseable -- one such register turns
+        // the whole record into garbage for every consumer of samples.jsonl.
+        // Measured on a real sample: 284 of ~5,000 records were unparseable.
+        // Tagged the same way the deep encoder's appendNumber already does it,
+        // so both files spell them alike. The integer test below must come AFTER
+        // this: casting a NaN or an infinity to long long is undefined.
+        if (n != n)
+        {
+            out += "{\"$n\":\"nan\"}";
+            return;
+        }
+        if (n == std::numeric_limits<double>::infinity())
+        {
+            out += "{\"$n\":\"inf\"}";
+            return;
+        }
+        if (n == -std::numeric_limits<double>::infinity())
+        {
+            out += "{\"$n\":\"-inf\"}";
+            return;
+        }
         if (n == static_cast<double>(static_cast<long long>(n)))
             std::snprintf(text, sizeof(text), "%lld", static_cast<long long>(n));
         else
@@ -3887,6 +4494,33 @@ void VmCapture::sample(lua_State* state)
         }
         line += "]";
 
+        // Upvalues, in the same value format as the registers above. An
+        // interpreter written as a closure keeps its state here rather than in a
+        // register -- a Luraph VM holds the GUEST program counter in an upvalue
+        // and does SETUPVAL/GETUPVAL on it every dispatch -- so registers alone
+        // cannot say where such a program is executing. Indexed as U0..Un to
+        // match the disassembly's numbering.
+        if (cl->nupvalues > 0)
+        {
+            line += ",\"u\":[";
+            for (int index = 0; index < cl->nupvalues; ++index)
+            {
+                if (index > 0)
+                    line.push_back(',');
+                // An upvalue whose enclosing scope is still live is OPEN: the slot
+                // holds a UPVAL object pointing at the stack, not the value. Report
+                // what it points AT, or every upvalue of a running closure comes
+                // out as an opaque {"tt":16} pointer -- which is precisely the
+                // case this is for, since a VM's pc upvalue is open the whole time
+                // its interpreter is on the stack. Same deref the deep encoder does.
+                const TValue* slot = &cl->l.uprefs[index];
+                if (ttisupval(slot))
+                    slot = upvalue(slot)->v;
+                appendSampleValue(line, slot, config_.sampleStringLimit);
+            }
+            line += "]";
+        }
+
         // Active local names, so a register can be read back as the variable it
         // holds rather than a bare slot number.
         if (proto && proto->sizelocvars > 0)
@@ -3923,6 +4557,12 @@ void VmCapture::sample(lua_State* state)
 }
 
 void VmCapture::dumpFrames(lua_State* state, std::string_view reason)
+{
+    dumpFramesWithPending(state, reason, {});
+}
+
+void VmCapture::dumpFramesWithPending(lua_State* state, std::string_view reason,
+                                      const std::vector<PendingThreadInfo>& pending)
 {
     if (!config_.frames || !state)
         return;
@@ -3980,7 +4620,87 @@ void VmCapture::dumpFrames(lua_State* state, std::string_view reason)
         }
     }
 
-    ds.out += "],\"truncated\":";
+    ds.out += "]";
+
+    // The scheduler's still-parked coroutines. This is where the live state is
+    // when a run ends on a deadline: the script's own thread has usually
+    // returned (so "frames" above is empty), and what kept the process alive is
+    // one of these -- a task.wait sleeper, a task.delay callback, or a thread in
+    // signal:Wait() for an event that cannot arrive offline. Each entry says WHY
+    // it is still queued as well as where it is parked, because the count alone
+    // cannot tell a sleeper from a signal waiter.
+    if (!pending.empty())
+    {
+        ds.out += ",\"pending\":[";
+        bool firstPending = true;
+        for (const PendingThreadInfo& info : pending)
+        {
+            if (!info.thread)
+                continue;
+            if (!firstPending)
+                ds.out.push_back(',');
+            firstPending = false;
+            ds.out += "{\"reason\":";
+            appendJsonString(ds.out, info.reason);
+            if (std::string_view(info.reason) == "timer")
+            {
+                ds.out += ",\"resumeAt\":";
+                appendNumber(ds.out, info.resumeAt);
+                ds.out += ",\"waitStarted\":";
+                appendNumber(ds.out, info.waitStarted);
+            }
+            else if (std::string_view(info.reason) == "signal")
+            {
+                ds.out += ",\"signal\":";
+                appendJsonString(ds.out, info.signalKey);
+            }
+            ds.out += ",\"frames\":[";
+            bool firstParked = true;
+            for (CallInfo* ci = info.thread->ci; ci > info.thread->base_ci; --ci)
+            {
+                if (!ttisfunction(ci->func))
+                    continue;
+                Closure* cl = clvalue(ci->func);
+                if (!firstParked)
+                    ds.out.push_back(',');
+                firstParked = false;
+
+                int pc = -1;
+                if (!cl->isC && cl->l.p && ci->savedpc)
+                    pc = static_cast<int>(ci->savedpc - cl->l.p->code);
+
+                ds.out += "{\"pc\":" + std::to_string(pc);
+                ds.out += ",\"f\":";
+                encodeDeepClosure(info.thread, ds, cl, 0);
+                ds.out += ",\"r\":[";
+                if (!cl->isC)
+                {
+                    const int registers = static_cast<int>(ci->top - ci->base);
+                    for (int i = 0; i < registers; ++i)
+                    {
+                        if (i > 0)
+                            ds.out.push_back(',');
+                        encodeDeep(info.thread, ds, ci->base + i, 1);
+                    }
+                }
+                ds.out += "]}";
+                if (ds.nodes >= ds.nodeLimit)
+                {
+                    ds.truncated = true;
+                    break;
+                }
+            }
+            ds.out += "]}";
+            if (ds.nodes >= ds.nodeLimit)
+            {
+                ds.truncated = true;
+                break;
+            }
+        }
+        ds.out += "]";
+    }
+
+    ds.out += ",\"truncated\":";
     ds.out += ds.truncated ? "true" : "false";
     ds.out += "}\n";
     out.write(ds.out.data(), static_cast<std::streamsize>(ds.out.size()));
@@ -4046,6 +4766,9 @@ void VmCapture::finish(lua_State* state, bool ok, std::string_view error)
     writeEnvSummary(ok, error);
     if (config_.strings && state)
         sweepStrings(state);
+        // one last sweep, so a buffer alive at the end is in buffers.jsonl too
+        sweepBuffers(state);
+        reportBufferSweeps();
     if (config_.heap && state)
         dumpHeap(state);
 
@@ -4116,6 +4839,10 @@ void VmCapture::finish(lua_State* state, bool ok, std::string_view error)
         json += impl_->stringsFull ? "true" : "false";
         json += ",\n  \"dumps\": " + std::to_string(impl_->dumpSequence);
         json += ",\n  \"heap_tables\": " + std::to_string(impl_->heapTables);
+        json += ",\n  \"heap_buffers\": " + std::to_string(impl_->heapBuffers);
+        json += ",\n  \"heap_buffer_bytes\": " + std::to_string(impl_->heapBufferBytes);
+        json += ",\n  \"buffer_sweeps\": " + std::to_string(impl_->bufferSweeps);
+        json += ",\n  \"buffer_sweep_records\": " + std::to_string(impl_->bufferSweepRecords);
         json += ",\n  \"frame_dumps\": " + std::to_string(impl_->frameDumps);
         json += ",\n  \"protected_errors\": " + std::to_string(impl_->errorCount);
         json += ",\n  \"protected_error_sites\": " + std::to_string(impl_->errorSites.size());
