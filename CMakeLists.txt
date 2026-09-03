@@ -1201,6 +1201,15 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/user_input_service_runtime.cmake"
     )
 
+    # TestService, MarketplaceService and the callback-member family were absent.
+    add_test(
+        NAME custom-luau-service-surface-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/service-surface-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/service_surface_runtime.cmake"
+    )
+
     # The missing-member message is quoted for some datatypes and bare for others,
     # and the split is not structural (Ray and Region3 are bare, TweenInfo beside
     # them quotes; UDim quotes, UDim2 does not). Eighteen of twenty-eight were

@@ -3561,6 +3561,29 @@ inline Vector3 unitFloat32(Vector3 value)
 // function, arrow, modifier and mouse code, and all but three keypad keys --
 // answers the EMPTY string. Captured 2026-09-03 (probe KEYSTR2): 89 of the
 // 283 KeyCodes are non-empty, and these are they.
+// *** A CALLBACK MEMBER IS WRITE-ONLY, AND SAYS SO. *** Reading one does not
+// answer nil and does not say "not a valid member" -- it raises its own
+// sentence, and WRITING accepts anything at all, a non-function included.
+// Measured 2026-09-03 (probe CALLBACK1):
+//
+//     bf.OnInvoke            -> OnInvoke is a callback member of
+//                               BindableFunction; you can only set the callback
+//                               value, get is not available
+//     bf.OnInvoke = 5        -> accepted
+//     bf.OnInvoke = f; bf:Invoke(21) -> 42, so the callback is really wired
+//
+// All four were simply absent here, so a script assigning RemoteFunction
+// .OnServerInvoke -- which is most scripts that use one -- got "not a valid
+// member" on a member that exists.
+[[nodiscard]] inline bool isCallbackMember(std::string_view className,
+                                           std::string_view member) noexcept
+{
+    return (className == "BindableFunction" && member == "OnInvoke")
+        || (className == "RemoteFunction"
+            && (member == "OnServerInvoke" || member == "OnClientInvoke"))
+        || (className == "MarketplaceService" && member == "ProcessReceipt");
+}
+
 const std::unordered_map<std::int64_t, std::string_view>& keyCodeLegends()
 {
     static const std::unordered_map<std::int64_t, std::string_view> data = {
@@ -4703,6 +4726,22 @@ constexpr std::pair<std::string_view, std::string_view> kMethodOwners[] = {
     {"GetDeviceAcceleration", "UserInputService"},
     {"GetDeviceGravity", "UserInputService"},
     {"GetDeviceRotation", "UserInputService"},
+    {"GetPlatform", "UserInputService"},
+    {"Message", "TestService"},
+    {"Check", "TestService"},
+    {"Error", "TestService"},
+    {"Warn", "TestService"},
+    {"Fail", "TestService"},
+    {"GetSubscriptionProductInfoAsync", "MarketplaceService"},
+    {"PromptSubscriptionPurchase", "MarketplaceService"},
+    {"PlayerOwnsBundle", "MarketplaceService"},
+    {"GetProductInfo", "MarketplaceService"},
+    {"UserOwnsGamePassAsync", "MarketplaceService"},
+    {"PlayerOwnsAsset", "MarketplaceService"},
+    {"PromptPurchase", "MarketplaceService"},
+    {"PromptGamePassPurchase", "MarketplaceService"},
+    {"PromptProductPurchase", "MarketplaceService"},
+    {"GetDeveloperProductsAsync", "MarketplaceService"},
     {"IsKeyDown", "UserInputService"},
     {"IsLoaded", "DataModel"},
     {"IsMouseButtonPressed", "UserInputService"},
@@ -4847,6 +4886,16 @@ bool Environment::Impl::isKnownMethod(std::string_view name) const
         "GetSupportedGamepadKeyCodes", "GetFocusedTextBox", "GetStringForKeyCode",
         "IsGamepadButtonDown", "GamepadSupports",
         "GetDeviceAcceleration", "GetDeviceGravity", "GetDeviceRotation",
+        // TestService and MarketplaceService, and the one protected UIS query.
+        // EVERY one is class-scoped in kMethodOwners above -- Message, Check,
+        // Error, Warn and Fail are generic enough that a flat entry would make
+        // every instance answer them, which is the defect that set already
+        // documents.
+        "GetPlatform", "Message", "Check", "Warn", "Fail",
+        "GetProductInfo", "UserOwnsGamePassAsync", "PlayerOwnsAsset",
+        "PromptPurchase", "PromptGamePassPurchase", "PromptProductPurchase",
+        "GetDeveloperProductsAsync", "GetSubscriptionProductInfoAsync",
+        "PromptSubscriptionPurchase", "PlayerOwnsBundle",
         "TweenPosition", "TweenSize", "TweenSizeAndPosition", "IsLoaded",
         // WorldRoot spatial queries. Their absence was itself detectable: a
         // probe calling workspace:GetPartBoundsInBox got "not a valid member of
@@ -6515,6 +6564,12 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
         owner->pushSignal(state, box->value, signalName);
         return 1;
     }
+    if (box->value && isCallbackMember(box->value->className(), key))
+        return raiseBareLuaError(state,
+            std::string(key) + " is a callback member of "
+            + std::string(box->value->className())
+            + "; you can only set the callback value, get is not available");
+
     if (owner->isKnownMethod(key))
     {
         // *** A CLASS-SCOPED METHOD EXISTS ONLY ON THE CLASS THAT DECLARES IT
@@ -6715,6 +6770,22 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
         std::string error;
         if (owner->readValue(state, 3, stored, error))
             box->value->setProperty("Capabilities", stored);
+        return 0;
+    }
+
+    // A callback member accepts ANY value, a non-function included (measured),
+    // and is stored so BindableFunction:Invoke can find it.
+    if (box->value && isCallbackMember(box->value->className(), key))
+    {
+        // Value has no function alternative, so a FUNCTION cannot be stored --
+        // it is accepted and dropped. That is enough for the observable
+        // behaviour measured here (the write succeeds and the read still
+        // raises); it does NOT wire BindableFunction:Invoke to the callback,
+        // which a client does and this host still does not.
+        Value stored;
+        std::string error;
+        if (owner->readValue(state, 3, stored, error))
+            box->value->setProperty(key, stored);
         return 0;
     }
 
@@ -11414,6 +11485,93 @@ int Environment::Impl::dispatchServiceMethod(
         }
     }
 
+    // TestService's five reporting methods. All are functions on a client and
+    // return NOTHING; the interesting half is their arity, which is not uniform:
+    // Message/Check/Error/Fail refuse with "Argument 1 missing or nil" while
+    // **Warn refuses with Argument 2** -- measured (probe GAPS2), not guessed.
+    // Nothing offline consumes a test report, so they accept and do nothing.
+    if (className == "TestService")
+    {
+        if (method == "Message" || method == "Check" || method == "Error"
+            || method == "Fail")
+        {
+            if (lua_isnoneornil(state, 2))
+                return raiseBareLuaError(state, "Argument 1 missing or nil");
+            return 0;
+        }
+        if (method == "Warn")
+        {
+            if (lua_isnoneornil(state, 3))
+                return raiseBareLuaError(state, "Argument 2 missing or nil");
+            return 0;
+        }
+    }
+
+    // MarketplaceService was entirely absent -- every member answered "not a
+    // valid member", which no client does. Captured 2026-09-03 (probe MPS1) in
+    // edit context, where the catalogue endpoints are reachable and still fail,
+    // so these ARE a client's answers rather than offline substitutes:
+    //
+    //     GetProductInfo()            Argument 1 missing or nil
+    //     GetProductInfo(0)           ... 0 is not a valid assetId
+    //     GetProductInfo(1)           ... failed because HTTP 400
+    //     GetDeveloperProductsAsync() HTTP 404 (Not Found)
+    //     UserOwnsGamePassAsync(1, 1) false
+    //
+    // Note GetProductInfo's message spells the method lowercase -- getProductInfo
+    // -- while the assetId one spells it GetProductInfo. Both are verbatim.
+    if (className == "MarketplaceService")
+    {
+        if (method == "GetProductInfo")
+        {
+            if (lua_isnoneornil(state, 2))
+                return raiseBareLuaError(state, "Argument 1 missing or nil");
+            const double asset = lua_tonumber(state, 2);
+            if (asset == 0.0)
+                return raiseBareLuaError(state,
+                    "MarketplaceService:GetProductInfo() 0 is not a valid assetId");
+            return raiseBareLuaError(state,
+                "MarketplaceService:getProductInfo() failed because HTTP 400");
+        }
+        if (method == "GetDeveloperProductsAsync")
+            return raiseBareLuaError(state, "HTTP 404 (Not Found)");
+        if (method == "GetSubscriptionProductInfoAsync")
+        {
+            if (lua_isnoneornil(state, 2))
+                return raiseBareLuaError(state, "Argument 1 missing or nil");
+            return raiseBareLuaError(state, "HTTP 404 (Not Found)");
+        }
+        if (method == "UserOwnsGamePassAsync" || method == "PlayerOwnsAsset"
+            || method == "PlayerOwnsBundle" || method == "PromptPurchase"
+            || method == "PromptGamePassPurchase"
+            || method == "PromptProductPurchase"
+            || method == "PromptSubscriptionPurchase")
+        {
+            // All five refuse on the SECOND argument, not the first.
+            if (lua_isnoneornil(state, 3))
+                return raiseBareLuaError(state, "Argument 2 missing or nil");
+            // *** THE SECOND ARGUMENT IS CHECKED BEFORE THE FIRST. *** Measured
+            // on both ownership queries (probes MPS2, MPS3):
+            //     m:PlayerOwnsAsset()        Argument 2 missing or nil
+            //     m:PlayerOwnsAsset(nil, 1)  Argument 1 missing or nil
+            // so a missing player is only reported once the asset id is there.
+            if ((method == "PlayerOwnsAsset" || method == "PlayerOwnsBundle")
+                && lua_isnoneornil(state, 2))
+                return raiseBareLuaError(state, "Argument 1 missing or nil");
+            if (method == "UserOwnsGamePassAsync" || method == "PlayerOwnsAsset"
+                || method == "PlayerOwnsBundle")
+            {
+                // Nobody owns anything here, which is what a client answers for
+                // a user who owns nothing.
+                lua_pushboolean(state, 0);
+                return 1;
+            }
+            // The prompts open UI a client has and this host does not; they
+            // return nothing either way.
+            return 0;
+        }
+    }
+
     if (className == "UserInputService")
     {
         // *** NOTHING IS PRESSED, AND THAT IS THE HONEST ANSWER. *** There is no
@@ -11508,6 +11666,17 @@ int Environment::Impl::dispatchServiceMethod(
                 found == legends.end() ? std::string_view{} : found->second;
             lua_pushlstring(state, text.data(), text.size());
             return 1;
+        }
+        // *** IT EXISTS AND IS REFUSED, WHICH IS NOT THE SAME AS ABSENT. ***
+        // `uis.GetPlatform` READS as a function on a client, and CALLING it from
+        // an ordinary script raises a capability error -- not "not a valid
+        // member of UserInputService", which is what this host answered.
+        // Measured 2026-09-03 (probe GAPS2).
+        if (method == "GetPlatform")
+        {
+            return raiseBareLuaError(state,
+                "The current thread cannot call 'GetPlatform' "
+                "(lacking capability RobloxScript)");
         }
         if (method == "GetLastInputType")
         {
