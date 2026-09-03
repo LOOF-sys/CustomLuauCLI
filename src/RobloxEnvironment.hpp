@@ -54,6 +54,18 @@ struct EnvironmentConfig
     bool catchErrors = false;
     // --slow-wait
     bool slowWait = false;
+    // --placeid. The id game.PlaceId and game.GameId report. ZERO means "not
+    // given", and the environment substitutes its default -- a real place id
+    // rather than a placeholder, because a protector that reads PlaceId is
+    // reading it to decide whether it is running somewhere real.
+    //
+    // It must never actually REACH the DataModel as zero: a sample reads
+    //     if not (id <= 0) then return end  error("", 0)
+    // so a zero id kills the run with an empty message, which is exactly the
+    // failure that is hardest to trace back to its cause.
+    std::int64_t placeId = 0;
+    // Empty means "keep the DataModel's default name". See --placename.
+    std::string placeName;
     std::vector<EnvironmentMount> mounts;
 };
 

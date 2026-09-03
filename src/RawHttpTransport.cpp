@@ -774,7 +774,11 @@ Headers orderedHeaders(const Request& request, const Url& url, bool haveBody, st
         // still overrides by name and keeps this position.
         add("Host", hostHeaderValue(url));
         add("Accept", kDefaultAccept);
-        add("Roblox-Game-Id", kExecutorGameId);
+        // Both come from executorGameId(), which is randomised ONCE per run.
+        // They must not be derived separately: the session id embeds the game
+        // id, so two independent generations would disagree inside a single
+        // request and be a louder tell than the fixed constant ever was.
+        add("Roblox-Game-Id", executorGameId());
         add("Roblox-Session-Id", executorSessionId());
         add("User-Agent", kExecutorUserAgent);
         for (const auto& [key, value] : request.headers)

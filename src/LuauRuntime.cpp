@@ -583,18 +583,44 @@ ExecutionResult LuauRuntime::runBytecode(
             capture_->dumpFramesWithPending(thread, "__deadline__",
                                             pendingThreadsFor(robloxEnvironment_.get()));
 
+        // *** EVERY EXIT FROM HERE MUST STILL CLOSE THE CAPTURE. *** The three
+        // returns below each end the run on the SCHEDULER side, and each used
+        // to pop and return without running the capture epilogue or
+        // VmCapture::finish -- so heap.jsonl, the env summary, the final string
+        // and buffer sweeps and chunks.json were all silently skipped.
+        //
+        // --capture-frames appeared to work only because dumpFramesWithPending
+        // above was patched for this path specifically; nothing else was. That
+        // is why the flags disagreed: reported from the field as "--capture-heap
+        // writes nothing on a --run-seconds deadline while --capture-frames
+        // writes 28 MB", which reads like a deliberate difference in contract
+        // and is not one.
+        //
+        // It matters because these are the runs worth capturing. A sample that
+        // ends cleanly needs no deadline; the ones that need one are exactly
+        // the ones whose capture was being dropped.
+        const auto closeCapture = [&](bool ok, std::string_view error) {
+            if (!capture_)
+                return;
+            runCaptureEpilogue(thread);
+            capture_->finish(thread, ok, error);
+        };
+
         // fexit() tears the whole run down, so it is the run's outcome even
         // though the thread that asked for it has already unwound.
         if (robloxEnvironment_->debuggerHardExit())
         {
+            const std::string reason = robloxEnvironment_->debuggerHardExitReason();
+            closeCapture(false, reason);
             lua_pop(global, 1);
-            return {false, LUA_ERRRUN, robloxEnvironment_->debuggerHardExitReason()};
+            return {false, LUA_ERRRUN, reason};
         }
 
         if (escapeCancelled_)
         {
             ExecutionResult cancelledResult = makeError(thread, LUA_ERRRUN, false);
             cancelledResult.cancelled = true;
+            closeCapture(false, cancelledResult.error);
             lua_pop(global, 1);
             return cancelledResult;
         }
@@ -604,8 +630,10 @@ ExecutionResult LuauRuntime::runBytecode(
         // the exit status instead of being reported and forgotten.
         if (robloxEnvironment_->scriptThreadFailed())
         {
+            const std::string failure = robloxEnvironment_->scriptThreadError();
+            closeCapture(false, failure);
             lua_pop(global, 1);
-            return {false, LUA_ERRRUN, robloxEnvironment_->scriptThreadError()};
+            return {false, LUA_ERRRUN, failure};
         }
         status = LUA_OK;
     }

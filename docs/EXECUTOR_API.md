@@ -75,6 +75,13 @@ The game's global table. Distinct from `getgenv()`. A script that writes to one
 and reads the other gets nil, which is the behaviour real executors have and
 which several samples check.
 
+Writing through either half REPLACES the global for code that is already
+running, including call sites compiled before the write -- `getrenv().print = f`
+makes an existing `print(...)` call `f`. Getting that right means retiring
+Luau's import cache when the table is handed out; the mechanism, and the wrong
+diagnosis it survived for a while, are in
+[ROBLOX_EMULATION.md](ROBLOX_EMULATION.md#getgenv-and-getrenv).
+
 > The two-`_G` distinction is modelled deliberately and is documented at length
 > in [ROBLOX_EMULATION.md](ROBLOX_EMULATION.md#_g-and-shared).
 
@@ -159,23 +166,57 @@ here.
 These are registered as plain globals and exist **only** in executor mode.
 A sample that fingerprints its host reads these first.
 
-### `identifyexecutor()` / `getexecutorname()` → string — **MODELLED**
+### `identifyexecutor()` / `getexecutorname()` → string, string — **MODELLED**
 
-Both return the same name. This host reports:
+*** TWO RETURNS, NOT ONE: the NAME and the VERSION separately. *** Both
+functions answer the same pair. This host reports:
 
+```lua
+local name, version = identifyexecutor()
+-- name    == "Potassium"
+-- version == "2.0"
+
+identifyexecutor() == "Potassium"        --> true
+identifyexecutor() == "Potassium 2.0"    --> FALSE
 ```
-Potassium 2.0
-```
+
+This entry used to be written `-> string` with a code block reading
+`Potassium 2.0`, which reads as one combined string. A protector comparing
+against `"Potassium 2.0"` would never match, and the mistake is invisible --
+a single-value comparison against the name alone still works.
 
 Change it only if you understand what reads it — a protector that whitelists
 executor names will branch on this string.
 
 ### `gethwid()` / `get_hwid()` → string — **MODELLED**
 
-A 64-character uppercase hex hardware id, stable across runs on the same
-machine. Executor-only: a protector reads it and sends it to its license
-server, and with the function absent the request goes out with an empty hwid,
-which is itself a tell.
+A 64-character uppercase hex hardware id. Executor-only: a protector reads it
+and sends it to its license server, and with the function absent the request
+goes out with an empty hwid, which is itself a tell.
+
+**It is stable within a run and DIFFERENT on every run.** This paragraph used to
+claim it was "stable across runs on the same machine"; it is not, and the code
+says so deliberately (`cliRandomHexUpper`, `lGetHwid` in
+`src/RobloxEnvironment.cpp`: "stable within a run but different every
+execution").
+
+*** WHICH BEHAVIOUR IS RIGHT IS AN OPEN QUESTION, NOT A SETTLED ONE. *** A real
+hardware id is stable per machine — that is what the name means, and a licence
+server watching one user register a new machine on every run sees something no
+real client does. Against that, making it genuinely machine-stable means
+deriving it from real hardware identifiers and handing those to a third party's
+licence server over `--online`, which is a decision about the operator's machine
+rather than a correctness detail.
+
+Both concerns are satisfiable at once — a per-MACHINE value is stable across runs
+AND is not a constant shipped by every copy — which is the same distinction the
+`Roblox-Game-Id` fix turned on, pointing the other way: that one had to become
+per-RUN, this one would have to become per-MACHINE. Until it is decided, the
+documented behaviour is what the binary does.
+
+`custom-luau-executor-coverage-runtime` pins only what holds under either
+answer: 64 characters, uppercase hex, stable within a run, and `get_hwid`
+agreeing with `gethwid`.
 
 ### `gethui()` → Instance — **MODELLED**
 
@@ -228,9 +269,24 @@ actually fired.
 
 Accepted; returns nothing.
 
-### `firesignal(signal, ...)` — **MODELLED**
+### `firesignal(signal, ...)` — **REAL**
 
-Accepted; returns nothing. Note this does **not** invoke connected handlers.
+Fires the signal: every connected handler runs, and the extra arguments are
+forwarded to each of them. Returns nothing. A first argument that is not an
+`RBXScriptSignal` raises.
+
+```lua
+local b = Instance.new("BindableEvent")
+b.Event:Connect(function(...) print(...) end)
+firesignal(b.Event, "alpha", 42, true)   --> alpha 42 true
+```
+
+*** THIS ENTRY USED TO SAY THE OPPOSITE. *** It was marked MODELLED with "does
+**not** invoke connected handlers", which is what a stub would do and is not
+what the code does -- `lFireSignal` calls `fireSignal` with the arguments
+forwarded, and it has presumably worked for as long as that has been true.
+Found by auditing the documentation against the behaviour rather than the other
+way round. A doc that understates a working feature costs a reader the feature.
 
 ---
 
@@ -248,6 +304,33 @@ test() == false     -- the hook
 ref()  == true      -- the original, still reachable
 test ~= ref         -- distinct objects
 ```
+
+*** THAT EXAMPLE NEEDS `-O0` TO HOLD AT EVERY CALL SITE. *** The hook really is
+installed on the closure -- `test` is the same object afterwards, and calling it
+through a table or any expression the compiler cannot resolve runs the hook. But
+at the DEFAULT `-O2`, a call the compiler has already resolved to a known local
+closure may not observe it:
+
+```
+custom-luau --executor        f.lua   ->  A   (the original; the default is -O2)
+custom-luau --executor -O2    f.lua   ->  A
+custom-luau --executor -O1    f.lua   ->  B   (the hook)
+custom-luau --executor -O0    f.lua   ->  B
+```
+
+Only `-O2` folds the call; `-O1` and `-O0` both observe the hook. The default is
+`-O2` (see [COMPILATION.md](COMPILATION.md)), which is why the example above
+appears to fail out of the box.
+
+That is a legal Luau optimisation rather than a broken hook, and it is the same
+reason `tests/cli_smoke_runtime.cmake` pins `-O0`: the `debug.setstack` and
+`debug.setlocal` write-then-observe pairs cannot work at `-O2` either. The reads
+all still pass at `-O2`; only observing your own write at a resolved call site
+does not.
+
+**If you are hooking to observe a call, pass `-O0`.** Following the example
+above at the default optimisation level will show it failing, and the hook is
+not what is wrong.
 
 The mechanism matters if you are debugging it: the *proto pointer* is what gets
 replaced. Copying the hook's own proto into the target is not sufficient,
@@ -277,8 +360,15 @@ reports as a C closure to `iscclosure`.
 
 ### `clonefunction(f)` → function — **REAL**
 
-`lua_clonefunction` for a Lua closure. For a C function it returns the same
-function object, since there is nothing to clone.
+`lua_clonefunction` for a Lua closure. For a C function it builds a genuinely
+distinct closure carrying the same innards, so `clonefunction(f) ~= f` holds for
+both kinds. The clone deliberately SHARES the underlying `lua_CFunction` pointer:
+that is what makes it behave like the original and what keeps a cloned call
+attributable in the environment log, which names an unrecognised C closure by
+falling back to that pointer.
+
+If `f` is currently hooked, the clone inherits that hook and dispatches to it.
+Restoring either the original or the clone leaves the other's hook intact.
 
 ### `iscclosure(f)` / `islclosure(f)` → boolean — **REAL**
 

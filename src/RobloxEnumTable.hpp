@@ -1,8 +1,23 @@
 // Generated from the Roblox API dump by tools/gen_enum_table.py.
 // Do not edit by hand.
 //
-// 622 enums, 3585 items, each with its real numeric value. Verified against a
-// live client: Enum:GetEnums() returns exactly these 622 names.
+// *** THIS FILE HAS HAND-ADDED NOTES THAT THE GENERATOR DOES NOT REPRODUCE. ***
+// Running `python tools/gen_enum_table.py --offline tools/API-Dump.cached.json`
+// rewrites this file from the dump and DELETES them. Before regenerating, copy
+// the comment blocks out and put them back afterwards. custom-luau-generated-notes-runtime
+// fails if one goes missing, so a silent loss is caught -- but it cannot restore
+// the text. The note below CollisionFidelity records an upstream rename that the
+// dump alone does not explain.
+//
+// 629 enums, 3611 items, each with its real numeric value. Verified against a
+// live client 2026-09-03 (probe ENUMCOUNT1): Enum:GetEnums() returns exactly
+// these 629 names. *** THE CACHED API DUMP IS STALE AGAINST SEVERAL. *** It
+// lacks six of them outright (AudioSampleFormat, BranchStatus,
+// MergeResolution, MergeStatus, PromptCreatePlatformContentResult,
+// ScrollState), still calls BasicMeshPartShape by its retired name
+// SolidPrimitiveType, and carries pre-change item lists for
+// SlimTranscoderStatus and TeleportMethod. All of that is corrected by a
+// measured overlay in tools/gen_enum_table.py, so regenerating keeps it.
 #pragma once
 
 #include <algorithm>
@@ -81,6 +96,7 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"AudioChannelLayout", {{"Mono", 0}, {"Stereo", 1}, {"Quad", 2}, {"Surround_5", 3}, {"Surround_5_1", 4}, {"Surround_7_1", 5}, {"Surround_7_1_4", 6}}},
         {"AudioFilterType", {{"Peak", 0}, {"LowShelf", 1}, {"HighShelf", 2}, {"Lowpass12dB", 3}, {"Lowpass24dB", 4}, {"Lowpass48dB", 5}, {"Highpass12dB", 6}, {"Highpass24dB", 7}, {"Highpass48dB", 8}, {"Bandpass", 9}, {"Notch", 10}, {"Lowpass6dB", 11}}},
         {"AudioPositionType", {{"Parent", 0}, {"Instance", 1}}},
+        {"AudioSampleFormat", {{"Int16", 0}, {"Float32", 1}}},
         {"AudioSimulationFidelity", {{"None", 0}, {"Automatic", 1}}},
         {"AudioSubType", {{"Music", 1}, {"SoundEffect", 2}}},
         {"AudioWindowSize", {{"Small", 0}, {"Medium", 1}, {"Large", 2}}},
@@ -118,6 +134,7 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"BodyPartR15", {{"Head", 0}, {"UpperTorso", 1}, {"LowerTorso", 2}, {"LeftFoot", 3}, {"LeftLowerLeg", 4}, {"LeftUpperLeg", 5}, {"RightFoot", 6}, {"RightLowerLeg", 7}, {"RightUpperLeg", 8}, {"LeftHand", 9}, {"LeftLowerArm", 10}, {"LeftUpperArm", 11}, {"RightHand", 12}, {"RightLowerArm", 13}, {"RightUpperArm", 14}, {"RootPart", 15}, {"Unknown", 17}}},
         {"BorderMode", {{"Outline", 0}, {"Middle", 1}, {"Inset", 2}}},
         {"BorderStrokePosition", {{"Outer", 0}, {"Center", 1}, {"Inner", 2}}},
+        {"BranchStatus", {{"Draft", 0}, {"ReadyToMerge", 1}, {"Merged", 2}, {"Archived", 3}}},
         {"BreakReason", {{"Other", 0}, {"Error", 1}, {"SpecialBreakpoint", 2}, {"UserBreakpoint", 3}}},
         {"BreakpointRemoveReason", {{"Requested", 0}, {"ScriptChanged", 1}, {"ScriptRemoved", 2}}},
         {"BulkMoveMode", {{"FireAllEvents", 0}, {"FireCFrameChanged", 1}}},
@@ -343,6 +360,8 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"Material", {{"Plastic", 256}, {"SmoothPlastic", 272}, {"Neon", 288}, {"Wood", 512}, {"WoodPlanks", 528}, {"Marble", 784}, {"Basalt", 788}, {"Slate", 800}, {"CrackedLava", 804}, {"Concrete", 816}, {"Limestone", 820}, {"Granite", 832}, {"Pavement", 836}, {"Brick", 848}, {"Pebble", 864}, {"Cobblestone", 880}, {"Rock", 896}, {"Sandstone", 912}, {"CorrodedMetal", 1040}, {"DiamondPlate", 1056}, {"Foil", 1072}, {"Metal", 1088}, {"Grass", 1280}, {"LeafyGrass", 1284}, {"Sand", 1296}, {"Fabric", 1312}, {"Snow", 1328}, {"Mud", 1344}, {"Ground", 1360}, {"Asphalt", 1376}, {"Salt", 1392}, {"Ice", 1536}, {"Glacier", 1552}, {"Glass", 1568}, {"ForceField", 1584}, {"Air", 1792}, {"Water", 2048}, {"Cardboard", 2304}, {"Carpet", 2305}, {"CeramicTiles", 2306}, {"ClayRoofTiles", 2307}, {"RoofShingles", 2308}, {"Leather", 2309}, {"Plaster", 2310}, {"Rubber", 2311}}},
         {"MaterialPattern", {{"Regular", 0}, {"Organic", 1}}},
         {"MembershipType", {{"None", 0}, {"BuildersClub", 1}, {"TurboBuildersClub", 2}, {"OutrageousBuildersClub", 3}, {"Premium", 4}}},
+        {"MergeResolution", {{"None", 0}, {"UseSource", 1}, {"UseTarget", 2}, {"Manual", 3}}},
+        {"MergeStatus", {{"None", 0}, {"Loading", 1}, {"Merging", 2}}},
         {"MeshAttribute", {{"Vertex", 0}, {"Normal", 1}, {"Color", 2}, {"UV", 3}, {"Face", 4}}},
         {"MeshPartDetailLevel", {{"DistanceBased", 0}, {"Level00", 1}, {"Level01", 2}, {"Level02", 3}, {"Level03", 4}, {"Level04", 5}, {"Level05", 6}, {"Level06", 7}, {"Level07", 8}, {"Level08", 9}, {"Level09", 10}}},
         {"MeshPartHeadsAndAccessories", {{"Default", 0}, {"Disabled", 1}, {"Enabled", 2}}},
@@ -424,6 +443,7 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"PromptCreateAssetResult", {{"Success", 1}, {"PermissionDenied", 2}, {"Timeout", 3}, {"UploadFailed", 4}, {"NoUserInput", 5}, {"UnknownFailure", 6}, {"UGCValidationFailed", 7}, {"ModeratedName", 8}, {"PurchaseFailure", 9}, {"TokenInvalid", 10}}},
         {"PromptCreateAvatarResult", {{"Success", 1}, {"PermissionDenied", 2}, {"Timeout", 3}, {"UploadFailed", 4}, {"NoUserInput", 5}, {"InvalidHumanoidDescription", 6}, {"UGCValidationFailed", 7}, {"ModeratedName", 8}, {"MaxOutfits", 9}, {"PurchaseFailure", 10}, {"UnknownFailure", 11}, {"TokenInvalid", 12}}},
         {"PromptCreateOutfitResult", {{"Success", 1}, {"PartialSuccess", 2}, {"CreationFailure", 3}, {"PermissionDenied", 4}, {"Timeout", 5}, {"NoUserInput", 6}, {"UnknownFailure", 7}}},
+        {"PromptCreatePlatformContentResult", {{"Success", 1}, {"PermissionDenied", 2}, {"Timeout", 3}, {"UploadFailed", 4}, {"NoUserInput", 5}, {"UnknownFailure", 6}, {"UGCValidationFailed", 7}, {"ModeratedName", 8}, {"PurchaseFailure", 9}, {"TokenInvalid", 10}}},
         {"PromptExperienceDetailsResult", {{"PromptClosed", 0}, {"TeleportAttempted", 1}}},
         {"PromptLinkSharingResult", {{"Success", 1}, {"PlayerLeft", 2}, {"InvalidLaunchData", 3}}},
         {"PromptPublishAssetResult", {{"Success", 1}, {"PermissionDenied", 2}, {"Timeout", 3}, {"UploadFailed", 4}, {"NoUserInput", 5}, {"UnknownFailure", 6}}},
@@ -486,6 +506,7 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"ScriptStoppedReason", {{"Breakpoint", 0}, {"Exception", 1}, {"Pause", 2}, {"Step", 3}, {"Entry", 4}}},
         {"ScriptVariableScope", {{"Local", 0}, {"Upvalue", 1}, {"Global", 2}}},
         {"ScrollBarInset", {{"None", 0}, {"ScrollBar", 1}, {"Always", 2}}},
+        {"ScrollState", {{"Idle", 0}, {"Scrolling", 1}}},
         {"ScrollingDirection", {{"X", 1}, {"Y", 2}, {"XY", 4}}},
         {"SecurityCapability", {{"RunClientScript", 0}, {"RunServerScript", 1}, {"AccessOutsideWrite", 2}, {"AssetRequire", 3}, {"LoadString", 4}, {"ScriptGlobals", 5}, {"CreateInstances", 6}, {"Basic", 7}, {"Audio", 8}, {"DataStore", 9}, {"Network", 10}, {"Physics", 11}, {"UI", 12}, {"CSG", 13}, {"Chat", 14}, {"Animation", 15}, {"Avatar", 16}, {"Input", 17}, {"Environment", 18}, {"RemoteEvent", 19}, {"LegacySound", 20}, {"Players", 21}, {"CapabilityControl", 22}, {"Plugin", 23}, {"LocalUser", 24}, {"WritePlayer", 25}, {"RobloxScript", 26}, {"RobloxEngine", 27}, {"Unassigned", 28}, {"InternalTest", 29}, {"PluginOrOpenCloud", 30}, {"Assistant", 31}, {"RemoteCommand", 32}, {"AssetRead", 33}, {"AssetManagement", 34}, {"DynamicGeneration", 35}, {"PlatformAvatarEditing", 36}, {"AssetCreateUpdate", 37}, {"Capture", 38}, {"SensitiveInput", 39}, {"Monetization", 40}, {"LoadOwnedAsset", 41}, {"Social", 42}, {"ServerCommunication", 43}, {"Logging", 44}, {"PromptExternalPurchase", 45}, {"Groups", 46}, {"Teleport", 47}, {"Consequences", 48}, {"Material", 49}, {"AvatarBehavior", 50}, {"AvatarAppearance", 51}, {"LoadUnownedAsset", 52}}},
         {"SelectionBehavior", {{"Escape", 0}, {"Stop", 1}}},
@@ -501,9 +522,9 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"SimulationMode", {{"Default", 0}, {"Enabled", 1}, {"Disabled", 2}}},
         {"SizeConstraint", {{"RelativeXY", 0}, {"RelativeXX", 1}, {"RelativeYY", 2}}},
         {"SlimTintMode", {{"None", 0}, {"LOD", 1}, {"Meshes", 2}, {"MeshResourcePtr", 3}, {"ContentId", 4}, {"Zone", 5}, {"TranscoderStatus", 6}}},
-        {"SlimTranscoderStatus", {{"Unknown", 0}, {"NoHash", 1}, {"NotUploaded", 2}, {"Uploaded", 3}, {"InProgress", 4}, {"Succeeded", 5}, {"Failed", 6}}},
+        {"SlimTranscoderStatus", {{"Unknown", 0}, {"Transcoding", 1}, {"Succeeded", 2}, {"Failed", 3}}},
         {"SlimViewContext", {{"Player", 0}, {"Editor", 1}, {"ImGui", 2}}},
-        {"SolidPrimitiveType", {{"Capsule", 5}, {"Cone", 6}, {"RoundedBox", 7}}},
+        {"BasicMeshPartShape", {{"Capsule", 5}, {"Cone", 6}, {"RoundedBox", 7}}},
         {"SolverConvergenceMetricType", {{"IterationBased", 0}, {"AlgorithmAgnostic", 1}}},
         {"SolverConvergenceVisualizationMode", {{"Disabled", 0}, {"PerIsland", 1}, {"PerEdge", 2}}},
         {"SortDirection", {{"Ascending", 0}, {"Descending", 1}}},
@@ -544,7 +565,7 @@ inline const std::unordered_map<std::string, std::vector<EnumMember>>& table()
         {"Technology", {{"Legacy", 0}, {"Voxel", 1}, {"Compatibility", 2}, {"ShadowMap", 3}, {"Future", 4}, {"Unified", 5}}},
         {"TelemetryBackend", {{"UNSPECIFIED", 0}, {"EventIngest", 1}, {"Points", 2}, {"Teletune", 3}, {"EphemeralCounter", 4}, {"EphemeralStat", 5}, {"Counter", 6}, {"Stat", 7}}},
         {"TelemetryStandardizedField", {{"AddDatacenterId", 0}, {"AddPlaceId", 1}, {"AddUniverseId", 2}, {"AddPlaceInstanceId", 3}, {"AddPlaySessionId", 4}, {"AddCurrentContextName", 5}, {"AddOsInfo", 6}, {"AddArchitectureInfo", 7}, {"AddCpuInfo", 8}, {"AddMemoryInfo", 9}, {"AddSessionInfo", 10}}},
-        {"TeleportMethod", {{"TeleportToSpawnByName", 0}, {"TeleportToPlaceInstance", 1}, {"TeleportToPrivateServer", 2}, {"TeleportPartyAsync", 3}, {"TeleportToVIPServer", 4}, {"TeleportToInstanceBack", 5}, {"TeleportUnknown", 6}}},
+        {"TeleportMethod", {{"TeleportToSpawnByName", 0}, {"TeleportToPlaceInstance", 1}, {"TeleportToPrivateServer", 2}, {"TeleportPartyAsync", 3}, {"TeleportToVIPServer", 4}, {"TeleportToInstanceBack", 5}, {"TeleportUnknown", 6}, {"Teleport", 7}}},
         {"TeleportResult", {{"Success", 0}, {"Failure", 1}, {"GameNotFound", 2}, {"GameEnded", 3}, {"GameFull", 4}, {"Unauthorized", 5}, {"Flooded", 6}, {"IsTeleporting", 7}}},
         {"TeleportState", {{"RequestedFromServer", 0}, {"Started", 1}, {"WaitingForServer", 2}, {"Failed", 3}, {"InProgress", 4}}},
         {"TeleportType", {{"ToPlace", 0}, {"ToInstance", 1}, {"ToReservedServer", 2}, {"ToVIPServer", 3}, {"ToInstanceBack", 4}}},
@@ -688,6 +709,52 @@ inline std::int64_t value(std::string_view enumName, std::string_view itemName)
         if (itemName == item.name)
             return item.value;
     return -1;
+}
+
+// *** HAND-MAINTAINED. THE GENERATOR DOES NOT PRODUCE THIS BLOCK. ***
+// Regenerating this file from the dump deletes it, like the notes above.
+//
+// Legacy item names a real client still RESOLVES but does not LIST. Measured
+// 2026-09-03 against a live client through the Studio harness, probe UNKNOWN1:
+//
+//     Enum.KeyCode.Unknown              -> Enum.KeyCode.None   (.Value 0)
+//     Enum.KeyCode:FromName("Unknown")  -> Enum.KeyCode.None
+//     #Enum.KeyCode:GetEnumItems()      == 283 on BOTH sides,
+//     and "Unknown" appears in NEITHER item list.
+//
+// So it is an ALIAS, not a missing member: putting it in the item list would
+// move the count to 284 and change GetEnumItems order, both of which a probe
+// reads. It reached us because the API dump has no such entry at all, and a
+// sample in the corpus died on exactly this name.
+//
+// *** DO NOT "COMPLETE THE PATTERN". *** Enum.UserInputType.Unknown is NOT an
+// alias -- a client raises for it, measured in the same probe, and so must we.
+inline const std::unordered_map<std::string,
+                                std::unordered_map<std::string, std::string>>& aliases()
+{
+    static const std::unordered_map<std::string,
+                                    std::unordered_map<std::string, std::string>> data = {
+        // Split across two lines ON PURPOSE. custom-luau-generated-notes-runtime
+        // counts enum rows with a regex that wants the name and the opening
+        // brace of its item list on ONE line, to check the header total. This is
+        // an alias, not an enum, so it must not be counted -- and the comment
+        // saying so must not spell the pattern out either, or the comment itself
+        // is counted. That is exactly how this was first got wrong.
+        {"KeyCode",
+         {{"Unknown", "None"}}},
+    };
+    return data;
+}
+
+// The canonical item an alias names, or nullptr when the name is not an alias.
+inline const std::string* alias(std::string_view enumName, std::string_view itemName)
+{
+    const auto& all = aliases();
+    const auto byEnum = all.find(std::string(enumName));
+    if (byEnum == all.end())
+        return nullptr;
+    const auto byItem = byEnum->second.find(std::string(itemName));
+    return byItem == byEnum->second.end() ? nullptr : &byItem->second;
 }
 
 }  // namespace customluau::robloxenums

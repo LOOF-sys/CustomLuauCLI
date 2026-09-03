@@ -62,12 +62,19 @@ endif()
 #   them would fail for members that are absent on purpose.
 #   Part -- 46 gaps, and the note above still applies.
 #
-# *** SERVICES CANNOT GO IN THIS LIST AT ALL, and that is a real hole. *** The
-# probe only checks that game:GetService(name) SUCCEEDS for a service; it never
-# probes the service's MEMBERS. So Workspace reports zero gaps here while
-# workspace.Gravity was missing entirely -- found by capturing a client, not by
-# this test. Extending the generator to walk service members is the obvious next
-# improvement to this guard.
+# *** SERVICES USED TO BE UNPROBED, AND ARE NOT ANY MORE. *** This paragraph
+# said the probe "only checks that game:GetService(name) SUCCEEDS ... it never
+# probes the service's MEMBERS", and called walking them the obvious next
+# improvement. That was DONE on 2026-08-29: the generator emits a GetService
+# probe per service and checks its members exactly as it does for creatable
+# classes. Workspace reported zero gaps back then while workspace.Gravity did
+# not exist at all; it reports 64 today, which is the paragraph's own example
+# working.
+#
+# Services still cannot join the REQUIRED list below, but for the ordinary
+# reason -- they have real gaps, so enforcing zero would fail. The comment was
+# describing a fixed hole as an open one, which is worse than saying nothing:
+# a reader either redoes the work or distrusts the numbers.
 set(REQUIRED Frame ScreenGui Folder UIListLayout UIPadding Highlight)
 foreach(cls IN LISTS REQUIRED)
     string(REGEX MATCH "\n${cls} +(Property|Function|Event)" gap "\n${stdout}")

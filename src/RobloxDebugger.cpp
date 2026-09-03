@@ -9,6 +9,7 @@
 
 #include "lobject.h"
 #include "ldebug.h"
+#include "lfunc.h"
 #include "lgc.h"
 #include "lstate.h"
 
@@ -23,6 +24,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <vector>
 
@@ -36,6 +38,22 @@ namespace
 {
 int gDebuggerCallbackDepth = 0;
 }
+
+// *** THE xdebug TABLE LIVES IN THE REGISTRY, NOT IN THE GUEST'S GLOBALS. ***
+//
+// It used to be installed with lua_setglobal, which put the debugger's entire
+// API in the environment of the program being debugged. That defeats the point:
+// the debugger exists to observe a program that must not be able to tell it is
+// there, and a guest could not only SEE `xdebug` but call it -- read the
+// debugger's own surface, hook functions, unlock what the host locked. On top
+// of that, no real Roblox client has a global named xdebug, so its presence was
+// a one-index tamper tell for any sample that looks.
+//
+// The registry is not reachable from Lua, so the table is now invisible to the
+// guest by construction rather than by filtering. Debugger code still gets it:
+// ensureCallbackEnv puts it into the callback environment explicitly, which is
+// the only environment that should ever have it.
+constexpr const char* kDebuggerApiRegistryKey = "CustomLuau.Debugger.Api";
 
 bool debuggerInCallback() noexcept
 {
@@ -273,6 +291,14 @@ struct Session
     // Luau emits NAMECALL immediately followed by CALL, so obj:Method() is one
     // call whose name is only known at the first of the two instructions.
     std::string pendingNamecall;
+    // A FASTCALL recorded but not yet reported. Luau's FASTCALL is a GUARDED
+    // fast path: when the guard fails it bails into the GETIMPORT+CALL that
+    // follows, and that CALL reports the same call again. Settled on the next
+    // instruction, the way the env log settles its own.
+    bool pendingFastcall = false;
+    const Instruction* pendingFastcallResume = nullptr;
+    const void* pendingFastcallCi = nullptr;
+    std::string pendingFastcallPath;
     // The debugger environment as a pointer, resolved once. Consulted on every
     // CALL, which is too often to unref a registry slot each time.
     const void* callbackEnvPointer = nullptr;
@@ -365,6 +391,138 @@ struct Session
 // so the question that matters is who the nearest LUA frame belongs to. That
 // attributes a hook body to the operator even though it runs mid-guest, which
 // is what separates "the debugger wrote this" from "the program did".
+// *** THE DEBUGGER'S ENVIRONMENT NEEDS ITS OWN FUNCTION OBJECTS. ***
+//
+// hookfunction installs a hook by MUTATING THE TARGET CLOSURE IN PLACE --
+// `target->c.f = &lCHookTrampoline` for a C function, `target->l.p =
+// trampoline->l.p` for a Lua one. The hook therefore lives on the closure
+// OBJECT, not on the name it was reached through.
+//
+// The callback environment used to be a SHALLOW snapshot: it copied references,
+// so both environments named the SAME Closure. Hooking `loadstring` from the
+// setup script mutated the object the guest calls, and -- far worse -- a hook
+// the GUEST installed executed inside the debugger's own code. A program under
+// inspection could intercept the thing inspecting it. It also cross-wired:
+// hooking two different builtins made the debugger's `string.rep` answer with
+// the guest's `tostring` hook, because the shared objects were being rewritten
+// underneath both.
+//
+// So every function reachable from the debugger's environment is CLONED, and
+// every library table holding those functions is copied, recursively. A clone
+// keeps the same lua_CFunction, continuation, upvalues and prototype, so it
+// behaves identically and `owner(state)` dispatch still resolves -- it is only
+// a different object to mutate.
+//
+// The cost, stated plainly because the old comment here rejected this change
+// for exactly this reason: cross-environment identity comparison stops holding.
+// `xdebug.getfenv().print == print` is now FALSE. That is the right trade --
+// isolation is what the debugger is for, and two environments that share
+// mutable objects are not two environments. Identity equality across the
+// boundary was arguably a tell in its own right.
+//
+// NOT copied, deliberately:
+//   userdata   game, workspace, script and every Instance must remain the SAME
+//              object, or the debugger would be observing a different tree from
+//              the one running.
+//   _G, shared guest state the operator wants to watch LIVE, not a frozen copy.
+constexpr int kIsolationDepthLimit = 6;
+
+// Every NATIVE (C) function the debugger environment owns, by closure identity.
+//
+// The clones made below are what make the debugger's `print` a different object
+// from the guest's, and that difference is what secure_call needs: switching a
+// call into the guest environment is meaningful only for a function that
+// belongs to the guest. Asking to environment-switch the debugger's own native
+// is a category error, and is reported as one rather than silently doing
+// nothing.
+//
+// Identity is enough -- these objects live as long as the session, held by the
+// callback environment table.
+std::unordered_set<const void*> gDebuggerNativeFunctions;
+
+void pushIsolatedFunction(lua_State* state, int index)
+{
+    const Closure* source = static_cast<const Closure*>(lua_topointer(state, index));
+    if (!source)
+    {
+        lua_pushvalue(state, index);
+        return;
+    }
+    luaC_checkGC(state);
+    luaC_threadbarrier(state);
+    lua_checkstack(state, 2);
+    if (!source->isC)
+    {
+        // Shares the prototype; a distinct closure is all that is needed.
+        lua_clonefunction(state, index);
+        return;
+    }
+    Closure* clone = luaF_newCclosure(state, source->nupvalues, source->env);
+    clone->c.f = source->c.f;
+    clone->c.cont = source->c.cont;
+    clone->c.debugname = source->c.debugname;
+    for (int i = 0; i < source->nupvalues; ++i)
+        setobj2n(state, &clone->c.upvals[i], &source->c.upvals[i]);
+    setclvalue(state, state->top, clone);
+    ++state->top;
+    // Remember it as debugger-owned; secure_call refuses to environment-switch
+    // one of these, because there is no other environment for it to belong to.
+    gDebuggerNativeFunctions.insert(static_cast<const void*>(clone));
+}
+
+// Pushes an isolated copy of the value at `index`. `seen` maps an original
+// table to its copy so shared sub-tables stay shared inside the snapshot and a
+// cycle terminates.
+void pushIsolatedValue(lua_State* state, int index,
+                       std::unordered_map<const void*, int>& seen, int depth)
+{
+    const int absolute = lua_absindex(state, index);
+    const int type = lua_type(state, absolute);
+
+    if (type == LUA_TFUNCTION)
+    {
+        pushIsolatedFunction(state, absolute);
+        return;
+    }
+    if (type != LUA_TTABLE || depth >= kIsolationDepthLimit)
+    {
+        lua_pushvalue(state, absolute);
+        return;
+    }
+
+    const void* identity = lua_topointer(state, absolute);
+    if (const auto found = seen.find(identity); found != seen.end())
+    {
+        lua_getref(state, found->second);
+        return;
+    }
+
+    lua_checkstack(state, 6);
+    lua_newtable(state);
+    const int copy = lua_gettop(state);
+    lua_pushvalue(state, copy);
+    seen.emplace(identity, lua_ref(state, -1));
+    lua_pop(state, 1);
+
+    lua_pushnil(state);
+    while (lua_next(state, absolute) != 0)
+    {
+        // key at -2, value at -1
+        pushIsolatedValue(state, -1, seen, depth + 1); // copy at -1
+        lua_pushvalue(state, -3);                      // key
+        lua_pushvalue(state, -2);                      // copied value
+        lua_rawset(state, copy);
+        lua_pop(state, 2); // the copy and the original value
+    }
+
+    // A library table's metatable is carried across as-is: it is what makes a
+    // frozen table refuse writes, and dropping it would let the debugger mutate
+    // something the guest cannot.
+    if (lua_getmetatable(state, absolute))
+        lua_setmetatable(state, copy);
+    return;
+}
+
 [[nodiscard]] bool nearestLuaCallerIsDebuggerEnv(lua_State* state, Session& session)
 {
     if (session.callbackEnvRef == LUA_NOREF)
@@ -1306,6 +1464,57 @@ void Debugger::Impl::ensureCallbackEnv(lua_State* state, Session& session)
     }
     lua_pop(state, 1);
 
+    // *** ISOLATE. *** Everything gathered above is still the GUEST's objects.
+    // Replace each with a clone so a hook installed on either side cannot reach
+    // the other -- see pushIsolatedValue for why this has to be deep rather
+    // than a top-level copy: `string.rep` lives inside the shared `string`
+    // table, so leaving the table shared would leave the hook target shared.
+    //
+    // Done BEFORE xdebug is inserted: the debugger's own API is already
+    // debugger-owned and must stay the object the rest of the engine holds.
+    {
+        std::unordered_map<const void*, int> seen;
+        std::vector<std::string> names;
+        lua_pushnil(state);
+        while (lua_next(state, base) != 0)
+        {
+            if (lua_type(state, -2) == LUA_TSTRING)
+                names.emplace_back(lua_tostring(state, -2));
+            lua_pop(state, 1);
+        }
+        for (const std::string& name : names)
+        {
+            // Guest state the operator watches live, and the script identity,
+            // stay shared on purpose.
+            if (name == "_G" || name == "shared" || name == "script" || name == "_ENV")
+                continue;
+            lua_getfield(state, base, name.c_str());
+            const int type = lua_type(state, -1);
+            if (type != LUA_TFUNCTION && type != LUA_TTABLE)
+            {
+                lua_pop(state, 1);
+                continue;
+            }
+            pushIsolatedValue(state, -1, seen, 0);
+            lua_setfield(state, base, name.c_str());
+            lua_pop(state, 1); // the original
+        }
+        for (const auto& [ignored, reference] : seen)
+            lua_unref(state, reference);
+    }
+
+    // *** xdebug GOES IN HERE, AND ONLY HERE. *** It is not a guest global any
+    // more (see kDebuggerApiRegistryKey), so the snapshot above cannot have
+    // picked it up -- the flattened chain it copies is the GUEST's, which no
+    // longer contains it. Putting it into the callback environment explicitly
+    // is what keeps the debugger's own API reachable from setup scripts and
+    // callbacks while leaving it unreachable from the program being debugged.
+    lua_getfield(state, LUA_REGISTRYINDEX, kDebuggerApiRegistryKey);
+    if (lua_istable(state, -1))
+        lua_setfield(state, base, "xdebug");
+    else
+        lua_pop(state, 1);
+
     lua_newtable(state);
     lua_pushvalue(state, base);
     lua_setfield(state, -2, "__index");
@@ -1375,6 +1584,13 @@ void Debugger::Impl::seedSession(lua_State* state, Session& session)
 }
 
 // ------------------------------------------------------------------- stopping
+
+namespace {
+// Defined below with the other environment helpers; fire() hands it out as
+// context.env. Declared in the SAME anonymous namespace as the
+// definition, or the two have different linkage and it does not link.
+void pushFullEnvProxy(lua_State* state, int envIndex, lua_State* thread);
+} // namespace
 
 void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, const char* event,
     const std::function<void(lua_State*, int)>& decorate)
@@ -1584,10 +1800,29 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
                 }
             }
         }
-        lua_checkstack(state, 1);
+        // *** A PROXY, NOT THE RAW TABLE. *** Handing back stopped->env
+        // directly looked right and was useless for writing: this host keeps
+        // the globals table EMPTY and puts the names in the genv/renv tables
+        // behind __index, so `context.env.print = nil` set nil on a table that
+        // never held print and the read still resolved through the metatable to
+        // the owner. Measured: rawget(env, "print") is nil while env.print is a
+        // function, and the assignment changed neither.
+        //
+        // The same full-access proxy xdebug.getfenv() hands out fixes it --
+        // its __newindex walks the chain and writes to the table that OWNS the
+        // name. Nothing but a type check depended on the raw table.
+        //
+        // Clearing safeenv is necessary too but was NOT sufficient on its own:
+        // retiring the import cache makes a REMOVAL visible, and there was no
+        // removal to see until the write reached the owning table.
+        lua_checkstack(state, 4);
         sethvalue(state, state->top, stopped->env);
         state->top++;
+        const int stoppedEnv = lua_gettop(state);
+        pushFullEnvProxy(state, stoppedEnv, state);
+        lua_setsafeenv(state, LUA_GLOBALSINDEX, false);
         lua_setfield(state, context, "env");
+        lua_remove(state, stoppedEnv);
     }
 
     if (decorate)
@@ -1849,6 +2084,46 @@ pendingDone:;
     const Instruction instruction = *pc;
     const int opcode = LUAU_INSN_OP(instruction);
 
+    // Settle the FASTCALL recorded on the previous instruction, now that the VM
+    // has shown which path it took. Only a resolution in the SAME frame can
+    // speak for it: a bail that calls out, or an error that unwinds, lands in a
+    // frame that is not the one that issued the FASTCALL.
+    if (session.pendingFastcall)
+    {
+        const bool sameFrame = static_cast<const void*>(state->ci)
+            == session.pendingFastcallCi;
+        const bool ran = sameFrame && pc != session.pendingFastcallResume;
+        session.pendingFastcall = false;
+        if (ran && !callerIsDebuggerEnv(state, session))
+        {
+            const std::string path = session.pendingFastcallPath;
+            const std::size_t dot = path.find('.');
+            const std::string bare = dot == std::string::npos ? path : path.substr(dot + 1);
+            for (Watch& watch : session.watches)
+            {
+                if (!watch.enabled || watch.kind != Kind::Calls)
+                    continue;
+                // A registration naming specific functions cannot match here:
+                // the builtin runs inline, so there is no closure to compare.
+                if (!watch.allCalls)
+                    continue;
+                fire(state, session, watch, "call",
+                    [&](lua_State* target, int context) {
+                        lua_pushlstring(target, bare.data(), bare.size());
+                        lua_setfield(target, context, "calleename");
+                        lua_pushlstring(target, path.data(), path.size());
+                        lua_setfield(target, context, "calleepath");
+                        lua_pushboolean(target, 0);
+                        lua_setfield(target, context, "namecall");
+                        // Reported so a handler can tell why there is no callee
+                        // reference: the builtin never becomes a closure.
+                        lua_pushboolean(target, 1);
+                        lua_setfield(target, context, "builtin");
+                    });
+            }
+        }
+    }
+
     // --- per-instruction execution registrations -------------------------
     // connect("execution", cb, "instruction") fires on every instruction, with
     // reason "step".
@@ -2067,31 +2342,23 @@ pendingDone:;
         const char* builtin = luauBuiltinName(LUAU_INSN_A(instruction));
         if (builtin && !callerIsDebuggerEnv(state, session))
         {
-            const std::string path = builtin;
-            const std::size_t dot = path.find('.');
-            const std::string bare = dot == std::string::npos ? path : path.substr(dot + 1);
-            for (Watch& watch : session.watches)
-            {
-                if (!watch.enabled || watch.kind != Kind::Calls)
-                    continue;
-                // A registration naming specific functions cannot match here:
-                // the builtin runs inline, so there is no closure to compare.
-                if (!watch.allCalls)
-                    continue;
-                fire(state, session, watch, "call",
-                    [&](lua_State* target, int context) {
-                        lua_pushlstring(target, bare.data(), bare.size());
-                        lua_setfield(target, context, "calleename");
-                        lua_pushlstring(target, path.data(), path.size());
-                        lua_setfield(target, context, "calleepath");
-                        lua_pushboolean(target, 0);
-                        lua_setfield(target, context, "namecall");
-                        // Reported so a handler can tell why there is no callee
-                        // reference: the builtin never becomes a closure.
-                        lua_pushboolean(target, 1);
-                        lua_setfield(target, context, "builtin");
-                    });
-            }
+            // NOT reported here. The guard fails for the whole library surface
+            // once the environment stops being safeenv -- which is every
+            // debugged run -- and the VM then bails into the GETIMPORT+CALL
+            // below, so firing at the FASTCALL reported each such builtin
+            // TWICE: once with builtin=true and no callee or args, once for
+            // real. Record it; the next instruction says which path ran.
+            session.pendingFastcall = true;
+            session.pendingFastcallPath = builtin;
+            // The BAIL address -- the instruction after this one, where a
+            // failed guard continues. A success jumps past the GETIMPORT+CALL
+            // instead, so "the next pc is not this" is what proves the builtin
+            // ran inline. FASTCALL is one word but the 2/2K/3 forms carry an
+            // AUX word, so a fixed +1 would misread every two-word form;
+            // getOpLength is the VM's own answer.
+            session.pendingFastcallResume =
+                pc + Luau::getOpLength(static_cast<LuauOpcode>(opcode));
+            session.pendingFastcallCi = state->ci;
         }
     }
     else if (opcode == LOP_CALL)
@@ -2967,6 +3234,42 @@ int lFullEnvIter(lua_State* state)
     return 3;
 }
 
+// Build the full-access environment proxy: reads resolve through the whole
+// chain, writes reach the table that OWNS the name, and generalized iteration
+// lists everything. `envIndex` is the thread's own environment on the stack and
+// `thread` is whose chain to walk.
+//
+// *** THE PROXY IS THE POINT, NOT A CONVENIENCE. *** This host splits the
+// globals across a chain -- the globals table itself is empty and names live in
+// the genv/renv tables behind __index -- so a RAW write to the environment
+// silently does nothing: rawget finds no `print` to overwrite and the read
+// still resolves through the metatable to the owner. Only a proxy whose
+// __newindex walks the chain can actually remove or replace a name.
+void pushFullEnvProxy(lua_State* state, int envIndex, lua_State* thread)
+{
+    lua_newtable(state); // the proxy itself stays empty so __newindex always fires
+    lua_newtable(state);
+    lua_pushvalue(state, envIndex);
+    lua_pushthread(thread);
+    if (thread != state)
+        lua_xmove(thread, state, 1);
+    lua_pushcclosure(state, &lFullEnvIndex, "__index", 2);
+    lua_setfield(state, -2, "__index");
+    lua_pushvalue(state, envIndex);
+    lua_pushthread(thread);
+    if (thread != state)
+        lua_xmove(thread, state, 1);
+    lua_pushcclosure(state, &lFullEnvNewIndex, "__newindex", 2);
+    lua_setfield(state, -2, "__newindex");
+    lua_pushvalue(state, envIndex);
+    lua_pushthread(thread);
+    if (thread != state)
+        lua_xmove(thread, state, 1);
+    lua_pushcclosure(state, &lFullEnvIter, "__iter", 2);
+    lua_setfield(state, -2, "__iter");
+    lua_setmetatable(state, -2);
+}
+
 int lScriptEnv(lua_State* state)
 {
     // A full-access reference to the debugged environment: reads resolve
@@ -2976,24 +3279,25 @@ int lScriptEnv(lua_State* state)
     lua_getfenv(state, -1);
     const int scriptEnv = lua_gettop(state);
 
-    lua_newtable(state); // the proxy itself stays empty so __newindex always fires
-    lua_newtable(state);
-    lua_pushvalue(state, scriptEnv);
-    lua_pushthread(state);
-    lua_pushcclosure(state, &lFullEnvIndex, "__index", 2);
-    lua_setfield(state, -2, "__index");
-    lua_pushvalue(state, scriptEnv);
-    lua_pushthread(state);
-    lua_pushcclosure(state, &lFullEnvNewIndex, "__newindex", 2);
-    lua_setfield(state, -2, "__newindex");
-    lua_pushvalue(state, scriptEnv);
-    lua_pushthread(state);
-    lua_pushcclosure(state, &lFullEnvIter, "__iter", 2);
-    lua_setfield(state, -2, "__iter");
-    lua_setmetatable(state, -2);
+    pushFullEnvProxy(state, scriptEnv, state);
 
     lua_replace(state, scriptEnv);
     lua_settop(state, scriptEnv);
+
+    // *** HANDING OUT THIS VIEW RETIRES THE IMPORT CACHE. *** The __newindex
+    // above really does reach the table that owns a name, so `env.print = nil`
+    // removes it -- and the guest went on calling print anyway, because Luau
+    // had already resolved that global into a constant slot at load time and
+    // LOP_GETIMPORT keeps serving it while the environment is safeenv.
+    //
+    // Exactly the same defect as getgenv()/getrenv() had, and the same fix:
+    // luaB_getfenv does this too. Clearing it is retroactive, so call sites
+    // compiled before this call observe the removal.
+    //
+    // Found by REGISTERING A TEST THAT HAD NEVER RUN. tests/debugger_env_runtime
+    // asserts `TARGET print-callable=false`; it was tracked, its fixtures were
+    // tracked, and no add_test referenced it.
+    lua_setsafeenv(state, LUA_GLOBALSINDEX, false);
     return 1;
 }
 
@@ -3454,6 +3758,7 @@ void Debugger::onBufferAccess(
 // returned by connect() and consumed by disconnect().
 constexpr const char* kRegistrationMeta = "CustomLuau.Debugger.Registration";
 
+
 Access parseAccessWord(const std::string& word)
 {
     if (word == "read") return Access::Read;
@@ -3831,7 +4136,20 @@ void Debugger::install()
     set("useragent", &lUserAgent);
     set("setrequestform", &lSetRequestForm);
 
-    lua_setglobal(state, "xdebug");
+    // Into the REGISTRY, never a global. See kDebuggerApiRegistryKey: a guest
+    // that can reach `xdebug` can inspect and disarm the thing watching it, and
+    // no real client has that global in the first place.
+    lua_setfield(state, LUA_REGISTRYINDEX, kDebuggerApiRegistryKey);
+}
+
+void debuggerPushApiTable(lua_State* state) noexcept
+{
+    lua_getfield(state, LUA_REGISTRYINDEX, kDebuggerApiRegistryKey);
+}
+
+bool debuggerOwnsNativeFunction(const void* function) noexcept
+{
+    return function && gDebuggerNativeFunctions.count(function) != 0;
 }
 // Whether a T0 capture of the integrated environment exists for this thread,
 // and whether a given table was part of it. Asked by the --envdump call log,

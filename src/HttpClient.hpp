@@ -50,9 +50,22 @@ inline constexpr const char* kDefaultRobloxId = "134700415682898";
 // was the wrong shape.
 //
 // The two Roblox-* headers carry the SAME guid: the session id is a JSON object
-// whose only field is the game id, so they are built from one constant and
-// cannot drift apart.
-inline constexpr const char* kExecutorGameId = "21cbaa61-f20b-4738-9c8a-4c76349bed12";
+// whose only field is the game id, so they are built from ONE source and cannot
+// drift apart.
+//
+// *** THE GUID IS RANDOMISED PER RUN, NOT PER REQUEST. *** It used to be a
+// single hard-coded constant, which meant every run of every install sent the
+// same game id -- a one-header fingerprint, and a value that could be blocked
+// once and stay blocked. A real client's game id is stable for the life of a
+// session and changes between sessions, so per-run is the behaviour to match:
+// every request in one run agrees, and two runs differ. Per-REQUEST would be
+// wrong in the other direction, because a session whose game id changed
+// mid-session would look like nothing a client does.
+//
+// Generated once, lazily, on first use. Same shape as the constant it replaces:
+// lowercase 8-4-4-4-12 hex, RFC 4122 version 4 and variant 10xx, so it is
+// indistinguishable from the value that was there before.
+[[nodiscard]] const std::string& executorGameId();
 inline constexpr const char* kExecutorUserAgent = "Roblox/WinInet";
 
 // Roblox-Session-Id, built from the game id so the two always agree.

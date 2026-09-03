@@ -1,3 +1,6 @@
+#if defined(_MSC_VER)
+#include <excpt.h>   // EXCEPTION_EXECUTE_HANDLER, for the heap-walk guard
+#endif
 #include "VmCapture.hpp"
 
 #include "LuauAssemblyFormatter.hpp"
@@ -418,12 +421,96 @@ VmCapture* captureFromState(lua_State* state)
 
 } // namespace
 
+namespace
+{
+// *** CANONICAL ENV LOG: pointers become per-run ordinals. ***
+//
+// A raw address answers "which object" only within one run. Comparing a program
+// against a rewritten version of itself -- the thing an A/B of a devirtualiser
+// needs -- every address differs, so a plain diff reports every line as changed
+// and the real question is buried. An ordinal allocated in FIRST-SEEN order
+// keeps the part that carries meaning (the same table twice is the same ordinal
+// twice; two different tables stay different) and drops the part that does not.
+//
+// Counted per KIND rather than from one shared counter: if one build allocates
+// a function where the other allocates a table, per-kind numbering keeps the
+// remaining objects aligned instead of shifting everything after it by one.
+//
+// File-scope because the two renderers below are free functions reached from a
+// dozen VmCapture members, and a capture process runs ONE capture. It is reset
+// when a capture starts so a second capture in the same process still begins at
+// #1 rather than inheriting the first one's numbering.
+// *** THE KEY IS (POINTER, KIND), NOT THE POINTER ALONE. ***
+//
+// Keying on the address by itself is wrong, and it produced a log that
+// contradicted itself in the field:
+//
+//     #146752  coroutine.wrap(function#7824) -> function#7825   a real function
+//     #162676  GetService(userdata#35, "HttpService") -> function#7825
+//     #162681  type(function#7825) -> "userdata"     <-- the log arguing with itself
+//
+// The function was collected and a userdata was allocated at the same address,
+// so the cached label came back for an object of a different type. Including
+// the kind in the key means a recycled address gets a fresh ordinal whenever
+// the type changes.
+//
+// KNOWN LIMITATION, stated because it matters for what this mode is FOR: this
+// does not fix reuse by an object of the SAME type. If a table is collected and
+// another table lands on its address, both still print `table#N`, so two
+// distinct objects can share an ordinal and a real difference can be masked.
+// Fixing that properly needs liveness the tracer does not have -- anchoring
+// objects to keep addresses unique would change the GC behaviour of the program
+// being measured, which is worse than the problem. So: DIFFERENT ordinals prove
+// the objects differ; IDENTICAL ordinals are strong evidence, not proof.
+struct EnvCanonicaliser
+{
+    bool enabled = false;
+    // Keyed by "<kind>@<address>" so the kind is part of the identity without
+    // needing an ordered map or a hash for std::pair.
+    std::unordered_map<std::string, std::string> labels;
+    std::unordered_map<std::string, std::size_t> counters;
+
+    void reset()
+    {
+        labels.clear();
+        counters.clear();
+    }
+
+    const std::string& label(const char* kind, const void* pointer)
+    {
+        char address[32];
+        std::snprintf(address, sizeof(address), "@%p", pointer);
+        std::string key = std::string(kind) + address;
+        const auto found = labels.find(key);
+        if (found != labels.end())
+            return found->second;
+        const std::size_t ordinal = ++counters[kind];
+        return labels.emplace(std::move(key),
+                              std::string(kind) + "#" + std::to_string(ordinal))
+            .first->second;
+    }
+};
+
+EnvCanonicaliser& envCanonicaliser()
+{
+    static EnvCanonicaliser instance;
+    return instance;
+}
+} // namespace
+
 VmCapture::VmCapture(CaptureConfig config)
     : config_(std::move(config))
     , impl_(std::make_unique<Impl>())
 {
     std::error_code ec;
     std::filesystem::create_directories(config_.directory, ec);
+
+    // Canonical rendering is read by two free functions that no member can
+    // reach a config through, so the choice is published here and the ordinal
+    // table cleared -- a second capture in one process starts again at #1
+    // rather than continuing the first one's numbering.
+    envCanonicaliser().enabled = config_.envLogCanonical;
+    envCanonicaliser().reset();
 
     if (!config_.substitutionMap.empty())
     {
@@ -601,6 +688,24 @@ void encodeTable(lua_State* state, int index, DumpState& ds, int depth)
     ds.ids.emplace(ptr, id);
 
     if (depth >= kMaxDumpDepth || ds.nodes >= ds.nodeLimit)
+    {
+        ds.truncated = true;
+        ds.out += "{\"$t\":" + std::to_string(id) + ",\"cut\":true}";
+        return;
+    }
+
+    // *** RESERVE BEFORE PUSHING, OR A NESTED TABLE KILLS THE PROCESS. ***
+    // lua_next leaves a key AND a value on the stack, and the two recursive
+    // calls below run with both still there -- so a table nested N deep holds
+    // 2N slots at once. Nothing reserved them: the pushes ran past the
+    // allocated stack and the process SEGFAULTED at roughly 50 levels of
+    // nesting, comfortably before kMaxDumpDepth (96) could stop it, so the
+    // depth guard never got the chance to do its job.
+    //
+    // A guest reaches this through __cap_dump under --capture-values, which is
+    // exactly what a capture run of an unpacked payload does, and nested tables
+    // are the normal shape of unpacked data.
+    if (!lua_checkstack(state, 4))
     {
         ds.truncated = true;
         ds.out += "{\"$t\":" + std::to_string(id) + ",\"cut\":true}";
@@ -945,17 +1050,24 @@ void spoofProtoLines(lua_State* L, Proto* proto, int line, bool stripSource,
         }
     }
 
-    proto->linedefined = line;
-
-    if (proto->lineinfo && proto->sizecode > 0)
+    // Guarded, because --spoof-source alone must flatten the SOURCE and leave
+    // the lines alone. Unguarded, reaching here with line == 0 (which is what
+    // --spoof-source on its own now does) would silently report every function
+    // as defined on line 0 -- a far louder tell than the newlines being hidden.
+    if (line > 0)
     {
-        for (int i = 0; i < proto->sizecode; ++i)
-            proto->lineinfo[i] = 0;
-        if (proto->abslineinfo)
+        proto->linedefined = line;
+
+        if (proto->lineinfo && proto->sizecode > 0)
         {
-            const int last = (proto->sizecode - 1) >> proto->linegaplog2;
-            for (int i = 0; i <= last; ++i)
-                proto->abslineinfo[i] = line;
+            for (int i = 0; i < proto->sizecode; ++i)
+                proto->lineinfo[i] = 0;
+            if (proto->abslineinfo)
+            {
+                const int last = (proto->sizecode - 1) >> proto->linegaplog2;
+                for (int i = 0; i <= last; ++i)
+                    proto->abslineinfo[i] = line;
+            }
         }
     }
 
@@ -991,7 +1103,12 @@ bool vmCaptureLinesAreSpoofed()
 
 void VmCapture::applyLineSpoof(lua_State* state, int index)
 {
-    if (config_.spoofLine <= 0)
+    // EITHER spoof brings us in here. This used to test spoofLine alone, so
+    // --spoof-source ON ITS OWN did nothing at all: the flag parsed, appeared in
+    // --help, was listed in enabled() so a capture object existed, and then this
+    // returned before ever reaching the flattening. It only ever worked as a
+    // side effect of --spoof-lines, which sets both.
+    if (config_.spoofLine <= 0 && !config_.spoofSource)
         return;
     if (!lua_isfunction(state, index) || lua_iscfunction(state, index))
         return;
@@ -1538,12 +1655,33 @@ void collectEnvFunctions(lua_State* state, int index,
 }
 } // namespace
 
+// Defined in RobloxEnvironment.cpp. Fills name/class/path for an Instance,
+// class alone for a datatype, and answers false for anything else -- which is
+// what lets an unrecognised userdata keep its plain rendering.
+//
+// At global scope on purpose: declaring `namespace roblox` INSIDE the anonymous
+// namespace below creates a second, distinct roblox and every existing
+// roblox:: use in this file becomes ambiguous.
+namespace roblox
+{
+bool describeRobloxUserdata(lua_State* state, int index, std::string& name,
+                            std::string& className, std::string& path) noexcept;
+} // namespace roblox
+
 namespace
 {
 // One argument or result, rendered for a human reading log.txt rather than for
 // a parser. Deep contents are not the point here: what called what, with what,
 // and what came back is.
-void appendEnvValue(std::string& out, const TValue* v)
+// Defined further down; canonical mode needs them up here. A STRING VALUE can
+// carry a script path and a line number too -- an error object returned by
+// pcall is the everyday case -- and those are exactly the parts that move
+// between builds. Suppressing the call SITE while leaving the same information
+// inside a rendered string is the identical leak this mode exists to close.
+std::string shortenPaths(std::string_view text);
+std::string canonicaliseLineNumbers(std::string text);
+
+void appendEnvValue(std::string& out, lua_State* state, const TValue* v)
 {
     switch (ttype(v))
     {
@@ -1560,14 +1698,49 @@ void appendEnvValue(std::string& out, const TValue* v)
         out += text;
         return;
     }
+    case LUA_TVECTOR:
+    {
+        // *** A Vector3 IS NOT USERDATA HERE. *** Luau has a native vector type
+        // and this environment uses it, so a Vector3 fell through to the address
+        // path and rendered as "vector: 0000000000000000" -- a vector is not
+        // collectable, so there was no pointer to print and the zero was noise.
+        //
+        // It gets its class and its COMPONENTS rather than the
+        // (userdata: addr, class: X) shape the real userdata take: there is no
+        // address to give, and for a value type the components ARE the identity.
+        // Printing a fake address would be worse than printing none.
+        const float* components = vvalue(v);
+        char vectorText[96];
+        std::snprintf(vectorText, sizeof(vectorText), "(Vector3: %.14g, %.14g, %.14g)",
+                      static_cast<double>(components[0]),
+                      static_cast<double>(components[1]),
+                      static_cast<double>(components[2]));
+        out += vectorText;
+        return;
+    }
     case LUA_TSTRING:
     {
         const TString* text = tsvalue(v);
-        const std::size_t limit = text->len > 120 ? 120 : text->len;
+        // Canonical mode normalises FIRST and truncates SECOND. Doing it the
+        // other way lets a long prefix push the differing part past the 120-char
+        // limit, which is precisely how this leak survived a hand check: the
+        // paths happened to be long, the tail was cut off, and two logs that
+        // really did differ compared equal.
+        std::string canonical;
+        const char* data = text->data;
+        std::size_t length = text->len;
+        if (envCanonicaliser().enabled)
+        {
+            canonical = canonicaliseLineNumbers(
+                shortenPaths(std::string_view(text->data, text->len)));
+            data = canonical.data();
+            length = canonical.size();
+        }
+        const std::size_t limit = length > 120 ? 120 : length;
         out.push_back('"');
         for (std::size_t i = 0; i < limit; ++i)
         {
-            const char c = text->data[i];
+            const char c = data[i];
             if (c == '"' || c == '\\')
             {
                 out.push_back('\\');
@@ -1580,12 +1753,17 @@ void appendEnvValue(std::string& out, const TValue* v)
             else out.push_back(c);
         }
         out.push_back('"');
-        if (text->len > limit)
+        if (length > limit)
             out += "...";
         return;
     }
     case LUA_TTABLE:
     {
+        if (envCanonicaliser().enabled)
+        {
+            out += envCanonicaliser().label("table", hvalue(v));
+            return;
+        }
         char address[32];
         std::snprintf(address, sizeof(address), "table: %p", static_cast<const void*>(hvalue(v)));
         out += address;
@@ -1607,10 +1785,24 @@ void appendEnvValue(std::string& out, const TValue* v)
         if (ttisfunction(v))
         {
             const Closure* fn = clvalue(v);
+            // The C/Lua distinction and the C debugname are kept in canonical
+            // mode: both are stable across builds, and the comment above records
+            // what it cost to learn that telling them apart matters.
+            const char* debugname = (fn && fn->isC) ? fn->c.debugname : nullptr;
+            if (envCanonicaliser().enabled)
+            {
+                out += envCanonicaliser().label("function", fn);
+                if (fn && fn->isC)
+                {
+                    out += " [C:";
+                    out += (debugname && *debugname) ? debugname : "?";
+                    out += "]";
+                }
+                return;
+            }
             char address[96];
             if (fn && fn->isC)
             {
-                const char* debugname = fn->c.debugname;
                 std::snprintf(address, sizeof(address), "function: %p [C:%s]",
                               static_cast<const void*>(fn),
                               debugname && *debugname ? debugname : "?");
@@ -1621,6 +1813,63 @@ void appendEnvValue(std::string& out, const TValue* v)
                               static_cast<const void*>(fn));
             }
             out += address;
+            return;
+        }
+        // *** A USERDATA SAYS WHAT IT IS. ***
+        //
+        // "userdata: 0x1234" is true and useless -- an Instance, a Vector3 and a
+        // RaycastParams all render identically, so the log says only that
+        // something opaque went past. An Instance additionally has a place in
+        // the tree, which is the thing a reader actually wants:
+        //
+        //   (userdata: 0x1234, name: Part123, class: Part, path: Workspace.Part)
+        //   (userdata: 0x1234, name: game, class: DataModel, path: game)
+        //   (userdata: 0x1234, class: Vector3)
+        //
+        // Only what applies is emitted: a datatype has no name and no path, so
+        // it gets the class alone. An unrecognised userdata keeps the plain
+        // form rather than growing empty fields.
+        if (ttisuserdata(v) && state)
+        {
+            std::string name, className, path;
+            bool described = false;
+            // describeRobloxUserdata reads through the stack, so the value is
+            // pushed for the length of the call and popped straight after. The
+            // guest's stack is left exactly as it was found.
+            if (lua_checkstack(state, 2))
+            {
+                setobj2s(state, state->top, const_cast<TValue*>(v));
+                state->top++;
+                described = roblox::describeRobloxUserdata(state, -1, name, className, path);
+                state->top--;
+            }
+            if (described)
+            {
+                out += "(";
+                if (envCanonicaliser().enabled)
+                    out += envCanonicaliser().label("userdata", gcvalue(v));
+                else
+                {
+                    char address[40];
+                    std::snprintf(address, sizeof(address), "userdata: %p",
+                                  static_cast<const void*>(gcvalue(v)));
+                    out += address;
+                }
+                if (!name.empty())
+                    out += ", name: " + name;
+                if (!className.empty())
+                    out += ", class: " + className;
+                if (!path.empty())
+                    out += ", path: " + path;
+                out += ")";
+                return;
+            }
+        }
+        if (envCanonicaliser().enabled && iscollectable(v))
+        {
+            // Threads, userdata and buffers reach here. They carry addresses for
+            // the same reason tables do, and are canonicalised the same way.
+            out += envCanonicaliser().label(lua_typename(nullptr, ttype(v)), gcvalue(v));
             return;
         }
         char address[40];
@@ -1703,7 +1952,7 @@ void appendEnvErrorOperands(std::string& out, lua_State* state, bool argumentsLi
     if (haveReceiver)
     {
         out += "\n      object  : ";
-        appendEnvValue(out, state->base);
+        appendEnvValue(out, state, state->base);
         out += "  [";
         out += luaL_typename(state, 1);
         out += "]";
@@ -1725,7 +1974,7 @@ void appendEnvErrorOperands(std::string& out, lua_State* state, bool argumentsLi
             out += "(";
             out += std::to_string(index + 1);
             out += ") ";
-            appendEnvValue(out, state->base + index);
+            appendEnvValue(out, state, state->base + index);
             out += "  [";
             out += luaL_typename(state, index + 1);
             out += "]";
@@ -1783,16 +2032,112 @@ std::string shortenPaths(std::string_view text)
     return out;
 }
 
+// An error MESSAGE carries a position too -- "ServerScriptService.ed_0:9839:
+// attempt to ..." -- and it reaches the log through a different path from
+// appendEnvSite, so suppressing the site alone leaves it behind. That is the
+// exact line a consumer's regex missed, turning a clean A/B into a false
+// "DIFFERS", so it is handled here rather than left to each reader.
+//
+// Only the DIGITS are replaced, not the whole prefix: the chunk name is the
+// same in both builds and is worth keeping, while the line number is precisely
+// what a rewrite moves. Every occurrence is rewritten, not just the first, so
+// an embedded traceback is covered as well.
+//
+// A guest string that happens to contain ":123:" is rewritten too. That is
+// accepted: this mode exists to make two logs comparable, and a false match
+// costs a line of noise where a missed one costs a wrong conclusion.
+//
+// *** TWO SHAPES, NOT ONE. *** The first version handled only `:<digits>:` --
+// the position prefix of a message. A STACK BACKTRACE frame is written
+// `<chunk>:<line>` with NOTHING after the number:
+//
+//     stack backtrace:
+//     [C] function error
+//     build.lua:1                 <- was left alone, and moves with the layout
+//
+// so a run that ended in an error still diffed on every frame. Reported from a
+// real A/B where a 199-line shift turned 14 backtrace frames into 14 spurious
+// differences and an IDENTICAL verdict into DIFFERS. A number at the end of a
+// token is now rewritten too, which keeps the frame COUNT -- and therefore the
+// shape of the stack -- comparable while the numbers stop mattering.
+std::string canonicaliseLineNumbers(std::string text)
+{
+    const auto isSeparator = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    };
+    std::string out;
+    out.reserve(text.size());
+    std::size_t index = 0;
+    while (index < text.size())
+    {
+        if (text[index] == ':' && index + 1 < text.size() &&
+            static_cast<unsigned char>(text[index + 1]) >= '0' &&
+            static_cast<unsigned char>(text[index + 1]) <= '9')
+        {
+            std::size_t scan = index + 1;
+            while (scan < text.size() && text[scan] >= '0' && text[scan] <= '9')
+                ++scan;
+            if (scan < text.size() && text[scan] == ':')
+            {
+                out += ":?:";
+                index = scan + 1;
+                continue;
+            }
+            // End of the string, or end of this whitespace-delimited token: a
+            // backtrace frame. Anything else -- a digit run followed by more
+            // word characters -- is left alone, so "a:1b" is not touched.
+            if (scan == text.size() || isSeparator(text[scan]))
+            {
+                out += ":?";
+                index = scan;
+                continue;
+            }
+        }
+        out.push_back(text[index++]);
+    }
+    return out;
+}
+
 void appendEnvSite(std::string& out, Proto* proto, int pc)
 {
+    // Canonical mode drops the site outright. `script:line pc=N` is precisely
+    // the field that moves when a rewrite adds or removes lines, so a log meant
+    // to be compared across builds cannot carry it. The surrounding separators
+    // are left alone: they land identically in both logs, so they cost a little
+    // whitespace and no diff noise.
+    if (envCanonicaliser().enabled)
+        return;
     if (!proto)
     {
         out += "?";
         return;
     }
-    const char* source = proto->source ? getstr(proto->source) : "?";
-    if (*source == '@' || *source == '=')
-        ++source;
+    // *** USE THE SAME SHORT NAME ERRORS USE. ***
+    //
+    // proto->source is the RAW chunk name. For a file that is "@path/to/x.lua"
+    // and reads fine, but a chunk from `loadstring(src)` with no name given
+    // carries THE ENTIRE SOURCE as its name -- newlines included. Every log
+    // entry for such a chunk then embedded the whole script and split itself
+    // across as many lines as the script has, which for a payload fetched at
+    // runtime meant a log where nothing could be found and the file grew by the
+    // size of the payload on EVERY line.
+    //
+    // luaO_chunkid is what Luau already uses for error messages, which is why
+    // `[string "local x = 1..."]:3: boom` was correct while the log was not. It
+    // truncates and single-lines, so the two now agree.
+    // *** USE THE RETURN VALUE. *** luaO_chunkid does NOT always write into the
+    // buffer: when the name is already short it returns a pointer INTO the
+    // source (past the '@' or '='), leaving buf untouched. Reading buf
+    // regardless prints uninitialised stack memory, which is exactly what the
+    // first version of this did -- binary garbage in place of the file name for
+    // every ordinary file-backed chunk.
+    //
+    // It also strips the '@'/'=' prefix itself, so nothing further is needed.
+    char shortened[LUA_IDSIZE];
+    const char* rawSource = proto->source ? getstr(proto->source) : "?";
+    const std::size_t rawLength = proto->source ? proto->source->len : 1;
+    const char* source =
+        luaO_chunkid(shortened, sizeof(shortened), rawSource, rawLength);
     out += baseName(source);
     out += ':';
     out += std::to_string(proto->lineinfo ? luaG_getline(proto, pc) : -1);
@@ -1806,11 +2151,70 @@ namespace roblox
 // Defined in RobloxDebugger.cpp. The debugger's own activity is excluded
 // from the environment log.
 bool debuggerInCallback() noexcept;
+// Whether the nearest Lua caller is the debugger's environment. This is NOT the
+// same question as debuggerInCallback(), and asking only the latter was a bug.
+bool debuggerEnvIsCalling(lua_State* state) noexcept;
 // Defined in ExecutorEnvironment.cpp; declared here rather than pulling that
 // header in, to keep this translation unit's include graph as it was.
 bool executorIsForwardedClosure(const void* function) noexcept;
 void debuggerBreakNow(lua_State* state, const char* label) noexcept;
 }
+
+namespace
+{
+// newcclosure(f) hands back a C closure holding f as upvalue 1. Excluding that
+// wrapper from the call log is right -- the guest manufactured it -- but when f
+// is itself an environment C function the exclusion took the REAL call with it:
+//     local p = newcclosure(print)
+//     p("hi")        -- printed, and logged NOTHING, not even under another name
+// An obfuscator that wraps its whole library set this way erases that set from
+// the dump, which reads as "the host never saw print" rather than "the log
+// dropped it". Unwrap to whatever the trampoline forwards to, so the
+// environment function is logged under its own name.
+//
+// A wrapped LUA function still returns nullptr and stays excluded: its body
+// runs bytecode, so the calls it makes are already logged at their own sites,
+// and logging the wrapper too would double-count them.
+[[nodiscard]] Closure* unwrapForwardedClosure(Closure* closure) noexcept
+{
+    // Bounded: newcclosure(newcclosure(f)) is legal, and a cycle must not hang.
+    for (int depth = 0; depth < 8; ++depth)
+    {
+        if (!closure || !closure->isC)
+            return nullptr;
+        if (!roblox::executorIsForwardedClosure(
+                reinterpret_cast<const void*>(closure->c.f)))
+            return closure;
+        if (closure->nupvalues < 1 || !ttisfunction(&closure->c.upvals[0]))
+            return nullptr;
+        closure = clvalue(&closure->c.upvals[0]);
+    }
+    return nullptr;
+}
+
+// *** "AM I INSIDE A CALLBACK" IS THE WRONG QUESTION. ***
+//
+// Every exclusion in this file used to ask debuggerInCallback() alone. That
+// only covers code running while an xdebug callback is firing -- and the most
+// common way the debugger runs code is NOT that. A hook it installs
+// (`xdebug.hookfunc(string.rep, ...)`) executes during GUEST execution, so
+// debuggerInCallback() is false throughout, and every host call the hook body
+// made was logged as if the program under inspection had made it. A one-line
+// hook produced seven entries attributed to the guest, and the call totals
+// counted them.
+//
+// The executor's file routines hit this exact bug first and already ask the
+// right question -- see useRealFiles() in ExecutorEnvironment.cpp, whose
+// comment says "What matters is whose code is calling, not where the
+// interpreter happens to be." This file never got the same fix.
+//
+// So: the debugger is acting if a callback is firing OR the nearest Lua caller
+// is the debugger's own environment.
+[[nodiscard]] inline bool debuggerIsActing(lua_State* state) noexcept
+{
+    return roblox::debuggerInCallback() || roblox::debuggerEnvIsCalling(state);
+}
+} // namespace
 
 void VmCapture::snapshotEnvironment(lua_State* state)
 {
@@ -1839,7 +2243,7 @@ const TString* constantString(const Proto* proto, int index)
 
 void VmCapture::onEnvStep(lua_State* state)
 {
-    if (!wantsAnyEnvLog() || !state || roblox::debuggerInCallback())
+    if (!wantsAnyEnvLog() || !state || debuggerIsActing(state))
         return;
     // Note: no early return on the limit here. Results of calls already logged
     // still have to be picked up, or the last entry never gets its return value.
@@ -1894,7 +2298,7 @@ void VmCapture::onEnvStep(lua_State* state)
                 {
                     if (index > 0)
                         pending.text += ", ";
-                    appendEnvValue(pending.text, base + index);
+                    appendEnvValue(pending.text, state, base + index);
                 }
             }
         }
@@ -1997,7 +2401,7 @@ void VmCapture::onEnvStep(lua_State* state)
                             break;
                         if (index > 0)
                             line += ", ";
-                        appendEnvValue(line, slot);
+                        appendEnvValue(line, state, slot);
                     }
                 }
             }
@@ -2309,12 +2713,12 @@ void VmCapture::onEnvStep(lua_State* state)
                             return;
                         if (!impl_->fastcallArgs.empty())
                             impl_->fastcallArgs += ", ";
-                        appendEnvValue(impl_->fastcallArgs, slot);
+                        appendEnvValue(impl_->fastcallArgs, state, slot);
                     };
                     const auto addConstant = [&](int index) {
                         if (!impl_->fastcallArgs.empty())
                             impl_->fastcallArgs += ", ";
-                        appendEnvValue(impl_->fastcallArgs, &proto->k[index]);
+                        appendEnvValue(impl_->fastcallArgs, state, &proto->k[index]);
                     };
                     switch (opcode)
                     {
@@ -2347,7 +2751,7 @@ void VmCapture::onEnvStep(lua_State* state)
                                 break;
                             if (index > 0)
                                 impl_->fastcallArgs += ", ";
-                            appendEnvValue(impl_->fastcallArgs, slot);
+                            appendEnvValue(impl_->fastcallArgs, state, slot);
                         }
                         break;
                     }
@@ -2444,14 +2848,14 @@ void VmCapture::onEnvStep(lua_State* state)
         line += "  ";
         line += name;
         line += "(";
-        appendEnvValue(line, object);
+        appendEnvValue(line, state, object);
         for (int index = 0; index < extraArguments; ++index)
         {
             const StkId slot = ci->base + calleeRegister + 2 + index;
             if (slot >= ci->top || slot >= state->top)
                 break;
             line += ", ";
-            appendEnvValue(line, slot);
+            appendEnvValue(line, state, slot);
         }
         line += ")  [namecall]";
 
@@ -2512,7 +2916,12 @@ void VmCapture::onEnvStep(lua_State* state)
     // callee cannot be one, and reading `c.f` to ask would be the union bug.
     if (!calleeIsLua
         && roblox::executorIsForwardedClosure(reinterpret_cast<const void*>(target->c.f)))
-        return;
+    {
+        Closure* forwarded = unwrapForwardedClosure(target);
+        if (!forwarded)
+            return;
+        target = forwarded;
+    }
 
     // Naming, best effort. Never a filter: an unnamed call is still a call, and
     // reporting it as "?" beats not reporting it.
@@ -2569,7 +2978,7 @@ void VmCapture::onEnvStep(lua_State* state)
             break;
         if (index > 0)
             line += ", ";
-        appendEnvValue(line, slot);
+        appendEnvValue(line, state, slot);
     }
     line += ")";
 
@@ -2639,7 +3048,12 @@ void VmCapture::onEnvStep(lua_State* state)
         if (!inner->isC)
             break;    // a Lua callee runs bytecode, so its own calls are visible
         if (roblox::executorIsForwardedClosure(reinterpret_cast<const void*>(inner->c.f)))
-            break;
+        {
+            Closure* forwarded = unwrapForwardedClosure(inner);
+            if (!forwarded)
+                break;
+            inner = forwarded;
+        }
         if (config_.envLogMax > 0 && impl_->envEntries >= config_.envLogMax)
             break;
 
@@ -2662,7 +3076,7 @@ void VmCapture::onEnvStep(lua_State* state)
                 break;
             if (index > 0)
                 text += ", ";
-            appendEnvValue(text, argument);
+            appendEnvValue(text, state, argument);
         }
         text += ")";
         // The result is genuinely not observable from here -- it is consumed by
@@ -2790,9 +3204,37 @@ const char* luauBuiltinName(int id)
 }
 
 
+namespace
+{
+// *** THE DEBUGGER'S ENVIRONMENT IS NOT THE GUEST'S. ***
+//
+// `--envdump` answers "what does this program do to its host". `xdebug` is a
+// SEPARATE environment the debugger installs beside the guest's; its functions
+// and globals belong to the tooling, not to the program under test, so tracing
+// them tells you about the instrument rather than the subject.
+//
+// The call path already excluded it -- xdebug is skipped when the environment
+// function set is walked -- but the GLOBAL READ and TABLE ACCESS paths did not,
+// so a guest that so much as mentioned `xdebug` produced entries for a table it
+// was never being measured against. One predicate, consulted by every path, so
+// the exclusion cannot be right in one place and wrong in another.
+//
+// Note this hides the NAME from the log, not from the guest: xdebug stays
+// visible and callable exactly as before. Concealing the table itself is
+// xdebug.hookfunc's job, and a different one.
+[[nodiscard]] bool isDebuggerEnvironmentName(const char* name, std::size_t len) noexcept
+{
+    static constexpr std::string_view kDebuggerGlobal = "xdebug";
+    return name && len == kDebuggerGlobal.size()
+        && std::memcmp(name, kDebuggerGlobal.data(), len) == 0;
+}
+} // namespace
+
 void VmCapture::noteEnvironmentGlobalRead(lua_State* state, const char* name, std::size_t len)
 {
     if (!wantsEnvGlobalLog() || !name || len == 0)
+        return;
+    if (isDebuggerEnvironmentName(name, len))
         return;
     const int base = lua_gettop(state);
     lua_getfield(state, LUA_GLOBALSINDEX, name);
@@ -2811,7 +3253,9 @@ void VmCapture::noteEnvironmentGlobalRead(lua_State* state, const char* name, st
 // is reported by noteEnvironmentGlobalMiss, which says so in its own words.
 void VmCapture::noteEnvironmentGlobalHit(lua_State* state, const char* name, std::size_t len)
 {
-    if (!config_.envLogAllGlobals || roblox::debuggerInCallback())
+    if (!config_.envLogAllGlobals || debuggerIsActing(state))
+        return;
+    if (isDebuggerEnvironmentName(name, len))
         return;
     if (config_.envLogMax > 0 && impl_->envEntries >= config_.envLogMax)
         return;
@@ -2946,7 +3390,7 @@ void VmCapture::noteEnvironmentWrite(lua_State* state, const std::string& site,
                                      const std::string& target,
                                      const void* identity)
 {
-    if (!wantsAnyEnvLog() || roblox::debuggerInCallback())
+    if (!wantsAnyEnvLog() || debuggerIsActing(state))
         return;
     if (!impl_->envLogToFile || !impl_->envOut.is_open())
         return;
@@ -2993,7 +3437,9 @@ void VmCapture::noteEnvironmentImportRead(lua_State* state, const char* owner, s
 
 void VmCapture::noteEnvironmentGlobalMiss(lua_State* state, const char* name, std::size_t len)
 {
-    if (!wantsEnvGlobalLog() || !name || len == 0 || roblox::debuggerInCallback())
+    if (!wantsEnvGlobalLog() || !name || len == 0 || debuggerIsActing(state))
+        return;
+    if (isDebuggerEnvironmentName(name, len))
         return;
     if (config_.envLogMax > 0 && impl_->envEntries >= config_.envLogMax)
         return;
@@ -3082,7 +3528,10 @@ void VmCapture::noteEnvironmentTableAccess(lua_State* state, const char* owner,
                                            const char* key, std::size_t len,
                                            const void* identity)
 {
-    if (!wantsEnvTableLog() || !key || len == 0 || roblox::debuggerInCallback())
+    if (!wantsEnvTableLog() || !key || len == 0 || debuggerIsActing(state))
+        return;
+    // Reads of xdebug.<anything> are the debugger surface, not the guest's.
+    if (owner && isDebuggerEnvironmentName(owner, std::strlen(owner)))
         return;
     if (config_.envLogMax > 0 && impl_->envEntries >= config_.envLogMax)
         return;
@@ -3140,7 +3589,7 @@ void VmCapture::noteEnvironmentTableAccess(lua_State* state, const char* owner,
 void VmCapture::noteEnvironmentError(lua_State* state, const char* message)
 {
     if (!config_.envLogErrors || !wantsAnyEnvLog() || !impl_->envOut.is_open() || !message ||
-        roblox::debuggerInCallback())
+        debuggerIsActing(state))
         return;
 
     // The same error can also reach onProtectedError when the raise happened to
@@ -3164,7 +3613,8 @@ void VmCapture::noteEnvironmentError(lua_State* state, const char* message)
     if (!sited)
         line += "?";
     line += "  :  ";
-    line += shortenPaths(message);
+    line += envCanonicaliser().enabled ? canonicaliseLineNumbers(shortenPaths(message))
+                                       : shortenPaths(message);
     // The operands come after the message so the first line still reads as one
     // grep-able summary; the detail is indented under it.
     appendEnvErrorOperands(line, state, true);
@@ -3191,7 +3641,8 @@ void VmCapture::writeEnvSummary(bool ok, std::string_view runError)
     {
         std::string line = "!  RUN ENDED WITH AN ERROR  :  ";
         line += runError.empty() ? std::string("<no message>")
-                                 : shortenPaths(runError);
+            : (envCanonicaliser().enabled ? canonicaliseLineNumbers(shortenPaths(runError))
+                                          : shortenPaths(runError));
         line.push_back('\n');
         if (impl_->envLogToFile)
         impl_->envOut.write(line.data(), static_cast<std::streamsize>(line.size()));
@@ -3470,7 +3921,10 @@ void VmCapture::onProtectedError(lua_State* state)
         {
             std::size_t size = 0;
             const char* data = lua_tolstring(state, -1, &size);
-            line += shortenPaths(std::string_view(data, size > 400 ? 400 : size));
+            std::string text = shortenPaths(std::string_view(data, size > 400 ? 400 : size));
+            if (envCanonicaliser().enabled)
+                text = canonicaliseLineNumbers(std::move(text));
+            line += text;
         }
         else
         {
@@ -3732,6 +4186,8 @@ struct HeapWalk
     std::uint64_t bufferBytes = 0;
     std::uint64_t bufferLimit = 0;   // 0 = unlimited
     std::uint64_t clipped = 0;
+    // objects the walk could not read; see heapVisitor
+    std::uint64_t faulted = 0;
     std::string line;
 };
 
@@ -3779,9 +4235,49 @@ void appendTValue(std::string& out, const TValue* v)
     }
 }
 
+// *** ONE UNREADABLE OBJECT MUST NOT COST THE WHOLE DUMP. ***
+//
+// A guest stopped by a deadline can leave a table in a state this walk cannot
+// safely read. Reported from the field with a deterministic repro
+// (147/luraph-14.7-4.lua): the walk reaches the same object every time and
+// faults, at any --run-seconds, and the process dies with SIGSEGV -- losing not
+// just that object but the 118 records already found, because the stream was
+// never flushed.
+//
+// The object always has the same shape: an empty array part and lsizenode 17,
+// i.e. a 131,072-node hash part, sitting immediately after a 131,072-element
+// array table. That is what a table being GROWN looks like, which points at the
+// deadline unwinding out of the middle of luaH_resize and leaving lsizenode and
+// node disagreeing -- but *** THAT IS A HYPOTHESIS, NOT A ROOT CAUSE. *** It
+// has not been proved, and this guard does not depend on it being right: if the
+// node array cannot be read, no bound computed from the table's own fields can
+// be trusted either.
+//
+// So the walk keeps whatever it can read and says what it could not, which is
+// strictly better than the alternative on offer -- and every record is flushed
+// as it is produced, so a fault can never discard work already done.
+bool heapVisitorBody(HeapWalk* walk, GCObject* gco);
+
 bool heapVisitor(void* context, lua_Page*, GCObject* gco)
 {
     HeapWalk* walk = static_cast<HeapWalk*>(context);
+#if defined(_MSC_VER)
+    __try
+    {
+        return heapVisitorBody(walk, gco);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ++walk->faulted;
+        return false;
+    }
+#else
+    return heapVisitorBody(walk, gco);
+#endif
+}
+
+bool heapVisitorBody(HeapWalk* walk, GCObject* gco)
+{
 
     // BUFFERS ARE DUMPED DIRECTLY, not only where a table happens to reach them.
     //
@@ -3835,6 +4331,7 @@ bool heapVisitor(void* context, lua_Page*, GCObject* gco)
         }
         line += "\"}\n";
         walk->out->write(line.data(), static_cast<std::streamsize>(line.size()));
+        walk->out->flush();
         ++walk->buffers;
         walk->bufferBytes += static_cast<std::uint64_t>(b->len);
         return false;
@@ -3889,6 +4386,7 @@ bool heapVisitor(void* context, lua_Page*, GCObject* gco)
         return false;
 
     walk->out->write(line.data(), static_cast<std::streamsize>(line.size()));
+    walk->out->flush();
     ++walk->tables;
     return false;
 }
@@ -3920,6 +4418,20 @@ void VmCapture::dumpHeap(lua_State* state)
     if (walk.clipped != 0)
         note += " (" + std::to_string(walk.clipped)
              + " clipped by --capture-buffer-limit)";
+    // A short dump must never look like a complete one. The diagnostics list
+    // only reaches an optional status file, so this also goes to stderr: a
+    // heap.jsonl that is quietly missing objects is worse than one that says
+    // so, and the caller has no other way to tell.
+    if (walk.faulted != 0)
+    {
+        note += " -- " + std::to_string(walk.faulted)
+             + " object(s) could not be read and were SKIPPED; heap.jsonl is"
+               " incomplete";
+        std::fprintf(stderr,
+                     "capture: %llu heap object(s) could not be read and were"
+                     " skipped; heap.jsonl is INCOMPLETE\n",
+                     static_cast<unsigned long long>(walk.faulted));
+    }
     diagnostics_.push_back(note);
 }
 
@@ -4764,11 +5276,19 @@ void VmCapture::writeTrace()
 void VmCapture::finish(lua_State* state, bool ok, std::string_view error)
 {
     writeEnvSummary(ok, error);
+    // *** THE BRACES WERE MISSING. *** sweepBuffers and reportBufferSweeps read
+    // as part of the `config_.strings && state` branch and are not -- they ran
+    // unconditionally, including with a NULL state, which is reachable now that
+    // the scheduler exits close the capture. The buffer sweep is wanted whenever
+    // buffers are being captured, not when strings are.
     if (config_.strings && state)
         sweepStrings(state);
+    if (state)
+    {
         // one last sweep, so a buffer alive at the end is in buffers.jsonl too
         sweepBuffers(state);
         reportBufferSweeps();
+    }
     if (config_.heap && state)
         dumpHeap(state);
 

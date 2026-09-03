@@ -177,9 +177,15 @@ local hl = Instance.new("Highlight")
 print("hl-depthmode " .. tostring(hl.DepthMode == Enum.HighlightDepthMode.AlwaysOnTop))
 print("hl-fill " .. tostring(hl.FillColor == Color3.new(1, 0, 0) and hl.FillTransparency == 0.5))
 print("hl-outline " .. tostring(hl.OutlineColor == Color3.new(1, 1, 1) and hl.OutlineTransparency == 0))
--- Color/SurfaceColor are BrickColor and must stay ABSENT: this model has no
--- BrickColor, and a substitute would be fiction the caller cannot detect.
-print("sbox-brickcolor-absent " .. tostring(not pcall(function() return sb.Color end)))
+-- *** Color AND SurfaceColor ARE PRESENT NOW. *** They were held absent on the
+-- grounds that "this model has no BrickColor, and a substitute would be fiction
+-- the caller cannot detect". The first half was true and the conclusion was
+-- not: BasePart.BrickColor has the same problem and is served as a COMPUTED
+-- view from the environment layer, so these are too -- and the values are
+-- CAPTURED, not substituted. A client answers Bright blue for both.
+-- Measured 2026-08-31 (probe BULKPROP1).
+print("sbox-color " .. tostring(sb.Color.Name == "Bright blue"
+    and sb.SurfaceColor.Name == "Bright blue"))
 
 -- Workspace physics/streaming defaults, captured from a real client
 -- (studio-harness/WORKSPACE1.txt). A sample stopped on workspace.Gravity.
@@ -253,9 +259,19 @@ print("pl-localeid " .. tostring(pl.LocaleId == ""))
 print("pl-team-nil " .. tostring(pl.Team == nil))
 -- tracks this host's own identity rather than a captured account
 print("pl-appearanceid " .. tostring(pl.CharacterAppearanceId == pl.UserId))
--- TeamColor is a BrickColor and User is an unmodelled datatype carrying a
--- per-account token: both stay absent rather than faked.
-print("pl-teamcolor-absent " .. tostring(not pcall(function() return pl.TeamColor end)))
+-- *** TeamColor IS PRESENT NOW. *** It was absent because the model has no
+-- BrickColor type -- true, but BasePart.BrickColor has the same problem and is
+-- served as a COMPUTED view from the environment layer instead. Player does the
+-- same. Measured 2026-08-31 (probe PLAYER9): a real client's LocalPlayer with
+-- no Team answers White, number 1.
+--
+-- It is looked up BY NAME, not by nearest colour: nearest(1,1,1) answers
+-- "Institutional white", which shares the palette entry's colour with plain
+-- "White" and wins the match. A colour lookup cannot separate two entries that
+-- are the same colour.
+print("pl-teamcolor " .. tostring(pl.TeamColor.Name == "White" and pl.TeamColor.Number == 1))
+-- User STILL stays absent: it is an unmodelled datatype AND carries a
+-- per-account token, which is exactly what must not be invented.
 print("pl-user-absent " .. tostring(not pcall(function() return pl.User end)))
 
 -- ENVIRONMENT DIGEST SURFACE. A v14.8 sample derives a key from these, so a

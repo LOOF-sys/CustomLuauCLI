@@ -24,6 +24,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+// Real Zstd. Already a dependency of this project -- the raw HTTP transport
+// decodes zstd content-encoding with it -- so EncodingService can use the same
+// codec the real client does instead of a stand-in container.
+#include <zstd.h>
 #include <deque>
 #include <filesystem>
 #include <cerrno>
@@ -53,6 +58,7 @@ constexpr const char* kValueMeta = "CustomLuau.Roblox.Value";
 constexpr const char* kEnumTypeCacheKey = "CustomLuau.Roblox.EnumTypes";
 constexpr const char* kSignalMeta = "CustomLuau.Roblox.Signal";
 constexpr const char* kRandomMeta = "CustomLuau.Roblox.Random";
+constexpr const char* kInstanceHandleMeta = "CustomLuau.Roblox.InstanceHandle";
 constexpr const char* kSecretMeta = "CustomLuau.Roblox.Secret";
 constexpr const char* kConnectionMeta = "CustomLuau.Roblox.Connection";
 
@@ -84,9 +90,70 @@ template<typename... Args>
     lua_error(state);
 }
 
+// *** ROBLOX CHECKS THE MEMBER KEY ITSELF, SO THERE IS NO "to '__index'" IN THE
+// MESSAGE. *** Measured 2026-08-30 (probe RAWIDX1) across 18 types -- 15
+// datatypes, Instance, Enum and EnumItem -- every one of which answers
+//
+//     invalid argument #2 (string expected, got table)
+//
+// where luaL_checkstring produces "invalid argument #2 to '__index' (string
+// expected, got table)". The trailing metamethod name is a Luau artifact: it
+// comes from the debug name of the running C function, and it advertises that
+// the member lookup is a Lua metamethod at all. A client's datatypes are
+// userdata bound in C++ and never name __index or __newindex.
+//
+// A NUMBER key splits the types in two, and the split is exactly the quoted /
+// bare split of the missing-member message (15/15 in the same capture):
+//
+//   bare   -- Vector3, Vector2, CFrame, Color3, UDim2, Ray, Region3
+//             REFUSE a number: "invalid argument #2 (string expected, got number)"
+//   quoted -- UDim, Rect, NumberRange, TweenInfo, PhysicalProperties,
+//             NumberSequence, ColorSequence, BrickColor
+//             COERCE it and report the miss: "'1' is not a valid member of UDim"
+//
+// so callers pass usesQuotedMemberError(typeName) as coerceNumber rather than
+// keeping a second list that could drift from the first. Instance, Enum and
+// EnumItem coerce too, but with their own message shapes, and pass true.
+[[nodiscard]] inline std::string checkMemberKey(lua_State* state, int index, bool coerceNumber)
+{
+    const int type = lua_type(state, index);
+    // luaL_checkstring coerces a number to a string in place, which is what the
+    // coercing family wants and is how every one of these read before.
+    if (type == LUA_TSTRING || (coerceNumber && type == LUA_TNUMBER))
+        return luaL_checkstring(state, index);
+    raiseBareLuaError(state, "invalid argument #" + std::to_string(index)
+        + " (string expected, got " + luaL_typename(state, index) + ")");
+}
+
 [[noreturn]] int raiseLuaTypeError(lua_State* state, int argument, const char* expectedType)
 {
     luaL_typeerror(state, argument, expectedType);
+}
+
+// *** A MISSING INSTANCE-METHOD ARGUMENT HAS ITS OWN WORDING. *** A client does
+// not use Luau's "missing argument #2 to 'X' (string expected)" for these: it
+// counts the argument WITHOUT self and carries no position prefix. Measured
+// across seven methods 2026-08-30 (probe ARGMISS1):
+//
+//     part:FindFirstChild()          Argument 1 missing or nil
+//     part:WaitForChild()            Argument 1 missing or nil
+//     part:IsA()                     Argument 1 missing or nil
+//     part:FindFirstChildOfClass()   Argument 1 missing or nil
+//     game:GetService()              Argument 1 missing or nil
+//     part:GetAttribute()            Argument 1 missing or nil
+//     part:SetAttribute()            Argument 1 missing or nil
+//
+// IsA and GetService already answered this way here; the rest used the Luau
+// form, so the host was inconsistent with itself as well as with a client.
+//
+// Instance.new() is deliberately NOT one of these -- it is a static rather than
+// an instance method and keeps Luau's wording, which a client also does.
+std::string checkMethodString(lua_State* state, int index)
+{
+    if (lua_isnoneornil(state, index))
+        raiseBareLuaError(state,
+            "Argument " + std::to_string(index - 1) + " missing or nil");
+    return luaL_checkstring(state, index);
 }
 
 // Roblox reports these argument errors without the "to '<function>'" clause
@@ -98,6 +165,45 @@ template<typename... Args>
 {
     raiseLuaError(state, "invalid argument #%d (%s expected, got %s)",
         argument, expectedType, luaL_typename(state, argument));
+}
+
+// The ABSENT case of the same convention. Roblox keeps luaL's two sentences --
+// "missing" when the argument is not there at all, "invalid" when it is there
+// and wrong -- but drops the "to '<function>'" clause from both. Measured
+// 2026-08-30 (probe RNDARG1) on Random's methods:
+//
+//     r:NextInteger()        missing argument #2 (number expected)
+//     r:NextInteger(1)       missing argument #3 (number expected)
+//     r:NextInteger("a","b") invalid argument #2 (number expected, got string)
+//     r:NextNumber(1, "x")   invalid argument #3 (number expected, got string)
+//
+// The CONSTRUCTOR is the exception and does name itself -- Random.new("x") is
+// "invalid argument #1 to 'new' (number expected, got string)", which this host
+// already matched -- so the clause is dropped per member, not per type.
+[[noreturn]] void raiseMissingArgument(lua_State* state, int argument, const char* expectedType)
+{
+    raiseLuaError(state, "missing argument #%d (%s expected)", argument, expectedType);
+}
+
+// luaL_checknumber/luaL_checkinteger with Roblox's wording. lua_isnumber still
+// accepts a numeric string, as luaL_checknumber does, so this changes only the
+// message and not what is accepted.
+double checkNumberArgumentBare(lua_State* state, int index)
+{
+    if (lua_type(state, index) == LUA_TNONE)
+        raiseMissingArgument(state, index, "number");
+    if (!lua_isnumber(state, index))
+        raiseArgumentError(state, index, "number");
+    return lua_tonumber(state, index);
+}
+
+lua_Integer checkIntegerArgumentBare(lua_State* state, int index)
+{
+    if (lua_type(state, index) == LUA_TNONE)
+        raiseMissingArgument(state, index, "number");
+    if (!lua_isnumber(state, index))
+        raiseArgumentError(state, index, "number");
+    return static_cast<lua_Integer>(lua_tointeger(state, index));
 }
 
 // FromName/FromValue argument errors carry BOTH a position prefix and the
@@ -233,6 +339,138 @@ struct RandomBox
 {
     void* owner = nullptr;
     Pcg32 engine;
+};
+
+// *** InstanceHandle: A GLOBAL THIS HOST DID NOT HAVE AT ALL. *** An anti-tamper
+// sample reads it, and an absent global made the call "attempt to index nil with
+// 'new'" instead of the sentence a client gives. Captured 2026-08-30 (probe
+// IHANDLE1) against a real client:
+//
+//     typeof(h)                       InstanceHandle
+//     tostring(h)                     the wrapped instance's NAME
+//     h:Get()                         the instance itself (rawequal to it)
+//     h == part                       false  -- a handle is not its instance
+//     h == InstanceHandle.new(part)   TRUE   -- two handles on one instance
+//                                            compare equal, so __eq is by the
+//                                            wrapped instance, not by identity
+//     h.NoSuchMember                  NoSuchMember is not a valid member of
+//                                     InstanceHandle       (unquoted)
+//     h.Get = 1                       Get is not a valid member of InstanceHandle
+//                                     -- a WRITE to a member that READS fine is
+//                                     refused as "not a valid member"
+//     InstanceHandle.new(part, 2)     accepted, the extra argument ignored
+//     h:Get() after part:Destroy()    still the instance, so the handle keeps
+//                                     it alive rather than holding a weak ref
+//
+// The two constructor refusals use DIFFERENT VERBS, which is the detail a guess
+// gets wrong: "requires" when the argument is absent, "expects" when it is the
+// wrong type.
+// *** THE FONT FAMILY FOR EVERY Enum.Font ITEM, CAPTURED. *** 52 entries,
+// measured 2026-08-30 (Studio harness, probe FONT1) by walking
+// Enum.Font:GetEnumItems() through Font.fromEnum on a real client.
+//
+// The paths CANNOT be derived from the enum names, which is the whole reason
+// this is a table rather than a rule:
+//
+//     Gotham         -> GothamSSm.json        (not Gotham.json)
+//     SourceSans     -> SourceSansPro.json    (not SourceSans.json)
+//     Legacy         -> LegacyArial.json
+//     Bodoni         -> AccanthisADFStd.json  (nothing like the name)
+//     Garamond       -> Guru.json             (nothing like the name)
+//     Cartoon        -> ComicNeueAngular.json
+//     Arcade         -> PressStart2P.json
+//     Antique        -> RomanAntique.json
+//     SciFi          -> Zekton.json
+//
+// ...and several items SHARE a family, differing only in weight: the four
+// Gotham entries are one family at Regular/Medium/Bold/Heavy, and ArialBold is
+// Arial at Bold. Enum.Font.Unknown is deliberately absent -- a client refuses
+// it, and that refusal is handled at the call site.
+struct FontFamilyRow
+{
+    std::string_view item;
+    std::string_view family;
+    std::string_view weight;
+    std::string_view style;
+};
+constexpr FontFamilyRow kFontFamilies[] = {
+    {"Legacy", "rbxasset://fonts/families/LegacyArial.json", "Regular", "Normal"},
+    {"Arial", "rbxasset://fonts/families/Arial.json", "Regular", "Normal"},
+    {"ArialBold", "rbxasset://fonts/families/Arial.json", "Bold", "Normal"},
+    {"SourceSans", "rbxasset://fonts/families/SourceSansPro.json", "Regular", "Normal"},
+    {"SourceSansBold", "rbxasset://fonts/families/SourceSansPro.json", "Bold", "Normal"},
+    {"SourceSansLight", "rbxasset://fonts/families/SourceSansPro.json", "Light", "Normal"},
+    {"SourceSansItalic", "rbxasset://fonts/families/SourceSansPro.json", "Regular", "Italic"},
+    {"Bodoni", "rbxasset://fonts/families/AccanthisADFStd.json", "Regular", "Normal"},
+    {"Garamond", "rbxasset://fonts/families/Guru.json", "Regular", "Normal"},
+    {"Cartoon", "rbxasset://fonts/families/ComicNeueAngular.json", "Regular", "Normal"},
+    {"Code", "rbxasset://fonts/families/Inconsolata.json", "Regular", "Normal"},
+    {"Highway", "rbxasset://fonts/families/HighwayGothic.json", "Regular", "Normal"},
+    {"SciFi", "rbxasset://fonts/families/Zekton.json", "Regular", "Normal"},
+    {"Arcade", "rbxasset://fonts/families/PressStart2P.json", "Regular", "Normal"},
+    {"Fantasy", "rbxasset://fonts/families/Balthazar.json", "Regular", "Normal"},
+    {"Antique", "rbxasset://fonts/families/RomanAntique.json", "Regular", "Normal"},
+    {"SourceSansSemibold", "rbxasset://fonts/families/SourceSansPro.json", "SemiBold", "Normal"},
+    {"Gotham", "rbxasset://fonts/families/GothamSSm.json", "Regular", "Normal"},
+    {"GothamMedium", "rbxasset://fonts/families/GothamSSm.json", "Medium", "Normal"},
+    {"GothamBold", "rbxasset://fonts/families/GothamSSm.json", "Bold", "Normal"},
+    {"GothamBlack", "rbxasset://fonts/families/GothamSSm.json", "Heavy", "Normal"},
+    {"AmaticSC", "rbxasset://fonts/families/AmaticSC.json", "Regular", "Normal"},
+    {"Bangers", "rbxasset://fonts/families/Bangers.json", "Regular", "Normal"},
+    {"Creepster", "rbxasset://fonts/families/Creepster.json", "Regular", "Normal"},
+    {"DenkOne", "rbxasset://fonts/families/DenkOne.json", "Regular", "Normal"},
+    {"Fondamento", "rbxasset://fonts/families/Fondamento.json", "Regular", "Normal"},
+    {"FredokaOne", "rbxasset://fonts/families/FredokaOne.json", "Regular", "Normal"},
+    {"GrenzeGotisch", "rbxasset://fonts/families/GrenzeGotisch.json", "Regular", "Normal"},
+    {"IndieFlower", "rbxasset://fonts/families/IndieFlower.json", "Regular", "Normal"},
+    {"JosefinSans", "rbxasset://fonts/families/JosefinSans.json", "Regular", "Normal"},
+    {"Jura", "rbxasset://fonts/families/Jura.json", "Regular", "Normal"},
+    {"Kalam", "rbxasset://fonts/families/Kalam.json", "Regular", "Normal"},
+    {"LuckiestGuy", "rbxasset://fonts/families/LuckiestGuy.json", "Regular", "Normal"},
+    {"Merriweather", "rbxasset://fonts/families/Merriweather.json", "Regular", "Normal"},
+    {"Michroma", "rbxasset://fonts/families/Michroma.json", "Regular", "Normal"},
+    {"Nunito", "rbxasset://fonts/families/Nunito.json", "Regular", "Normal"},
+    {"Oswald", "rbxasset://fonts/families/Oswald.json", "Regular", "Normal"},
+    {"PatrickHand", "rbxasset://fonts/families/PatrickHand.json", "Regular", "Normal"},
+    {"PermanentMarker", "rbxasset://fonts/families/PermanentMarker.json", "Regular", "Normal"},
+    {"Roboto", "rbxasset://fonts/families/Roboto.json", "Regular", "Normal"},
+    {"RobotoCondensed", "rbxasset://fonts/families/RobotoCondensed.json", "Regular", "Normal"},
+    {"RobotoMono", "rbxasset://fonts/families/RobotoMono.json", "Regular", "Normal"},
+    {"Sarpanch", "rbxasset://fonts/families/Sarpanch.json", "Regular", "Normal"},
+    {"SpecialElite", "rbxasset://fonts/families/SpecialElite.json", "Regular", "Normal"},
+    {"TitilliumWeb", "rbxasset://fonts/families/TitilliumWeb.json", "Regular", "Normal"},
+    {"Ubuntu", "rbxasset://fonts/families/Ubuntu.json", "Regular", "Normal"},
+    {"BuilderSans", "rbxasset://fonts/families/BuilderSans.json", "Regular", "Normal"},
+    {"BuilderSansMedium", "rbxasset://fonts/families/BuilderSans.json", "Medium", "Normal"},
+    {"BuilderSansBold", "rbxasset://fonts/families/BuilderSans.json", "Bold", "Normal"},
+    {"BuilderSansExtraBold", "rbxasset://fonts/families/BuilderSans.json", "ExtraBold", "Normal"},
+    {"Arimo", "rbxasset://fonts/families/Arimo.json", "Regular", "Normal"},
+    {"ArimoBold", "rbxasset://fonts/families/Arimo.json", "Bold", "Normal"},
+};
+
+// *** Font.Bold IS DERIVED FROM Weight, NOT STORED. *** Measured (FONT2):
+// SemiBold, Bold, ExtraBold and Heavy all read Bold=true, while Regular and
+// Medium read false -- so the threshold is SemiBold (600), not Bold (700),
+// which is the value a guess would have picked. Writing Bold moves Weight
+// instead: true gives Bold (700), false gives Regular (400).
+[[nodiscard]] inline std::int64_t fontWeightValue(std::string_view name) noexcept
+{
+    if (const auto* list = customluau::robloxenums::members("FontWeight"))
+        for (const auto& member : *list)
+            if (member.name == name)
+                return member.value;
+    return 400;
+}
+
+[[nodiscard]] inline bool fontWeightIsBold(std::int64_t weight) noexcept
+{
+    return weight >= 600;
+}
+
+struct InstanceHandleBox
+{
+    void* owner = nullptr;
+    std::shared_ptr<Instance> value;
 };
 
 // Datatypes that are plain records: a fixed set of named fields with no
@@ -383,6 +621,36 @@ T* testBox(lua_State* state, int index, const char* name)
 }
 
 
+// The capability names a client prints, in the order it prints them. Captured
+// from SecurityCapabilities.fromCurrent() at real LocalScript security level
+// (studio-harness SECCAP1, 2026-08-30); the identical 592-byte string came back
+// at plugin level, so the list is not context-dependent in the place tested.
+//
+// Used for two things: the ORDER of a tostring, and the contents of
+// fromCurrent(). Both are measured values, not a policy this host invented.
+inline constexpr std::array<std::string_view, 42> kSecurityCapabilityOrder = {{
+    "RunClientScript", "RunServerScript", "AccessOutsideWrite", "Unassigned",
+    "LoadUnownedAsset", "LoadString", "ScriptGlobals", "CreateInstances",
+    "Basic", "Audio", "DataStore", "Network", "Physics", "UI", "CSG", "Chat",
+    "Animation", "AvatarAppearance", "Input", "Environment", "RemoteEvent",
+    "LegacySound", "Players", "CapabilityControl", "AssetRead",
+    "AssetManagement", "DynamicGeneration", "PlatformAvatarEditing",
+    "AssetCreateUpdate", "Capture", "SensitiveInput", "Monetization",
+    "LoadOwnedAsset", "Social", "ServerCommunication", "Logging",
+    "PromptExternalPurchase", "Groups", "Teleport", "Consequences", "Material",
+    "AvatarBehavior",
+}};
+
+// Where a capability sorts. Names outside the measured list sort after all of
+// it, keeping their relative enum order; that case is unmeasured.
+[[nodiscard]] inline std::size_t securityCapabilityRank(std::string_view name)
+{
+    for (std::size_t index = 0; index < kSecurityCapabilityOrder.size(); ++index)
+        if (kSecurityCapabilityOrder[index] == name)
+            return index;
+    return kSecurityCapabilityOrder.size();
+}
+
 // The BrickColor palette, in a client's own order -- index 0 is 141 Earth green,
 // not 1 White. Both the ORDER and the COLOURS are measured: palette(0..127) was
 // dumped from a client with its Number, Name and rgb, and is reproduced here
@@ -526,11 +794,114 @@ inline constexpr std::array<BrickColorEntry, 128> kBrickColors = {{
     {1003, "Really black", 17, 17, 17},
 }};
 
+
+// *** THE OTHER 80 BRICKCOLOURS. *** The palette above is 128 entries in a
+// client's PALETTE ORDER, which BrickColor.palette(n) indexes directly -- so it
+// must not be reordered or extended. But a client resolves 208 BrickColor
+// NUMBERS, not 128, and the missing ones were not merely absent: because
+// brickColorByName falls back to the default when a name is not found,
+// BrickColor.new("Earth orange") silently answered "Medium stone grey".
+//
+// A silently WRONG colour is worse than a refusal -- nothing in the script goes
+// wrong, the colour is just quietly different. Found while seeding constraint
+// defaults, where SpringConstraint.Color came out Medium stone grey instead of
+// Lemon metalic and the table looked right.
+//
+// Captured 2026-08-31 (probe PALETTE1) by walking BrickColor.new(0..1050) on a
+// real client and keeping every number that resolved to itself. These are
+// looked up by name and number ONLY; palette(n) still sees just the 128.
+inline constexpr std::array<BrickColorEntry, 80> kBrickColorsExtra = {{
+    {2, "Grey", 161, 165, 162},
+    {3, "Light yellow", 249, 233, 153},
+    {6, "Light green (Mint)", 194, 218, 184},
+    {12, "Light orange brown", 203, 132, 66},
+    {22, "Med. reddish violet", 196, 112, 160},
+    {25, "Earth orange", 98, 71, 50},
+    {27, "Dark grey", 109, 110, 108},
+    {36, "Lig. Yellowich orange", 243, 207, 155},
+    {39, "Light bluish violet", 193, 202, 222},
+    {40, "Transparent", 236, 236, 236},
+    {41, "Tr. Red", 205, 84, 75},
+    {42, "Tr. Lg blue", 193, 223, 240},
+    {43, "Tr. Blue", 123, 182, 232},
+    {44, "Tr. Yellow", 247, 241, 141},
+    {47, "Tr. Flu. Reddish orange", 217, 133, 108},
+    {48, "Tr. Green", 132, 182, 141},
+    {49, "Tr. Flu. Green", 248, 241, 132},
+    {50, "Phosph. White", 236, 232, 222},
+    {100, "Light red", 238, 196, 182},
+    {103, "Light grey", 199, 193, 183},
+    {108, "Earth yellow", 104, 92, 67},
+    {110, "Bright bluish violet", 67, 84, 147},
+    {111, "Tr. Brown", 191, 183, 177},
+    {112, "Medium bluish violet", 104, 116, 172},
+    {113, "Tr. Medi. reddish violet", 229, 173, 200},
+    {115, "Med. yellowish green", 199, 210, 60},
+    {116, "Med. bluish green", 85, 165, 175},
+    {118, "Light bluish green", 183, 215, 213},
+    {120, "Lig. yellowish green", 217, 228, 167},
+    {121, "Med. yellowish orange", 231, 172, 88},
+    {123, "Br. reddish orange", 211, 111, 76},
+    {124, "Bright reddish violet", 146, 57, 120},
+    {126, "Tr. Bright bluish violet", 165, 165, 203},
+    {127, "Gold", 220, 188, 129},
+    {128, "Dark nougat", 174, 122, 89},
+    {131, "Silver", 156, 163, 168},
+    {134, "Neon green", 216, 221, 86},
+    {136, "Sand violet", 135, 124, 144},
+    {137, "Medium orange", 224, 152, 100},
+    {138, "Sand yellow", 149, 138, 115},
+    {140, "Earth blue", 32, 58, 86},
+    {143, "Tr. Flu. Blue", 207, 226, 247},
+    {145, "Sand blue metallic", 121, 136, 161},
+    {146, "Sand violet metallic", 149, 142, 163},
+    {147, "Sand yellow metallic", 147, 135, 103},
+    {148, "Dark grey metallic", 87, 88, 87},
+    {149, "Black metallic", 22, 29, 50},
+    {150, "Light grey metallic", 171, 173, 172},
+    {154, "Dark red", 123, 46, 47},
+    {157, "Tr. Flu. Yellow", 255, 246, 123},
+    {158, "Tr. Flu. Red", 225, 164, 194},
+    {168, "Gun metallic", 117, 108, 98},
+    {176, "Red flip/flop", 151, 105, 91},
+    {178, "Yellow flip/flop", 180, 132, 85},
+    {179, "Silver flip/flop", 137, 135, 136},
+    {180, "Curry", 215, 169, 75},
+    {190, "Fire Yellow", 249, 214, 46},
+    {191, "Flame yellowish orange", 232, 171, 45},
+    {193, "Flame reddish orange", 207, 96, 36},
+    {195, "Royal blue", 70, 103, 164},
+    {196, "Dark Royal blue", 35, 71, 139},
+    {198, "Bright reddish lilac", 142, 66, 133},
+    {200, "Lemon metalic", 130, 138, 93},
+    {209, "Dark Curry", 176, 142, 68},
+    {210, "Faded green", 112, 149, 120},
+    {211, "Turquoise", 121, 181, 181},
+    {212, "Light Royal blue", 159, 195, 233},
+    {213, "Medium Royal blue", 108, 129, 183},
+    {216, "Rust", 144, 76, 42},
+    {218, "Reddish lilac", 150, 112, 159},
+    {219, "Lilac", 107, 98, 155},
+    {220, "Light lilac", 167, 169, 206},
+    {221, "Bright purple", 205, 98, 152},
+    {222, "Light purple", 228, 173, 200},
+    {223, "Light pink", 220, 144, 149},
+    {224, "Light brick yellow", 240, 213, 160},
+    {225, "Warm yellowish orange", 235, 184, 127},
+    {232, "Dove blue", 125, 187, 221},
+    {268, "Medium lilac", 52, 43, 117},
+    {1017, "Deep orange", 255, 175, 0},
+}};
+
 constexpr int kDefaultBrickColor = 194; // Medium stone grey, palette index 123
 
 const BrickColorEntry& brickColorByNumber(int number)
 {
     for (const BrickColorEntry& entry : kBrickColors)
+        if (entry.number == number)
+            return entry;
+    // ...and the 80 a client resolves that are not in the palette-ordered 128.
+    for (const BrickColorEntry& entry : kBrickColorsExtra)
         if (entry.number == number)
             return entry;
     for (const BrickColorEntry& entry : kBrickColors)
@@ -542,6 +913,9 @@ const BrickColorEntry& brickColorByNumber(int number)
 const BrickColorEntry& brickColorByName(std::string_view name)
 {
     for (const BrickColorEntry& entry : kBrickColors)
+        if (name == entry.name)
+            return entry;
+    for (const BrickColorEntry& entry : kBrickColorsExtra)
         if (name == entry.name)
             return entry;
     return brickColorByNumber(kDefaultBrickColor);
@@ -566,6 +940,15 @@ const BrickColorEntry& brickColorNearest(double r, double g, double b)
     }
     return *best;
 }
+
+// Every datatype that gets its OWN value metatable. Kept beside
+// valueMetatableName so the two cannot drift: anything listed here must resolve
+// there, and anything registered there must be listed here or the environment
+// log will not be able to name it.
+inline constexpr std::array<const char*, 9> kNamedValueTypes = {{
+    "Vector2", "Vector3", "Color3", "UDim", "UDim2", "CFrame",
+    "NumberRange", "Rect", "EnumItem",
+}};
 
 const char* valueMetatableName(std::string_view typeName)
 {
@@ -600,6 +983,25 @@ ValueBox* testValueBox(lua_State* state, int index)
             return value;
     return nullptr;
 }
+// Font's weight and style arguments. Absent means the default; an EnumItem of
+// the right enum is taken; anything else raises the bare "Invalid value for
+// enum 'FontWeight'" a client gives -- measured (FONT2), where f.Weight = 5
+// answered exactly that.
+[[nodiscard]] inline EnumValue fontEnumArgument(lua_State* state, int index,
+                                                const char* enumName,
+                                                const char* defaultItem,
+                                                std::int64_t defaultValue)
+{
+    if (lua_isnoneornil(state, index))
+        return EnumValue{enumName, defaultItem, defaultValue};
+    if (ValueBox* box = testValueBox(state, index))
+        if (const EnumValue* item = std::get_if<EnumValue>(&box->value))
+            if (item->enumName == enumName)
+                return *item;
+    raiseBareLuaError(state,
+        std::string("Invalid value for enum '") + enumName + "'");
+}
+
 template<typename T, typename... Args>
 T* pushBox(lua_State* state, const char* metatable, Args&&... args)
 {
@@ -688,8 +1090,47 @@ RecordBox* testRecordBox(lua_State* state, int index)
 // So do NOT narrow here. Narrowing to float32 first would print a sequence
 // keypoint as "0.100000001" and break the four sequence rows that pass.
 // Measured, RBX_116 and RBX_18.
+// *** Rect.new SORTS ITS CORNERS, PER COMPONENT. *** A client never stores a
+// Rect whose Min exceeds its Max on either axis; it takes the componentwise min
+// and max of the two points given. Measured 2026-08-31 (probe RECTNORM):
+//
+//     Rect.new(5, 2, 1, 6)    ->  1, 2, 5, 6
+//     Rect.new(1, 6, 5, 2)    ->  1, 2, 5, 6
+//     Rect.new(-3, 4, -9, 1)  ->  -9, 1, -3, 4
+//
+// The third row is what rules out a whole-point swap: the corners it answers,
+// (-9, 1) and (-3, 4), are neither of the points passed in. Width and Height
+// follow from the sorted corners, not the arguments. Both overloads sort --
+// the Vector2 one was checked too.
+Rect normaliseRect(const Vector2& a, const Vector2& b)
+{
+    return Rect{{std::min(a.x, b.x), std::min(a.y, b.y)},
+                {std::max(a.x, b.x), std::max(a.y, b.y)}};
+}
+
 std::string formatComponent(double value)
 {
+    // *** THE NON-FINITE SPELLING IS UPPERCASE HERE, AND ONLY HERE. *** Measured
+    // 2026-08-31 (probes INFFMT / NANFMT, a real client). tostring splits the
+    // spelling of infinity and NaN by DATATYPE, along the same seam as the digit
+    // count:
+    //
+    //     Vector2, UDim, UDim2, Rect, CFrame   INF   -INF   NAN     <- this one
+    //     Vector3, plain numbers               inf   -inf   nan
+    //     Color3, NumberRange                  inf   -inf   -nan(ind)
+    //
+    // *** Color3 AND NumberRange REALLY DO PRINT "-nan(ind)". *** That is an
+    // MSVC spelling and it looks exactly like a platform artifact leaking out of
+    // this host -- it is not. A real client prints it too, because Roblox is
+    // built with MSVC as well, and the host already matched. It was nearly
+    // "fixed" into a divergence.
+    //
+    // NaN carries no sign in any of them: tostring(-(0/0)) is "nan", and
+    // Vector2.new(0/0, -(0/0)) is "NAN, NAN".
+    if (std::isnan(value))
+        return "NAN";
+    if (std::isinf(value))
+        return value < 0.0 ? "-INF" : "INF";
     char buffer[64];
     const int written = std::snprintf(buffer, sizeof(buffer), "%.9g", value);
     return written > 0 ? std::string(buffer, static_cast<std::size_t>(written)) : std::string();
@@ -929,6 +1370,63 @@ const void* instanceIdentity(lua_State* state, int index)
     if (InstanceBox* box = testBox<InstanceBox>(state, index, kInstanceMeta))
         return box->value.get();
     return nullptr;
+}
+
+// Describe a userdata for the environment log.
+//
+// "userdata: 0x1234" is true and useless: an Instance, a Vector3 and a
+// RaycastParams all render identically, so a log full of them says only that
+// something opaque was passed. What a reader needs is WHICH object, and for an
+// Instance that means its class and where it sits in the tree.
+//
+// Fills only what applies, and reports whether it recognised the value at all:
+//
+//   an Instance  name, class (its ClassName) and path (its full name)
+//   a datatype   class only -- Vector3, CFrame, RaycastParams and the rest have
+//                no name and no place in the tree
+//   anything else  nothing; the caller keeps the plain rendering
+//
+// The path is the instance's own fullName(), which is what GetFullName answers,
+// so a reader can paste it back into a script.
+bool describeRobloxUserdata(lua_State* state, int index, std::string& name,
+                            std::string& className, std::string& path) noexcept
+{
+    name.clear();
+    className.clear();
+    path.clear();
+    if (InstanceBox* box = testBox<InstanceBox>(state, index, kInstanceMeta))
+    {
+        if (!box->value)
+            return false;
+        name = box->value->name();
+        className = box->value->className();
+        path = box->value->fullName();
+        return true;
+    }
+    // Each datatype has its OWN value metatable, so the generic one matches
+    // almost nothing -- checking only kValueMeta left CFrame, Vector2, Color3
+    // and the rest rendering as a bare address. The box carries its own
+    // typeName, so once any of them matches the name comes from the value
+    // itself rather than from the list.
+    if (ValueBox* box = testBox<ValueBox>(state, index, kValueMeta))
+    {
+        className = box->typeName;
+        return !className.empty();
+    }
+    for (const char* candidate : kNamedValueTypes)
+    {
+        if (ValueBox* box = testBox<ValueBox>(state, index, valueMetatableName(candidate)))
+        {
+            className = box->typeName.empty() ? std::string(candidate) : box->typeName;
+            return true;
+        }
+    }
+    if (RecordBox* box = testRecordBox(state, index))
+    {
+        className = box->typeName;
+        return !className.empty();
+    }
+    return false;
 }
 
 namespace
@@ -1652,6 +2150,23 @@ struct Environment::Impl
     // MemStorageService is a real service that was present but had no methods,
     // so SetItem/GetItem threw "not a valid member". It is a flat string store.
     std::unordered_map<std::string, std::string> memStorage;
+    // DataStoreService. GetDataStore was absent, so every call raised "not a
+    // valid member of DataStoreService". Keyed by name + scope, exactly as
+    // Roblox partitions them, and the instances are cached so two calls with
+    // the same name answer the same object rather than a fresh one each time.
+    // Values are held as registry REFS rather than model Values: a DataStore
+    // takes any Luau value a script cares to store, including tables, and the
+    // Value variant has no table alternative. The registry is shared across all
+    // threads of one lua_State, so a ref taken on any coroutine reads back on
+    // every other.
+    std::unordered_map<std::string, std::unordered_map<std::string, int>> dataStores;
+    std::unordered_map<std::string, std::shared_ptr<Instance>> dataStoreObjects;
+    // Which bucket each store instance owns. This was briefly a PROPERTY on the
+    // instance, which a script could read: ds.__StoreKey answered "testglobal"
+    // where a client raises "__StoreKey is not a valid member of DataStore". An
+    // emulator-internal member is exactly the tell everything else here works to
+    // remove, so the mapping lives beside the store rather than on it.
+    std::unordered_map<const Instance*, std::string> dataStoreKeys;
     // PhysicsService collision groups. "Default" always exists on a client and
     // cannot be unregistered; the cap is 32 including it.
     std::vector<std::string> collisionGroups{"Default"};
@@ -1895,6 +2410,7 @@ struct Environment::Impl
     static int lSignalFire(lua_State* state);
 
     static int lConnectionIndex(lua_State* state);
+    static int lConnectionNewIndex(lua_State* state);
     static int lConnectionDisconnect(lua_State* state);
     static int lConnectionToString(lua_State* state);
 
@@ -1904,6 +2420,15 @@ struct Environment::Impl
     static int lColor3New(lua_State* state);
     static int lColor3FromRGB(lua_State* state);
     static int lColor3FromHSV(lua_State* state);
+    static int lColor3ToHSV(lua_State* state);
+    static int lFontFromEnum(lua_State* state);
+    static int lFontFromName(lua_State* state);
+    static int lFontFromId(lua_State* state);
+    static int lInstanceHandleNew(lua_State* state);
+    static int lInstanceHandleIndex(lua_State* state);
+    static int lInstanceHandleGet(lua_State* state);
+    static int lInstanceHandleToString(lua_State* state);
+    static int lInstanceHandleEqual(lua_State* state);
     static int lColor3FromHex(lua_State* state);
     static int lUDimNew(lua_State* state);
     static int lUDim2New(lua_State* state);
@@ -1916,6 +2441,8 @@ struct Environment::Impl
     static int lRectNew(lua_State* state);
     static int lNumberRangeNew(lua_State* state);
     static int lBrickColorNew(lua_State* state);
+    static int lSecurityCapabilitiesFromCurrent(lua_State* state);
+    static int lContentStatic(lua_State* state);
     void pushBrickColorNearest(lua_State* state, double r, double g, double b);
     static int lRecordNew(lua_State* state);
     static int lRecordIndex(lua_State* state);
@@ -2052,6 +2579,127 @@ Environment::Impl::~Impl()
     }
 }
 
+namespace
+{
+// *** A WRITE TO ANY OF THESE ANSWERS "is not a valid member", EXISTING MEMBER
+// OR NOT. *** Measured 2026-08-30 (probes SIGNAL1 / WRITELEAK2) against a real
+// client:
+//
+//     signal.NoSuch   = 1   NoSuch is not a valid member of RBXScriptSignal
+//     signal.Connect  = 1   Connect is not a valid member of RBXScriptSignal
+//     rng.NextNumber  = 1   NextNumber is not a valid member of Random
+//
+// Note the second and third: the member EXISTS and reads fine, and the write
+// still says "not a valid member" -- Roblox does not distinguish read-only from
+// unknown on these types, unlike the value datatypes, which answer
+// "... is read-only and cannot be assigned to".
+//
+// Without a __newindex the write fell through to the raw userdata and Luau
+// reported "attempt to index RBXScriptSignal with 'NoSuch'", naming no Roblox
+// type a script would recognise. That leak is the whole reason this exists: a
+// metatable with an __index and no __newindex looks complete until something
+// writes to it.
+int rejectWriteNamingType(lua_State* state)
+{
+    // A non-string key is refused the same way a read refuses it, rather than
+    // being rendered as the literal "?" this host used to print.
+    const std::string keyStorage = checkMemberKey(state, 2, true);
+    const char* key = keyStorage.c_str();
+    const char* typeName = lua_tostring(state, lua_upvalueindex(1));
+    return raiseLuaError(state, "%s is not a valid member of %s",
+        key ? key : "?", typeName ? typeName : "?");
+}
+} // namespace
+
+namespace
+{
+// *** THE PER-MATERIAL PROPERTIES, MEASURED. *** PhysicalProperties.new(Material)
+// used to answer PLASTIC's numbers for every material -- the comment here said
+// so outright ("the per-material table is not modelled here"), which made it a
+// documented lie rather than a hidden one, and it survived because nothing ever
+// checked a second material. Ice alone disproves it: density 0.919 against
+// plastic's 0.7, friction 0.02 against 0.3, and a friction WEIGHT of 3 against 1.
+//
+// All 45 materials captured from a real Roblox client 2026-08-30 (Studio
+// harness, probe MATPROPS1) by walking Enum.Material:GetEnumItems(). The digits
+// are the client's own %.9g rendering of its float32 values, so narrowing them
+// with asFloat32 reproduces the client's stored value exactly -- writing the
+// "clean" decimal instead (0.7 for 0.699999988) would round-trip to the same
+// float32, but keeping the measured digits means the table can be diffed against
+// a fresh capture without a conversion step in between.
+struct MaterialProperties
+{
+    std::string_view material;
+    double density;
+    double friction;
+    double elasticity;
+    double frictionWeight;
+    double elasticityWeight;
+    // The SIXTH value a client prints and exposes as .AcousticAbsorption. The
+    // note here used to say "the sixth is 1 and this host has no member for it
+    // ... one capture of the field name would settle it" -- so it is settled:
+    // the member is AcousticAbsorption, it is readable, and it FOLLOWS THE
+    // MATERIAL rather than being the constant 1 this host emitted.
+    // Measured 2026-08-30 (probe ACOUSTIC1/ACOUSTIC2).
+    double acousticAbsorption;
+};
+
+[[nodiscard]] const MaterialProperties* physicalPropertiesFor(std::string_view material)
+{
+    static constexpr std::array<MaterialProperties, 45> kTable = {{
+            {"Plastic", 0.699999988, 0.300000012, 0.5, 1, 1, 0.300000012},
+            {"SmoothPlastic", 0.699999988, 0.200000003, 0.5, 1, 1, 0.200000003},
+            {"Neon", 0.699999988, 0.300000012, 0.200000003, 1, 1, 0.300000012},
+            {"Wood", 0.349999994, 0.479999989, 0.200000003, 1, 1, 0.25},
+            {"WoodPlanks", 0.349999994, 0.479999989, 0.200000003, 1, 1, 0.25},
+            {"Marble", 2.56299996, 0.200000003, 0.170000002, 1, 1, 0.00999999978},
+            {"Basalt", 2.69099998, 0.699999988, 0.150000006, 0.300000012, 1, 0.200000003},
+            {"Slate", 2.69099998, 0.400000006, 0.200000003, 1, 1, 0.0299999993},
+            {"CrackedLava", 2.69099998, 0.649999976, 0.150000006, 1, 1, 0.349999994},
+            {"Concrete", 2.40300012, 0.699999988, 0.200000003, 0.300000012, 1, 0.0500000007},
+            {"Limestone", 2.69099998, 0.5, 0.150000006, 1, 1, 0.150000006},
+            {"Granite", 2.69099998, 0.400000006, 0.200000003, 1, 1, 0.200000003},
+            {"Pavement", 2.69099998, 0.5, 0.170000002, 0.300000012, 1, 0.600000024},
+            {"Brick", 1.92200005, 0.800000012, 0.150000006, 0.300000012, 1, 0.349999994},
+            {"Pebble", 2.40300012, 0.400000006, 0.170000002, 1, 1.5, 0.400000006},
+            {"Cobblestone", 2.69099998, 0.5, 0.170000002, 1, 1, 0.449999988},
+            {"Rock", 2.69099998, 0.5, 0.170000002, 1, 1, 0.150000006},
+            {"Sandstone", 2.69099998, 0.5, 0.150000006, 5, 1, 0.200000003},
+            {"CorrodedMetal", 7.8499999, 0.699999988, 0.200000003, 1, 1, 0.150000006},
+            {"DiamondPlate", 7.8499999, 0.349999994, 0.25, 1, 1, 0.0500000007},
+            {"Foil", 2.70000005, 0.400000006, 0.25, 1, 1, 0.100000001},
+            {"Metal", 7.8499999, 0.400000006, 0.25, 1, 1, 0.100000001},
+            {"Grass", 0.899999976, 0.400000006, 0.100000001, 1, 1.5, 0.699999988},
+            {"LeafyGrass", 0.899999976, 0.400000006, 0.100000001, 2, 2, 0.75},
+            {"Sand", 1.602, 0.5, 0.0500000007, 5, 2.5, 0.550000012},
+            {"Fabric", 0.699999988, 0.349999994, 0.0500000007, 1, 1, 0.649999976},
+            {"Snow", 0.899999976, 0.300000012, 0.0299999993, 3, 4, 0.800000012},
+            {"Mud", 0.899999976, 0.300000012, 0.0700000003, 3, 4, 0.649999976},
+            {"Ground", 0.899999976, 0.449999988, 0.100000001, 1, 1, 0.600000024},
+            {"Asphalt", 2.3599999, 0.800000012, 0.200000003, 0.300000012, 1, 0.400000006},
+            {"Salt", 2.16499996, 0.5, 0.0500000007, 1, 1, 0.150000006},
+            {"Ice", 0.91900003, 0.0199999996, 0.150000006, 3, 1, 0.200000003},
+            {"Glacier", 0.91900003, 0.0500000007, 0.150000006, 2, 1, 0.699999988},
+            {"Glass", 2.40300012, 0.25, 0.200000003, 1, 1, 0.100000001},
+            {"ForceField", 2.40300012, 0.25, 0.200000003, 1, 1, 0},
+            {"Air", 0.00999999978, 0.00999999978, 0.00999999978, 1, 1, 0.00999999978},
+            {"Water", 1, 0.00499999989, 0.00999999978, 1, 1, 0.00999999978},
+            {"Cardboard", 0.699999988, 0.5, 0.0500000007, 1, 2, 0.550000012},
+            {"Carpet", 1.10000002, 0.400000006, 0.25, 1, 2, 0.649999976},
+            {"CeramicTiles", 2.4000001, 0.50999999, 0.200000003, 1, 1, 0.0399999991},
+            {"ClayRoofTiles", 2, 0.50999999, 0.200000003, 1, 1, 0.300000012},
+            {"RoofShingles", 2.3599999, 0.800000012, 0.200000003, 0.300000012, 1, 0.300000012},
+            {"Leather", 0.860000014, 0.349999994, 0.25, 1, 1, 0.649999976},
+            {"Plaster", 0.75, 0.600000024, 0.200000003, 0.300000012, 1, 0.300000012},
+            {"Rubber", 1.29999995, 1.5, 0.949999988, 3, 2, 0.5},
+    }};
+    for (const MaterialProperties& row : kTable)
+        if (row.material == material)
+            return &row;
+    return nullptr;
+}
+} // namespace
+
 void Environment::Impl::registerMetatables()
 {
     lua_State* state = globalState;
@@ -2103,13 +2751,33 @@ void Environment::Impl::registerMetatables()
 
     luaL_newmetatable(state, kRandomMeta);
     pushOwnerClosure(state, &lRandomIndex, "__index"); lua_setfield(state, -2, "__index");
+    lua_pushliteral(state, "Random");
+    lua_pushcclosure(state, &rejectWriteNamingType, "__newindex", 1);
+    lua_setfield(state, -2, "__newindex");
     pushOwnerClosure(state, &lRandomToString, "__tostring"); lua_setfield(state, -2, "__tostring");
     lua_pushliteral(state, "Random"); lua_setfield(state, -2, "__type");
     lua_pushliteral(state, "The metatable is locked"); lua_setfield(state, -2, "__metatable");
     lua_pop(state, 1);
 
+    luaL_newmetatable(state, kInstanceHandleMeta);
+    pushOwnerClosure(state, &lInstanceHandleIndex, "__index");
+    lua_setfield(state, -2, "__index");
+    lua_pushliteral(state, "InstanceHandle");
+    lua_pushcclosure(state, &rejectWriteNamingType, "__newindex", 1);
+    lua_setfield(state, -2, "__newindex");
+    pushOwnerClosure(state, &lInstanceHandleToString, "__tostring");
+    lua_setfield(state, -2, "__tostring");
+    pushOwnerClosure(state, &lInstanceHandleEqual, "__eq");
+    lua_setfield(state, -2, "__eq");
+    lua_pushliteral(state, "InstanceHandle"); lua_setfield(state, -2, "__type");
+    lua_pushliteral(state, "The metatable is locked"); lua_setfield(state, -2, "__metatable");
+    lua_pop(state, 1);
+
     luaL_newmetatable(state, kSignalMeta);
     pushOwnerClosure(state, &lSignalIndex, "__index"); lua_setfield(state, -2, "__index");
+    lua_pushliteral(state, "RBXScriptSignal");
+    lua_pushcclosure(state, &rejectWriteNamingType, "__newindex", 1);
+    lua_setfield(state, -2, "__newindex");
     pushOwnerClosure(state, &lSignalToString, "__tostring"); lua_setfield(state, -2, "__tostring");
     pushOwnerClosure(state, &lSignalEqual, "__eq"); lua_setfield(state, -2, "__eq");
     lua_pushliteral(state, "RBXScriptSignal"); lua_setfield(state, -2, "__type");
@@ -2118,6 +2786,7 @@ void Environment::Impl::registerMetatables()
 
     luaL_newmetatable(state, kConnectionMeta);
     pushOwnerClosure(state, &lConnectionIndex, "__index"); lua_setfield(state, -2, "__index");
+    pushOwnerClosure(state, &lConnectionNewIndex, "__newindex"); lua_setfield(state, -2, "__newindex");
     pushOwnerClosure(state, &lConnectionToString, "__tostring"); lua_setfield(state, -2, "__tostring");
     pushOwnerClosure(state, &lConnectionEqual, "__eq"); lua_setfield(state, -2, "__eq");
     lua_pushliteral(state, "RBXScriptConnection"); lua_setfield(state, -2, "__type");
@@ -2126,6 +2795,7 @@ void Environment::Impl::registerMetatables()
     for (const char* name : kRecordTypeNames)
         registerRecordMetatable(name);
 }
+
 
 void Environment::Impl::registerRecordMetatable(std::string_view typeName)
 {
@@ -2293,7 +2963,19 @@ void Environment::Impl::registerGlobals()
     pushOwnerClosure(state, &lColor3FromRGB, "fromRGB"); lua_setfield(state, -2, "fromRGB");
     pushOwnerClosure(state, &lColor3FromHSV, "fromHSV"); lua_setfield(state, -2, "fromHSV");
     pushOwnerClosure(state, &lColor3FromHex, "fromHex"); lua_setfield(state, -2, "fromHex");
+    // Color3.toHSV was absent, so the call was a nil index rather than the
+    // argument error a client gives. Both spellings exist on a client: the
+    // library function Color3.toHSV(c) and the method c:ToHSV().
+    pushOwnerClosure(state, &lColor3ToHSV, "toHSV"); lua_setfield(state, -2, "toHSV");
     lua_pop(state, 1);
+
+    // InstanceHandle is a plain table carrying only `new` -- measured: its only
+    // key is "new", and Random is the same shape, so the methods live on the
+    // instance metatable rather than on the library table.
+    lua_newtable(state);
+    pushOwnerClosure(state, &lInstanceHandleNew, "new");
+    lua_setfield(state, -2, "new");
+    lua_setglobal(state, "InstanceHandle");
 
     registerConstructor("UDim", &lUDimNew);
     registerConstructor("UDim2", &lUDim2New);
@@ -2340,9 +3022,62 @@ void Environment::Impl::registerGlobals()
     // naming this exact global.
     for (const char* name : kRecordTypeNames)
         registerRecordConstructor(name);
+    // Font's three extra constructors. The library table carried only `new`,
+    // so fromEnum/fromName/fromId were nil calls. This has to run AFTER the
+    // record constructors above create the Font global -- placed before them,
+    // it silently did nothing because lua_getglobal("Font") was still nil.
+    lua_getglobal(state, "Font");
+    if (lua_istable(state, -1))
+    {
+        pushOwnerClosure(state, &lFontFromEnum, "fromEnum");
+        lua_setfield(state, -2, "fromEnum");
+        pushOwnerClosure(state, &lFontFromName, "fromName");
+        lua_setfield(state, -2, "fromName");
+        pushOwnerClosure(state, &lFontFromId, "fromId");
+        lua_setfield(state, -2, "fromId");
+    }
+    lua_pop(state, 1);
+
     // DateTime is the exception: Roblox gives it static constructors and no
     // `new` at all, so its table is rebuilt rather than taking the default.
     registerDateTime();
+
+    // *** Content's table is REPLACED, not extended. *** A client has exactly
+    // none / fromUri / fromAssetId / fromObject and NO `new`; the generic record
+    // constructor gave this host a `new` and none of the four, so keeping the
+    // old table would leave a static a client does not have sitting next to the
+    // ones it does. `Content.new` is a reverse-direction tamper tell: a probe
+    // that expects it to be absent finds it here.
+    lua_newtable(state);
+    for (const char* name : {"fromUri", "fromAssetId", "fromObject"})
+    {
+        lua_pushlightuserdata(state, this);
+        lua_pushstring(state, name);
+        lua_pushcclosure(state, &lContentStatic, name, 2);
+        lua_setfield(state, -2, name);
+    }
+    // `none` is a VALUE, not a function -- Content.none is indexed, never
+    // called. Componentwise equality makes it compare equal to any other empty
+    // Content, which is what a client does (none == none is true).
+    pushRecord(state, "Content", {
+        {"SourceType", EnumValue{"ContentSourceType", "None", 0}},
+        {"Uri", Value{std::monostate{}}},
+        {"Object", Value{std::monostate{}}},
+    });
+    lua_setfield(state, -2, "none");
+    lua_setglobal(state, "Content");
+
+    // SecurityCapabilities carries a second static a client has and the generic
+    // record table does not: fromCurrent(). Measured to return the SAME 42-name
+    // set at LocalScript level and at plugin level, so it is not gated on the
+    // caller's context in the place tested.
+    lua_getglobal(state, "SecurityCapabilities");
+    if (lua_istable(state, -1))
+    {
+        pushOwnerClosure(state, &lSecurityCapabilitiesFromCurrent, "fromCurrent");
+        lua_setfield(state, -2, "fromCurrent");
+    }
+    lua_pop(state, 1);
 
     // BrickColor keeps `new` but also carries palette lookups and the named
     // shorthands, which the generic record constructor does not provide.
@@ -2366,6 +3101,26 @@ void Environment::Impl::registerGlobals()
     lua_newtable(state);
     pushOwnerClosure(state, &lEnumRootIndex, "Enum.__index");
     lua_setfield(state, -2, "__index");
+    // *** A WRITE NAMES THE TYPE; A READ QUOTES THE PATH. *** Measured
+    // 2026-08-30 (probe ENUM1) against a real client:
+    //
+    //   read   Enum.Axis.NoSuchItem   NoSuchItem is not a valid member of "Enum.Axis"
+    //   write  Enum.Axis = 1          Axis is not a valid member of Enums
+    //   write  Enum.Axis.X = 1        X is not a valid member of Enum
+    //
+    // Neither the Enums root nor an enum type had a __newindex, so both fell
+    // through to Luau's raw "attempt to index Enums with 'Axis'", which names
+    // no Roblox type at all. EnumItem already had one and was already right.
+    lua_pushliteral(state, "Enums");
+    lua_pushcclosure(state, [](lua_State* L) -> int {
+        // A non-string key is refused with the bare argument error, not printed
+        // as the literal "?". Measured RAWIDX1.
+        const std::string keyStorage = checkMemberKey(L, 2, true);
+        const char* typeName = lua_tostring(L, lua_upvalueindex(1));
+        return raiseLuaError(L, "%s is not a valid member of %s",
+            keyStorage.c_str(), typeName ? typeName : "?");
+    }, "__newindex", 1);
+    lua_setfield(state, -2, "__newindex");
     lua_pushliteral(state, "Enums");
     lua_setfield(state, -2, "__type");
     pushOwnerClosure(state, &lEnumsToString, "__tostring");
@@ -2396,12 +3151,19 @@ void Environment::Impl::registerGlobals()
     // is right, and 16 digits for a float32 component matches nothing a client
     // does.
     //
-    // *** NOT MEASURED FOR Vector3 SPECIFICALLY. *** It is made consistent with
-    // Vector2, which is the rendering the NumberSequence capture confirms
-    // ("0 0.1 0 1 0.9 0 ", not "0.100000001"). But PhysicalProperties proves
-    // per-datatype rendering differences are real, so one captured row of
-    // tostring(Vector3.new(1.1, 0, 0)) would settle it -- "1.1, 0, 0" confirms
-    // this, "1.10000002, 0, 0" means Vector3 follows PhysicalProperties instead.
+    // *** MEASURED 2026-08-30 (probe FMT1), and the answer was NEITHER option
+    // this note offered. *** It asked whether Vector3 renders like Vector2
+    // ("1.1, 0, 0") or like PhysicalProperties ("1.10000002, 0, 0"). A client
+    // does neither:
+    //
+    //     tostring(Vector3.new(0.1, 1/3, -2.5))
+    //       0.10000000149011612, 0.3333333432674408, -2.5
+    //
+    // That is Luau's own NUMBER formatting -- wider than the %.9g the other
+    // vector datatypes use and far wider than %g -- which is why formatLuauNumber
+    // exists. A bare Vector3 is the only datatype that renders this way; the SAME
+    // vector embedded in a Ray or a Region3 prints at %.9g. Both are pinned in
+    // tests/tostring_formatting_runtime.cmake.
     pushOwnerClosure(state, &lVectorToString, "__tostring");
     lua_setfield(state, -2, "__tostring");
     pushOwnerClosure(state, &lVectorIndex, "__index");
@@ -2775,6 +3537,14 @@ constexpr std::array<const char*, 16> kValueTypeNames = {
     "record",
 };
 
+// This array is indexed by Value::index() when a property assignment reports
+// the type it wanted, so it must stay one entry per alternative. Nothing else
+// enforces that: adding a seventeenth alternative to Value would read one past
+// the end here, and the result would be a plausible-looking garbage type name
+// in an error message rather than a crash.
+static_assert(kValueTypeNames.size() == std::variant_size_v<Value>,
+              "kValueTypeNames needs one entry per Value alternative");
+
 // The first alternative that is a Roblox DATATYPE rather than a scalar. Below
 // this line the guest may legitimately cross types -- a number into an integer
 // property, a numeric string into a number -- and Roblox coerces. At or above
@@ -3135,10 +3905,473 @@ void Environment::Impl::pushStringArray(lua_State* state, const std::vector<std:
     }
 }
 
+// *** GENERATED from tools/API-Dump.cached.json -- WHICH CLASS OWNS EACH
+// EVENT. *** 216 event names, 291 (event, declaring class) pairs.
+//
+// isKnownSignal took an `instance` and ignored it: its set was FLAT, so every
+// name in it answered an RBXScriptSignal on EVERY instance. part.Died,
+// part.Heartbeat, part.Chatted, part.MouseButton1Click and 1,651 other
+// (class, event) combinations all answered a signal a client refuses -- an
+// audit of 4,747 event reads across eighteen classes found 1,655 of them.
+//
+// That was worse than the method version of the same defect, because a script
+// can CONNECT to one of these and simply never fire, which looks like a logic
+// bug rather than a missing member.
+//
+// Only the DECLARING class is listed; isA() covers subclasses. The names below
+// that the dump does not know stay universal, which is the old behaviour --
+// they are the deprecated lowercase aliases and this host's own additions.
+constexpr std::pair<std::string_view, std::string_view> kSignalOwners[] = {
+    {"Activated", "GuiButton"},
+    {"Activated", "Tool"},
+    {"AllowedGearTypeChanged", "DataModel"},
+    {"AncestryChanged", "Instance"},
+    {"AnimationPlayed", "AnimationController"},
+    {"AnimationPlayed", "Animator"},
+    {"AnimationPlayed", "Humanoid"},
+    {"ApplyDescriptionFinished", "Humanoid"},
+    {"AssetFetchFailed", "ContentProvider"},
+    {"AttributeChanged", "Instance"},
+    {"AudioInputRequested", "RealtimeMedia"},
+    {"AvatarAssetModerationCompleted", "AvatarCreationService"},
+    {"AvatarModerationCompleted", "AvatarCreationService"},
+    {"AvatarOutfitModerationCompleted", "AvatarCreationService"},
+    {"AxisChanged", "SkateboardController"},
+    {"BubbleDisplayed", "TextChatService"},
+    {"Button1Down", "Mouse"},
+    {"Button1Up", "Mouse"},
+    {"Button2Down", "Mouse"},
+    {"Button2Up", "Mouse"},
+    {"ButtonChanged", "Controller"},
+    {"CallInviteStateChanged", "SocialService"},
+    {"CaptureBegan", "CaptureService"},
+    {"CaptureEnded", "CaptureService"},
+    {"CaptureSaved", "CaptureService"},
+    {"Changed", "Instance"},
+    {"CharacterAdded", "Player"},
+    {"CharacterAppearanceLoaded", "Player"},
+    {"CharacterRemoving", "Player"},
+    {"Chatted", "Chat"},
+    {"Chatted", "Player"},
+    {"ChildAdded", "Instance"},
+    {"ChildRemoved", "Instance"},
+    {"Climbing", "Humanoid"},
+    {"Close", "ServiceProvider"},
+    {"Completed", "TweenBase"},
+    {"ConnectionAccepted", "NetworkClient"},
+    {"ConnectionFailed", "NetworkClient"},
+    {"ControlPointChanged", "Path2D"},
+    {"CustomStatusAdded", "Humanoid"},
+    {"CustomStatusRemoved", "Humanoid"},
+    {"DataChanged", "MicroProfilerService"},
+    {"Deactivated", "Tool"},
+    {"DebuggerAdded", "DebuggerManager"},
+    {"DebuggerRemoved", "DebuggerManager"},
+    {"DescendantAdded", "Instance"},
+    {"DescendantRemoving", "Instance"},
+    {"Deselected", "HopperBin"},
+    {"Destroying", "Instance"},
+    {"DeviceAccelerationChanged", "UserInputService"},
+    {"DeviceGravityChanged", "UserInputService"},
+    {"DeviceRotationChanged", "UserInputService"},
+    {"DialogChoiceSelected", "Dialog"},
+    {"DidEnd", "VideoPlayer"},
+    {"DidLoop", "AnimationTrack"},
+    {"DidLoop", "Sound"},
+    {"DidLoop", "VideoFrame"},
+    {"DidLoop", "VideoPlayer"},
+    {"Died", "Humanoid"},
+    {"DragBegin", "GuiObject"},
+    {"DragContinue", "DragDetector"},
+    {"DragContinue", "UIDragDetector"},
+    {"DragEnd", "DragDetector"},
+    {"DragEnd", "UIDragDetector"},
+    {"DragStart", "DragDetector"},
+    {"DragStart", "UIDragDetector"},
+    {"DragStopped", "GuiObject"},
+    {"EmotesChanged", "HumanoidDescription"},
+    {"Ended", "AnimationTrack"},
+    {"Ended", "AudioPlayer"},
+    {"Ended", "AudioTextToSpeech"},
+    {"Ended", "HapticEffect"},
+    {"Ended", "Sound"},
+    {"Ended", "VideoFrame"},
+    {"Equipped", "SkateboardPlatform"},
+    {"Equipped", "Tool"},
+    {"EquippedEmotesChanged", "HumanoidDescription"},
+    {"Error", "ScriptContext"},
+    {"Error", "WebStreamClient"},
+    {"Event", "BindableEvent"},
+    {"EventConnected", "CustomEventReceiver"},
+    {"EventDisconnected", "CustomEventReceiver"},
+    {"FallingDown", "Humanoid"},
+    {"FlagCaptured", "FlagStand"},
+    {"FocusLost", "TextBox"},
+    {"Focused", "TextBox"},
+    {"FreeFalling", "Humanoid"},
+    {"FullscreenChanged", "UserGameSettings"},
+    {"GameInvitePromptClosed", "SocialService"},
+    {"GamepadConnected", "UserInputService"},
+    {"GamepadDisconnected", "UserInputService"},
+    {"GettingUp", "Humanoid"},
+    {"GraphicsQualityChangeRequest", "DataModel"},
+    {"HealthChanged", "Humanoid"},
+    {"Heartbeat", "RunService"},
+    {"Hit", "Explosion"},
+    {"Idle", "Mouse"},
+    {"Idled", "Player"},
+    {"IndicatorHidden", "ProximityPrompt"},
+    {"IndicatorHidden", "ProximityPromptService"},
+    {"IndicatorShown", "ProximityPrompt"},
+    {"IndicatorShown", "ProximityPromptService"},
+    {"InputBegan", "GuiObject"},
+    {"InputBegan", "UserInputService"},
+    {"InputChanged", "GuiObject"},
+    {"InputChanged", "UserInputService"},
+    {"InputEnded", "GuiObject"},
+    {"InputEnded", "UserInputService"},
+    {"InputPinsChanged", "AnimationNodeDefinition"},
+    {"InterpolationFinished", "Camera"},
+    {"ItemAdded", "CollectionService"},
+    {"ItemChanged", "DataModel"},
+    {"ItemRemoved", "CollectionService"},
+    {"JumpRequest", "UserInputService"},
+    {"Jumping", "Humanoid"},
+    {"KeyDown", "Mouse"},
+    {"KeyUp", "Mouse"},
+    {"KeyframeReached", "AnimationTrack"},
+    {"LastInputTypeChanged", "UserInputService"},
+    {"LightingChanged", "Lighting"},
+    {"Loaded", "DataModel"},
+    {"Loaded", "PlayerDataRecord"},
+    {"Loaded", "Sound"},
+    {"Loaded", "VideoFrame"},
+    {"LocalPlayerArrivedFromTeleport", "TeleportService"},
+    {"LocalSimulationTouched", "BasePart"},
+    {"LocalToolEquipped", "ContextActionService"},
+    {"LocalToolUnequipped", "ContextActionService"},
+    {"Looped", "AudioPlayer"},
+    {"Looped", "AudioTextToSpeech"},
+    {"MenuClosed", "GuiService"},
+    {"MenuOpened", "GuiService"},
+    {"MessageOut", "LogService"},
+    {"MessageOut", "Logger"},
+    {"MessageReceived", "TextChannel"},
+    {"MessageReceived", "TextChatService"},
+    {"MessageReceived", "WebSocketClient"},
+    {"MessageReceived", "WebStreamClient"},
+    {"Misprediction", "RunService"},
+    {"MouseButton1Click", "GuiButton"},
+    {"MouseButton1Down", "ArcHandles"},
+    {"MouseButton1Down", "GuiButton"},
+    {"MouseButton1Down", "HandleAdornment"},
+    {"MouseButton1Down", "Handles"},
+    {"MouseButton1Up", "ArcHandles"},
+    {"MouseButton1Up", "GuiButton"},
+    {"MouseButton1Up", "HandleAdornment"},
+    {"MouseButton1Up", "Handles"},
+    {"MouseButton2Click", "GuiButton"},
+    {"MouseButton2Down", "GuiButton"},
+    {"MouseButton2Up", "GuiButton"},
+    {"MouseClick", "ClickDetector"},
+    {"MouseDrag", "ArcHandles"},
+    {"MouseDrag", "Handles"},
+    {"MouseEnter", "ArcHandles"},
+    {"MouseEnter", "GuiObject"},
+    {"MouseEnter", "HandleAdornment"},
+    {"MouseEnter", "Handles"},
+    {"MouseHoverEnter", "ClickDetector"},
+    {"MouseHoverLeave", "ClickDetector"},
+    {"MouseLeave", "ArcHandles"},
+    {"MouseLeave", "GuiObject"},
+    {"MouseLeave", "HandleAdornment"},
+    {"MouseLeave", "Handles"},
+    {"MouseMoved", "GuiObject"},
+    {"MouseWheelBackward", "GuiObject"},
+    {"MouseWheelForward", "GuiObject"},
+    {"Move", "Mouse"},
+    {"MoveStateChanged", "SkateboardPlatform"},
+    {"MoveToFinished", "Humanoid"},
+    {"NavigationRequested", "VRService"},
+    {"OnClientEvent", "RemoteEvent"},
+    {"OnClientEvent", "UnreliableRemoteEvent"},
+    {"OnMessage", "RealtimeMedia"},
+    {"OnSensorOutputChanged", "SensorBase"},
+    {"OnServerEvent", "RemoteEvent"},
+    {"OnServerEvent", "UnreliableRemoteEvent"},
+    {"OnStateChanged", "PlayerControlState"},
+    {"OnTeleport", "Player"},
+    {"OptInPromptClosed", "ExperienceNotificationService"},
+    {"OutfitChanged", "BasePart"},
+    {"PageEnter", "UIPageLayout"},
+    {"PageLeave", "UIPageLayout"},
+    {"Paused", "Sound"},
+    {"Paused", "VideoFrame"},
+    {"PersistentLoaded", "Workspace"},
+    {"PhoneBookPromptClosed", "SocialService"},
+    {"PlatformStanding", "Humanoid"},
+    {"PlayFailed", "VideoPlayer"},
+    {"Played", "Sound"},
+    {"Played", "VideoFrame"},
+    {"PlayerAdded", "Players"},
+    {"PlayerAdded", "Team"},
+    {"PlayerMembershipChanged", "Players"},
+    {"PlayerRemoved", "Team"},
+    {"PlayerRemoving", "Players"},
+    {"PointerAction", "UserInputService"},
+    {"PointsAwarded", "PointsService"},
+    {"PostSimulation", "RunService"},
+    {"PreAnimation", "RunService"},
+    {"PreRender", "RunService"},
+    {"PreSimulation", "RunService"},
+    {"Pressed", "InputAction"},
+    {"PromptAllowInventoryReadAccessCompleted", "AvatarEditorService"},
+    {"PromptBulkPurchaseFinished", "MarketplaceService"},
+    {"PromptBundlePurchaseFinished", "MarketplaceService"},
+    {"PromptButtonHoldBegan", "ProximityPrompt"},
+    {"PromptButtonHoldBegan", "ProximityPromptService"},
+    {"PromptButtonHoldEnded", "ProximityPrompt"},
+    {"PromptButtonHoldEnded", "ProximityPromptService"},
+    {"PromptCommerceProductPurchaseFinished", "CommerceService"},
+    {"PromptCreateOutfitCompleted", "AvatarEditorService"},
+    {"PromptDeleteOutfitCompleted", "AvatarEditorService"},
+    {"PromptGamePassPurchaseFinished", "MarketplaceService"},
+    {"PromptHidden", "ProximityPrompt"},
+    {"PromptHidden", "ProximityPromptService"},
+    {"PromptPremiumPurchaseFinished", "MarketplaceService"},
+    {"PromptProductPurchaseFinished", "MarketplaceService"},
+    {"PromptPurchaseFinished", "MarketplaceService"},
+    {"PromptRenameOutfitCompleted", "AvatarEditorService"},
+    {"PromptRobloxSubscriptionPurchaseFinished", "MarketplaceService"},
+    {"PromptSaveAvatarCompleted", "AvatarEditorService"},
+    {"PromptSetFavoriteCompleted", "AvatarEditorService"},
+    {"PromptShown", "ProximityPrompt"},
+    {"PromptShown", "ProximityPromptService"},
+    {"PromptSubscriptionPurchaseFinished", "MarketplaceService"},
+    {"PromptTriggerEnded", "ProximityPromptService"},
+    {"PromptTriggered", "ProximityPromptService"},
+    {"PromptUpdateOutfitCompleted", "AvatarEditorService"},
+    {"Ragdoll", "Humanoid"},
+    {"ReachedTarget", "BodyPosition"},
+    {"ReachedTarget", "RocketPropulsion"},
+    {"ReceiverConnected", "CustomEvent"},
+    {"ReceiverDisconnected", "CustomEvent"},
+    {"Released", "InputAction"},
+    {"RenderStepped", "RunService"},
+    {"Resumed", "Sound"},
+    {"ReturnPressedFromOnScreenKeyboard", "TextBox"},
+    {"RightMouseClick", "ClickDetector"},
+    {"Roblox17sConnectionChanged", "NotificationService"},
+    {"Roblox17sEventReceived", "NotificationService"},
+    {"Rollback", "RunService"},
+    {"Running", "Humanoid"},
+    {"RuntimeContentFail", "RuntimeContentService"},
+    {"RuntimeContentQuery", "RuntimeContentService"},
+    {"RuntimeContentShare", "RuntimeContentService"},
+    {"Seated", "Humanoid"},
+    {"SecondaryActivated", "GuiButton"},
+    {"Selected", "HopperBin"},
+    {"SelectionChanged", "GuiBase2d"},
+    {"SelectionChanged", "Selection"},
+    {"SelectionGained", "GuiObject"},
+    {"SelectionLost", "GuiObject"},
+    {"SendingMessage", "TextChatService"},
+    {"ServerCollectConditionalResult", "TestService"},
+    {"ServerCollectResult", "TestService"},
+    {"ServerLifecycleChanged", "DataModel"},
+    {"ServerLowMemoryWarning", "DataModel"},
+    {"ServerRestartScheduled", "DataModel"},
+    {"ServiceAdded", "ServiceProvider"},
+    {"ServiceRemoving", "ServiceProvider"},
+    {"ShareSheetClosed", "SocialService"},
+    {"SourceValueChanged", "CustomEventReceiver"},
+    {"StateChanged", "Humanoid"},
+    {"StateChanged", "InputAction"},
+    {"StateChanged", "VoiceChatInternal"},
+    {"StateEnabledChanged", "Humanoid"},
+    {"StatusAdded", "Humanoid"},
+    {"StatusRemoved", "BaseImportData"},
+    {"StatusRemoved", "Humanoid"},
+    {"Stepped", "RunService"},
+    {"Stopped", "AnimationTrack"},
+    {"Stopped", "Sound"},
+    {"Stopped", "UIPageLayout"},
+    {"StoppedTouching", "BasePart"},
+    {"Strafing", "Humanoid"},
+    {"StudioModeChanged", "UserGameSettings"},
+    {"StyleRulesChanged", "StyleBase"},
+    {"StyledPropertiesChanged", "Instance"},
+    {"Swimming", "Humanoid"},
+    {"SyncStatusChanged", "LiveSyncService"},
+    {"TagAdded", "CollectionService"},
+    {"TagRemoved", "CollectionService"},
+    {"TeleportInitFailed", "TeleportService"},
+    {"TestFramesCountdownAboutToStart", "RenderingTest"},
+    {"TextBoxFocusReleased", "UserInputService"},
+    {"TextBoxFocused", "UserInputService"},
+    {"TouchDrag", "UserInputService"},
+    {"TouchEnded", "BasePart"},
+    {"TouchEnded", "UserInputService"},
+    {"TouchLongPress", "GuiObject"},
+    {"TouchLongPress", "UserInputService"},
+    {"TouchMoved", "UserInputService"},
+    {"TouchPan", "GuiObject"},
+    {"TouchPan", "UserInputService"},
+    {"TouchPinch", "GuiObject"},
+    {"TouchPinch", "UserInputService"},
+    {"TouchRotate", "GuiObject"},
+    {"TouchRotate", "UserInputService"},
+    {"TouchStarted", "UserInputService"},
+    {"TouchSwipe", "GuiObject"},
+    {"TouchSwipe", "UserInputService"},
+    {"TouchTap", "GuiObject"},
+    {"TouchTap", "UserInputService"},
+    {"TouchTapInWorld", "UserInputService"},
+    {"Touched", "BasePart"},
+    {"Touched", "Humanoid"},
+    {"TouchpadModeChanged", "VRService"},
+    {"TrackerError", "RTAnimationTracker"},
+    {"TrackerPrompt", "RTAnimationTracker"},
+    {"TriggerEnded", "ProximityPrompt"},
+    {"Triggered", "ProximityPrompt"},
+    {"Triggered", "TextChatCommand"},
+    {"Unequipped", "SkateboardPlatform"},
+    {"Unequipped", "Tool"},
+    {"UserCFrameChanged", "UserInputService"},
+    {"UserCFrameChanged", "VRService"},
+    {"UserCFrameEnabled", "VRService"},
+    {"UserCaptureSaved", "CaptureService"},
+    {"UserSubscriptionStatusChanged", "Players"},
+    {"VideoAdClosed", "AdService"},
+    {"WheelBackward", "Mouse"},
+    {"WheelForward", "Mouse"},
+    {"WindowFocusReleased", "UserInputService"},
+    {"WindowFocused", "UserInputService"},
+    {"WiringChanged", "AudioAnalyzer"},
+    {"WiringChanged", "AudioChannelMixer"},
+    {"WiringChanged", "AudioChannelSplitter"},
+    {"WiringChanged", "AudioChorus"},
+    {"WiringChanged", "AudioCompressor"},
+    {"WiringChanged", "AudioDeviceInput"},
+    {"WiringChanged", "AudioDeviceOutput"},
+    {"WiringChanged", "AudioDistortion"},
+    {"WiringChanged", "AudioEcho"},
+    {"WiringChanged", "AudioEmitter"},
+    {"WiringChanged", "AudioEqualizer"},
+    {"WiringChanged", "AudioFader"},
+    {"WiringChanged", "AudioFilter"},
+    {"WiringChanged", "AudioFlanger"},
+    {"WiringChanged", "AudioGate"},
+    {"WiringChanged", "AudioLimiter"},
+    {"WiringChanged", "AudioListener"},
+    {"WiringChanged", "AudioPitchShifter"},
+    {"WiringChanged", "AudioPlayer"},
+    {"WiringChanged", "AudioRecorder"},
+    {"WiringChanged", "AudioReverb"},
+    {"WiringChanged", "AudioSpeechToText"},
+    {"WiringChanged", "AudioTextToSpeech"},
+    {"WiringChanged", "AudioTremolo"},
+    {"WiringChanged", "AudioWindSynthesizer"},
+    {"WiringChanged", "RealtimeMedia"},
+    {"WiringChanged", "VideoDisplay"},
+    {"WiringChanged", "VideoPlayer"},
+    {"changed", "BoolValue"},
+    {"changed", "BrickColorValue"},
+    {"changed", "CFrameValue"},
+    {"changed", "Color3Value"},
+    {"changed", "DoubleConstrainedValue"},
+    {"changed", "IntConstrainedValue"},
+    {"changed", "IntValue"},
+    {"changed", "NumberValue"},
+    {"changed", "ObjectValue"},
+    {"changed", "RayValue"},
+    {"changed", "StringValue"},
+    {"changed", "Vector3Value"},
+    {"childAdded", "Instance"},
+    {"equipped", "SkateboardPlatform"},
+    {"mouseClick", "ClickDetector"},
+    {"unequipped", "SkateboardPlatform"},
+};
+
+[[nodiscard]] inline bool signalIsClassScoped(std::string_view name) noexcept
+{
+    for (const auto& row : kSignalOwners)
+        if (row.first == name)
+            return true;
+    return false;
+}
+
 bool Environment::Impl::isKnownSignal(const std::shared_ptr<Instance>& instance, std::string_view name) const
 {
     static const std::unordered_set<std::string> signals = {
         "Changed", "AttributeChanged", "ChildAdded", "ChildRemoved", "DescendantAdded",
+        // *** THE LAST 63 EVENTS A CLIENT HAS AND THIS HOST DID NOT. *** From the
+        // forward canary, which reported 71 absent events after the earlier 46
+        // were added. Mostly service completion signals -- the eight
+        // MarketplaceService prompt-finished events, AvatarEditorService,
+        // SocialService -- plus the deprecated lowercase `changed` on the Value
+        // classes.
+        //
+        // None of them fires here, which is what a client does in a session where
+        // nobody opens a purchase prompt. Being ABSENT was the defect: a script
+        // connecting to one got a nil index rather than a signal that stays quiet.
+        //
+        // Safe to add only because kSignalOwners scopes each name to its
+        // declaring class -- in a flat set, "changed" would appear on every
+        // instance in the DataModel.
+        "AssetFetchFailed", "AvatarAssetModerationCompleted",
+        "AvatarModerationCompleted", "AvatarOutfitModerationCompleted",
+        "BubbleDisplayed", "CallInviteStateChanged", "CaptureSaved",
+        "ConnectionAccepted", "ConnectionFailed", "DataChanged", "DebuggerAdded",
+        "DebuggerRemoved", "Error", "FullscreenChanged",
+        "GameInvitePromptClosed", "InterpolationFinished", "ItemAdded",
+        "ItemRemoved", "LocalPlayerArrivedFromTeleport", "LocalToolEquipped",
+        "LocalToolUnequipped", "NavigationRequested", "OptInPromptClosed",
+        "PageEnter", "PageLeave", "PhoneBookPromptClosed", "PlayerRemoved",
+        "PromptAllowInventoryReadAccessCompleted", "PromptBulkPurchaseFinished",
+        "PromptBundlePurchaseFinished", "PromptCommerceProductPurchaseFinished",
+        "PromptCreateOutfitCompleted", "PromptDeleteOutfitCompleted",
+        "PromptGamePassPurchaseFinished", "PromptPremiumPurchaseFinished",
+        "PromptProductPurchaseFinished", "PromptPurchaseFinished",
+        "PromptRenameOutfitCompleted",
+        "PromptRobloxSubscriptionPurchaseFinished", "PromptSetFavoriteCompleted",
+        "PromptSubscriptionPurchaseFinished", "PromptTriggerEnded",
+        "PromptTriggered", "PromptUpdateOutfitCompleted",
+        "Roblox17sConnectionChanged", "Roblox17sEventReceived",
+        "RuntimeContentFail", "RuntimeContentQuery", "RuntimeContentShare",
+        "SendingMessage", "ServerCollectConditionalResult",
+        "ServerCollectResult", "ShareSheetClosed", "StudioModeChanged",
+        "SyncStatusChanged", "TagAdded", "TagRemoved", "TeleportInitFailed",
+        "TouchpadModeChanged", "UserCFrameEnabled", "UserCaptureSaved",
+        "VideoAdClosed", "changed",
+        // *** 46 EVENTS A CLIENT HAS THAT THIS HOST DID NOT KNOW. *** Found by
+        // the FORWARD audit -- every scriptable event the API dump gives these
+        // classes, minus the set below. A script connecting to Humanoid.Running
+        // or Sound.Played got a nil index where a client answers a signal.
+        //
+        // None of them FIRES here: nothing walks, nothing plays audio, nothing
+        // touches an input device. That matches what a client does in a world
+        // where none of those things happen, and is the same standing as the
+        // drag and gamepad signals already listed below -- present and quiet
+        // beats absent, because absent breaks the connect itself.
+        //
+        // Safe to add only because kSignalOwners now scopes each name to its
+        // declaring class: before that, adding Running here would have put
+        // part.Running and folder.Running on every instance in the DataModel.
+        "DidLoop", "KeyframeReached", "mouseClick", "AnimationPlayed",
+        "ApplyDescriptionFinished", "Climbing", "CustomStatusAdded",
+        "CustomStatusRemoved", "FallingDown", "FreeFalling", "GettingUp",
+        "Jumping", "PlatformStanding", "Ragdoll", "Running",
+        "StateEnabledChanged", "StatusAdded", "StatusRemoved", "Strafing",
+        "Swimming", "LightingChanged", "LocalSimulationTouched", "OutfitChanged",
+        "StoppedTouching", "CharacterAppearanceLoaded",
+        "PlayerMembershipChanged", "UserSubscriptionStatusChanged",
+        "IndicatorHidden", "IndicatorShown", "TriggerEnded", "Paused", "Played",
+        "Resumed", "DeviceAccelerationChanged", "DeviceGravityChanged",
+        "DeviceRotationChanged", "GamepadConnected", "GamepadDisconnected",
+        "LastInputTypeChanged", "PointerAction", "TouchDrag", "TouchMoved",
+        "TouchStarted", "TouchTapInWorld", "UserCFrameChanged",
+        "PersistentLoaded",
         // *** childAdded is the DEPRECATED lowercase alias and a client still
         // has it *** -- the lowercase METHOD aliases (children, clone, destroy,
         // getChildren) were already here and the one event alias was not.
@@ -3186,14 +4419,320 @@ bool Environment::Impl::isKnownSignal(const std::shared_ptr<Instance>& instance,
         // Path2D fires this whenever its control points are set, updated,
         // inserted or removed. Without it here the read throws, because an
         // unknown Instance member is an error rather than nil.
-        "ControlPointChanged"
-    };
+        "ControlPointChanged",  // <- keep this comma: the next entry is a separate string. Without it C++ CONCATENATES the two literals and both names silently vanish from the set.
+    
+        // *** EVENTS THE WIDENED AUDIT MADE VISIBLE. ***
+        // The probe skipped Deprecated classes and gated properties, so these
+        // never appeared in the forward gap: BodyPosition.ReachedTarget and
+        // RocketPropulsion's signals sit on classes older samples use heavily.
+        // An event that EXISTS and never fires is closer to a client than one
+        // that raises on connect -- the host does not simulate, so a client
+        // whose target is never reached behaves the same way.
+        "AllowedGearTypeChanged", "AudioInputRequested", "AxisChanged", "ButtonChanged",
+        "Close", "Deselected", "DialogChoiceSelected", "DidEnd", "DragContinue", "DragEnd",
+        "DragStart", "EmotesChanged", "EquippedEmotesChanged", "EventConnected",
+        "EventDisconnected", "FlagCaptured", "Hit", "InputPinsChanged", "Looped",
+        "MouseDrag", "MoveStateChanged", "OnMessage", "OnSensorOutputChanged",
+        "OnStateChanged", "PlayFailed", "PointsAwarded", "Pressed", "ReachedTarget",
+        "ReceiverConnected", "ReceiverDisconnected", "Released", "Selected",
+        "ServerLifecycleChanged", "ServerLowMemoryWarning", "ServerRestartScheduled",
+        "ServiceAdded", "ServiceRemoving", "SourceValueChanged", "StyleRulesChanged",
+        "TestFramesCountdownAboutToStart", "TrackerError", "TrackerPrompt",
+        "WiringChanged", "equipped", "unequipped",
+};
     if (signals.contains(std::string(name)))
+    {
+        // *** A CLASS-SCOPED EVENT EXISTS ONLY ON THE CLASS THAT DECLARES IT.
+        // *** The set above is flat, so without this every name in it answered
+        // a signal on EVERY instance -- part.Died, part.Heartbeat, part.Chatted
+        // -- which is worse than the method version of the same defect, because
+        // a script can CONNECT to one and simply never fire, and that reads as a
+        // logic bug rather than a missing member. See kSignalOwners.
+        //
+        // A name the dump does not know stays universal, which is the old
+        // behaviour: those are the deprecated aliases and this host's additions.
+        if (signalIsClassScoped(name))
+        {
+            if (!instance)
+                return false;
+            for (const auto& row : kSignalOwners)
+                if (row.first == name && instance->isA(std::string(row.second)))
+                    return true;
+            return false;
+        }
         return true;
+    }
     if (!instance)
         return false;
     if (instance->className() == "BindableEvent" && name == "Event") return true;
     if (instance->className() == "RemoteEvent" && (name == "OnClientEvent" || name == "OnServerEvent")) return true;
+    return false;
+}
+
+// *** GENERATED from tools/API-Dump.cached.json -- WHICH CLASS OWNS EACH
+// METHOD. *** 160 method names, 218 (method, declaring class) pairs.
+//
+// isKnownMethod's set is FLAT: a name in it reads as a function on EVERY
+// instance. That made this host answer part.GetService, part.Kick,
+// part.JSONEncode, part.FireServer and part.IsResimulating with functions. A
+// real client raises "GetService is not a valid member of Part" for all of
+// them -- measured 2026-08-30 (probe VELOIX3): fourteen tested, fourteen
+// refusals, so this is captured behaviour and not an inference from the dump.
+//
+// Only the DECLARING class is listed. isA() covers every subclass, so BasePart
+// alone answers for all nineteen part types and PVInstance for all thirty-three
+// pivotable ones. Members that are security-gated or NotScriptable in the dump
+// were excluded when this was generated: a script cannot see those, so they
+// must not become visible here.
+//
+// A name absent from this table stays universal, which is the old behaviour.
+// That deliberately covers the 41 members every Instance really has, plus the
+// lowercase aliases and the executor's own additions (HttpGet, GetMemStats and
+// friends), which are not in the dump and must not be guessed at.
+constexpr std::pair<std::string_view, std::string_view> kMethodOwners[] = {
+    // The legacy lowercase aliases are scoped exactly like their PascalCase
+    // twins. Without this they sat in the flat method set and answered on
+    // EVERY instance -- Accessory.fire, Accessory.moveTo -- which the reverse
+    // audit reported as leaks the moment they were added.
+    {"AddItem", "Debris"},
+    {"AngularAccelerationToTorque", "BasePart"},
+    {"ApplyLayout", "UIGridStyleLayout"},
+    {"ArePartsTouchingOthers", "WorldRoot"},
+    {"Base64Decode", "EncodingService"},
+    {"Base64Encode", "EncodingService"},
+    {"BindAction", "ContextActionService"},
+    {"BindToRenderStep", "RunService"},
+    {"BindToSimulation", "RunService"},
+    {"Blockcast", "WorldRoot"},
+    {"BreakJoints", "BasePart"},
+    {"BreakJoints", "Model"},
+    {"CanCollideWith", "BasePart"},
+    {"CanSetNetworkOwnership", "BasePart"},
+    {"Cancel", "AudioPlayer"},
+    {"Cancel", "TweenBase"},
+    {"CaptureFocus", "TextBox"},
+    {"ChangeState", "Humanoid"},
+    {"CollisionGroupSetCollidable", "PhysicsService"},
+    {"CollisionGroupSetCollidable", "WorldRoot"},
+    {"CollisionGroupsAreCollidable", "PhysicsService"},
+    {"CollisionGroupsAreCollidable", "WorldRoot"},
+    {"CompressBuffer", "EncodingService"},
+    {"ComputeBufferHash", "EncodingService"},
+    {"ComputeStringHash", "EncodingService"},
+    {"Create", "TweenService"},
+    {"CreateWebStreamClient", "HttpService"},
+    {"DecompressBuffer", "EncodingService"},
+    {"DistanceFromCharacter", "Player"},
+    {"FindService", "ServiceProvider"},
+    {"Fire", "BindableEvent"},
+    {"Fire", "InputAction"},
+    {"Fire", "InputBinding"},
+    {"Fire", "RocketPropulsion"},
+    {"FireAllClients", "RemoteEvent"},
+    {"FireAllClients", "UnreliableRemoteEvent"},
+    {"FireClient", "RemoteEvent"},
+    {"FireClient", "UnreliableRemoteEvent"},
+    {"FireServer", "RemoteEvent"},
+    {"FireServer", "UnreliableRemoteEvent"},
+    {"GenerateGUID", "HttpService"},
+    {"GetAccessories", "Humanoid"},
+    {"GetAccessories", "HumanoidDescription"},
+    {"GetAsync", "GlobalDataStore"},
+    {"GetAsync", "HttpService"},
+    {"GetAsync", "MemoryStoreDistributedCounter"},
+    {"GetAsync", "MemoryStoreHashMap"},
+    {"GetAsync", "MemoryStoreSortedMap"},
+    {"GetBoundingBox", "Model"},
+    {"GetBoundingRect", "Path2D"},
+    {"GetCharacterAppearanceInfoAsync", "Players"},
+    {"GetClosestPointOnSurface", "BasePart"},
+    {"GetConnectedParts", "BasePart"},
+    {"GetControlPoint", "Path2D"},
+    {"GetControlPoints", "Path2D"},
+    {"GetCore", "StarterGui"},
+    {"GetCoreGuiEnabled", "StarterGui"},
+    {"GetDataStore", "DataStoreService"},
+    {"GetDecompressedBufferSize", "EncodingService"},
+    {"GetExtentsSize", "Model"},
+    {"GetInstanceAddedSignal", "CollectionService"},
+    {"GetInstanceRemovedSignal", "CollectionService"},
+    {"GetJoints", "BasePart"},
+    {"GetLastInputType", "UserInputService"},
+    {"GetLayoutNodeTree", "LayerCollector"},
+    {"GetLength", "Path2D"},
+    {"GetLimb", "Humanoid"},
+    {"GetMass", "BasePart"},
+    {"GetMaxCollisionGroups", "PhysicsService"},
+    {"GetMaxCollisionGroups", "WorldRoot"},
+    {"GetMaxControlPoints", "Path2D"},
+    {"GetMetadata", "DataStoreIncrementOptions"},
+    {"GetMetadata", "DataStoreKeyInfo"},
+    {"GetMetadata", "DataStoreSetOptions"},
+    {"GetMouse", "Player"},
+    {"GetMoveVelocity", "Humanoid"},
+    {"GetNetworkOwner", "BasePart"},
+    {"GetNetworkOwnershipAuto", "BasePart"},
+    {"GetNetworkPing", "Player"},
+    {"GetNoCollisionConstraints", "BasePart"},
+    {"GetOrderedDataStore", "DataStoreService"},
+    {"GetPartBoundsInBox", "WorldRoot"},
+    {"GetPartBoundsInRadius", "WorldRoot"},
+    {"GetPartsInPart", "WorldRoot"},
+    {"GetPivot", "PVInstance"},
+    {"GetPlayerByUserId", "Players"},
+    {"GetPlayerFromCharacter", "Players"},
+    {"GetPlayers", "Players"},
+    {"GetPlayers", "Team"},
+    {"GetPlayingAnimationTracks", "AnimationController"},
+    {"GetPlayingAnimationTracks", "Animator"},
+    {"GetPlayingAnimationTracks", "Humanoid"},
+    {"GetPositionOnCurve", "Path2D"},
+    {"GetPositionOnCurveArcLength", "Path2D"},
+    {"GetPredictionStatus", "RunService"},
+    {"GetPrimaryPartCFrame", "Model"},
+    {"GetRankInGroup", "Player"},
+    {"GetRegisteredCollisionGroups", "PhysicsService"},
+    {"GetRegisteredCollisionGroups", "WorldRoot"},
+    {"GetRenderCFrame", "BasePart"},
+    {"GetRenderCFrame", "Camera"},
+    {"GetRoleInGroup", "Player"},
+    {"GetRootPart", "BasePart"},
+    {"GetScrollVelocity", "ScrollingFrame"},
+    {"GetSecret", "HttpService"},
+    {"GetService", "ServiceProvider"},
+    {"GetState", "Humanoid"},
+    {"GetState", "InputAction"},
+    {"GetState", "PlayerControlState"},
+    {"GetStateEnabled", "Humanoid"},
+    {"GetStatuses", "Humanoid"},
+    {"GetTagged", "CollectionService"},
+    {"GetTangentOnCurve", "Path2D"},
+    {"GetTangentOnCurveArcLength", "Path2D"},
+    {"GetTouchingParts", "BasePart"},
+    {"GetVelocityAtPosition", "BasePart"},
+    {"GetVersionAsync", "DataStore"},
+    {"HasAppearanceLoaded", "Player"},
+    {"IncrementAsync", "GlobalDataStore"},
+    {"IncrementAsync", "MemoryStoreDistributedCounter"},
+    {"InsertControlPoint", "Path2D"},
+    {"Invoke", "BindableFunction"},
+    {"InvokeClient", "RemoteFunction"},
+    {"InvokeServer", "RemoteFunction"},
+    {"IsClient", "RunService"},
+    {"IsCollisionGroupRegistered", "PhysicsService"},
+    {"IsCollisionGroupRegistered", "WorldRoot"},
+    {"IsFocused", "TextBox"},
+    {"IsFriendsWith", "Player"},
+    {"IsGrounded", "BasePart"},
+    {"IsInGroup", "Player"},
+    {"IsKeyDown", "UserInputService"},
+    {"IsLoaded", "DataModel"},
+    {"IsMouseButtonPressed", "UserInputService"},
+    {"IsResimulating", "RunService"},
+    {"IsRunMode", "RunService"},
+    {"IsRunning", "RunService"},
+    {"IsServer", "RunService"},
+    {"IsStudio", "RunService"},
+    {"IsVerified", "Player"},
+    {"JSONDecode", "HttpService"},
+    {"JSONEncode", "HttpService"},
+    {"Kick", "Player"},
+    {"ListKeysAsync", "DataStore"},
+    {"LoadCharacter", "Player"},
+    {"MakeJoints", "BasePart"},
+    {"MakeJoints", "Model"},
+    {"MoveTo", "Humanoid"},
+    {"MoveTo", "Model"},
+    {"Pause", "AudioTextToSpeech"},
+    {"Pause", "Sound"},
+    {"Pause", "TweenBase"},
+    {"Pause", "VideoFrame"},
+    {"Pause", "VideoPlayer"},
+    {"PivotTo", "PVInstance"},
+    {"Play", "AnimationTrack"},
+    {"Play", "AudioPlayer"},
+    {"Play", "AudioTextToSpeech"},
+    {"Play", "HapticEffect"},
+    {"Play", "Sound"},
+    {"Play", "TweenBase"},
+    {"Play", "VideoFrame"},
+    {"Play", "VideoPlayer"},
+    {"PostAsync", "HttpService"},
+    {"PromptPremiumPurchase", "MarketplaceService"},
+    {"Raycast", "WorldRoot"},
+    {"RegisterCollisionGroup", "PhysicsService"},
+    {"RegisterCollisionGroup", "WorldRoot"},
+    {"ReleaseFocus", "TextBox"},
+    {"RemoveAsync", "GlobalDataStore"},
+    {"RemoveAsync", "MemoryStoreHashMap"},
+    {"RemoveAsync", "MemoryStoreQueue"},
+    {"RemoveAsync", "MemoryStoreSortedMap"},
+    {"RemoveControlPoint", "Path2D"},
+    {"RequestAsync", "HttpService"},
+    {"Reset", "UserSettings"},
+    {"ResetScrollVelocity", "ScrollingFrame"},
+    {"Resume", "DebuggerManager"},
+    {"Resume", "Sound"},
+    {"SetAsync", "GlobalDataStore"},
+    {"SetAsync", "MemoryStoreHashMap"},
+    {"SetAsync", "MemoryStoreSortedMap"},
+    {"SetControlPoints", "Path2D"},
+    {"SetCore", "StarterGui"},
+    {"SetCoreGuiEnabled", "StarterGui"},
+    {"SetCustomSortFunction", "UIGridStyleLayout"},
+    {"SetMetadata", "DataStoreIncrementOptions"},
+    {"SetMetadata", "DataStoreSetOptions"},
+    {"SetPredictionMode", "RunService"},
+    {"SetPrimaryPartCFrame", "Model"},
+    {"Shapecast", "WorldRoot"},
+    {"Spherecast", "WorldRoot"},
+    {"Stop", "AnimationTrack"},
+    {"Stop", "AudioPlayer"},
+    {"Stop", "AudioRecorder"},
+    {"Stop", "ExecutedRemoteCommand"},
+    {"Stop", "HapticEffect"},
+    {"Stop", "Sound"},
+    {"TakeDamage", "Humanoid"},
+    {"TorqueToAngularAcceleration", "BasePart"},
+    {"TweenPosition", "GuiObject"},
+    {"TweenSize", "GuiObject"},
+    {"TweenSizeAndPosition", "GuiObject"},
+    {"UnbindAction", "ContextActionService"},
+    {"UnbindFromRenderStep", "RunService"},
+    {"UnregisterCollisionGroup", "PhysicsService"},
+    {"UnregisterCollisionGroup", "WorldRoot"},
+    {"UpdateAsync", "GlobalDataStore"},
+    {"UpdateAsync", "MemoryStoreHashMap"},
+    {"UpdateAsync", "MemoryStoreSortedMap"},
+    {"UpdateControlPoint", "Path2D"},
+    {"UrlEncode", "HttpService"},
+    {"WorldToViewportPoint", "Camera"},
+    {"addItem", "Debris"},
+    {"breakJoints", "BasePart"},
+    {"breakJoints", "Model"},
+    {"fire", "RocketPropulsion"},
+    {"getMass", "BasePart"},
+    {"getPlayers", "Players"},
+    {"getService", "ServiceProvider"},
+    {"isFriendsWith", "Player"},
+    {"makeJoints", "BasePart"},
+    {"makeJoints", "Model"},
+    {"moveTo", "Model"},
+    {"pause", "Sound"},
+    {"play", "Sound"},
+    {"playerFromCharacter", "Players"},
+    {"players", "Players"},
+    {"service", "ServiceProvider"},
+    {"stop", "Sound"},
+    {"takeDamage", "Humanoid"},
+};
+
+// True when the name is scoped at all -- i.e. it appears in the table above.
+[[nodiscard]] inline bool methodIsClassScoped(std::string_view name) noexcept
+{
+    for (const auto& row : kMethodOwners)
+        if (row.first == name)
+            return true;
     return false;
 }
 
@@ -3214,6 +4753,10 @@ bool Environment::Impl::isKnownMethod(std::string_view name) const
         "InvokeClient", "JSONEncode", "JSONDecode", "GenerateGUID", "UrlEncode", "UrlDecode",
         "GetTagged", "GetInstanceAddedSignal", "GetInstanceRemovedSignal", "BindToRenderStep",
         "UnbindFromRenderStep", "IsStudio", "IsClient", "IsServer", "IsRunning",
+        // RunService ONLY. It was on the shared instance list, so every instance
+        // answered it; a client raises "IsResimulating is not a valid member of
+        // Part" and answers false on RunService. Measured 2026-08-30 (RESIM1).
+        "IsResimulating",
         "IsEdit", "IsRunMode", "Run", "Reset", "SetCore",
         "GetCore", "SetCoreGuiEnabled", "GetCoreGuiEnabled", "BindAction", "UnbindAction",
         "GetLastInputType", "IsKeyDown", "IsMouseButtonPressed", "CaptureFocus", "ReleaseFocus",
@@ -3222,6 +4765,33 @@ bool Environment::Impl::isKnownMethod(std::string_view name) const
         // probe calling workspace:GetPartBoundsInBox got "not a valid member of
         // Workspace", which no Roblox client answers.
         "GetPartBoundsInBox", "GetPartBoundsInRadius", "GetPartsInPart",
+        // *** SCOPED TO ONE CLASS -- see kClassScopedMethods. *** This set is
+        // FLAT: every name in it reads as a function on EVERY instance, so a
+        // bare add here would also make part.PromptPremiumPurchase a function.
+        // Measured 2026-08-30 (probe VELOIX3): a real client raises
+        // "PromptPremiumPurchase is not a valid member of Part". These two are
+        // gated by class at the read path instead.
+        "PromptPremiumPurchase", "GetCharacterAppearanceInfoAsync",
+        // DataStoreService and the store object. Scoped by the generated
+        // table below, so GetDataStore does not become a Part member.
+        // Humanoid was the largest single gap in the forward audit. These seven
+        // answer a VALUE for a fresh Humanoid, so they are capturable; the rest
+        // of its absent methods (LoadAnimation, ApplyDescription, EquipTool)
+        // perform actions this host has no machinery for and stay absent.
+        // BasePart physics: the value-answering subset, at BasePart level so it
+        // covers every part class at once.
+        "GetRootPart", "CanSetNetworkOwnership", "GetNetworkOwner",
+        "GetNetworkOwnershipAuto", "GetVelocityAtPosition", "CanCollideWith",
+        "GetClosestPointOnSurface", "TorqueToAngularAcceleration",
+        "AngularAccelerationToTorque",
+        // Player: the value-answering subset. See the Player block for why the
+        // other forty stay absent.
+        "IsVerified", "HasAppearanceLoaded", "GetNetworkPing", "IsInGroup",
+        "IsFriendsWith", "GetRankInGroup", "GetRoleInGroup", "DistanceFromCharacter",
+        "GetState", "GetStateEnabled", "GetMoveVelocity", "GetAccessories",
+        "GetStatuses", "GetPlayingAnimationTracks", "GetLimb",
+        "GetDataStore", "GetOrderedDataStore", "SetAsync", "RemoveAsync",
+        "IncrementAsync", "UpdateAsync", "GetVersionAsync", "ListKeysAsync",
         // Camera projection, reported as the blocker by an ESP sample once
         // its decryption was correct. Security None in the API dump.
         "WorldToViewportPoint",
@@ -3271,13 +4841,34 @@ bool Environment::Impl::isKnownMethod(std::string_view name) const
         "GetMass", "getMass", "GetRenderCFrame", "MakeJoints", "makeJoints",
         "BreakJoints", "breakJoints", "GetConnectedParts", "GetJoints",
         "GetTouchingParts", "GetNoCollisionConstraints", "IsGrounded",
-        "IsResimulating", "SetPredictionMode",
+        // *** IsResimulating IS NOT A MEMBER ON A CLIENT. *** The API dump lists
+        // it, and this host answered false from that dump -- but a real client
+        // raises "IsResimulating is not a valid member of Part". Measured
+        // 2026-08-30 (probe UNMEASURED1), which is the REVERSE audit: a member
+        // the host wrongly ANSWERS is as loud a tell as one it wrongly refuses,
+        // and only the refusing direction is natural to test for.
+        "SetPredictionMode",
         // The StyleSheet accessors. Reachable on a client (Security=None) and
         // absent here, so an ordinary call was a nil index.
         "GetStyled", "GetStyledPropertyChangedSignal",
         "ResetPropertyToDefault", "QueryDescendants",
         "children", "clone", "destroy", "findFirstChild", "getChildren",
         "isDescendantOf", "remove", "isA", "className",
+        // Legacy lowercase aliases of methods this host already implements.
+        // Old scripts use them constantly -- sound:play(), model:moveTo(),
+        // humanoid:takeDamage() -- and each was reported absent by the surface
+        // probe while its PascalCase twin worked. Routing, not new behaviour.
+        "fire", "isFriendsWith", "moveTo", "pause", "play", "stop", "takeDamage",
+        "addItem", "getPlayers", "players", "playerFromCharacter",
+        // *** THE LEGACY LOWERCASE FORMS OF GetService. *** Both are declared
+        // on ServiceProvider with Security=None, so a real client answers
+        // `game:service("Players")` and `game:getService("Players")`. They were
+        // invisible to the forward canary because it probes creatable classes
+        // and services, and DataModel is neither -- so `game` itself, and every
+        // member it inherits from ServiceProvider, was never checked.
+        // Deprecated, and still the spelling a lot of older and obfuscated code
+        // uses; a script reaching for either got a hard nil index here.
+        "getService", "service",
         "GetAsync", "PostAsync", "RequestAsync", "HttpGet", "HttpGetAsync",
         "HttpPost", "HttpPostAsync", "Base64Encode", "Base64Decode",
         "ComputeStringHash", "ComputeBufferHash", "CompressBuffer",
@@ -3577,6 +5168,89 @@ std::string hashAlgorithmName(lua_State* state, int index)
 // The four bytes that mark this host's stand-in compression container, plus a
 // little-endian original length. See the comment on CompressBuffer.
 constexpr char kCompressionMagic[4] = {'C', 'L', 'Z', '0'};
+
+// A Zstd frame begins with the magic number 0xFD2FB528, stored little-endian.
+[[nodiscard]] bool looksLikeZstdFrame(std::string_view bytes)
+{
+    return bytes.size() >= 4
+        && static_cast<unsigned char>(bytes[0]) == 0x28
+        && static_cast<unsigned char>(bytes[1]) == 0xB5
+        && static_cast<unsigned char>(bytes[2]) == 0x2F
+        && static_cast<unsigned char>(bytes[3]) == 0xFD;
+}
+
+// Refuse to expand beyond this. The inputs here are UNTRUSTED -- decompressing
+// a hostile sample's payload is the entire point -- and a small frame can
+// legitimately declare an enormous output, so an unbounded loop would hand any
+// sample an easy way to hang or OOM the host analysing it.
+constexpr std::uint64_t kMaxDecompressedBytes = 512ull * 1024ull * 1024ull;
+
+// Streamed rather than single-shot: a frame is allowed to omit its content size
+// from the header, and ZSTD_decompress cannot size an output buffer for one.
+// `tooLarge` distinguishes the two ways this fails. They mean opposite
+// things to whoever is reading the error: hitting the cap is a FINDING
+// about the sample (it declared an enormous expansion), while a decode
+// error is a complaint about the data. Reporting both as "could not
+// decompress" sends an operator hunting a corruption bug that is not there.
+[[nodiscard]] std::optional<std::string> zstdDecompress(std::string_view input,
+                                                       bool& tooLarge)
+{
+    tooLarge = false;
+    ZSTD_DStream* stream = ZSTD_createDStream();
+    if (!stream)
+        return std::nullopt;
+    ZSTD_initDStream(stream);
+
+    std::string out;
+    std::vector<char> chunk(ZSTD_DStreamOutSize());
+    ZSTD_inBuffer in{input.data(), input.size(), 0};
+    bool complete = false;
+    while (in.pos < in.size)
+    {
+        ZSTD_outBuffer outBuffer{chunk.data(), chunk.size(), 0};
+        const std::size_t rc = ZSTD_decompressStream(stream, &outBuffer, &in);
+        if (ZSTD_isError(rc))
+        {
+            ZSTD_freeDStream(stream);
+            return std::nullopt;
+        }
+        if (out.size() + outBuffer.pos > kMaxDecompressedBytes)
+        {
+            tooLarge = true;
+            ZSTD_freeDStream(stream);
+            return std::nullopt;
+        }
+        out.append(chunk.data(), outBuffer.pos);
+        if (rc == 0)
+        {
+            complete = true;
+            break;
+        }
+    }
+    ZSTD_freeDStream(stream);
+    // *** A FRAME THAT NEVER ENDED IS A FAILURE, NOT A PARTIAL RESULT. ***
+    // The loop above only exits when the input is exhausted, so testing
+    // `in.pos < in.size` here was dead: a TRUNCATED frame consumed all of its
+    // input without ZSTD_decompressStream ever returning 0, fell through, and
+    // handed back whatever had been decoded so far. A guest then proceeded on
+    // half a payload with no error -- the worst outcome for a host whose job is
+    // to report faithfully what a sample did.
+    if (!complete)
+        return std::nullopt;
+    return out;
+}
+
+[[nodiscard]] std::optional<std::string> zstdCompress(std::string_view input)
+{
+    const std::size_t bound = ZSTD_compressBound(input.size());
+    std::string out(bound, '\0');
+    const std::size_t written =
+        ZSTD_compress(out.data(), bound, input.data(), input.size(), ZSTD_CLEVEL_DEFAULT);
+    if (ZSTD_isError(written))
+        return std::nullopt;
+    out.resize(written);
+    return out;
+}
 } // namespace
 
 int Environment::Impl::dispatchEncodingServiceMethod(lua_State* state, std::string_view method)
@@ -3638,20 +5312,55 @@ int Environment::Impl::dispatchEncodingServiceMethod(lua_State* state, std::stri
     }
     if (method == "CompressBuffer" || method == "DecompressBuffer" || method == "GetDecompressedBufferSize")
     {
-        // Enum.CompressionAlgorithm has one member, Zstd, and this host does
-        // not bundle a Zstd codec. Rather than fail every call, the data is
-        // wrapped in a self-describing container so a compress/decompress round
-        // trip inside the emulator returns exactly what went in. The bytes are
-        // NOT Zstd and will not decompress anywhere else.
+        // Enum.CompressionAlgorithm has one member, Zstd, and this is REAL Zstd:
+        // the codec is already linked for the HTTP transport's content-encoding,
+        // so the same one the client uses is used here.
+        //
+        // It did not used to be. The data was wrapped in a self-describing
+        // "CLZ0" container that only round-tripped inside this emulator, and
+        // DecompressBuffer refused anything else -- so a sample handing real
+        // Zstd to DecompressBuffer, which is the only thing a real sample ever
+        // does, hit a hard stop. The container is still ACCEPTED on the way in
+        // so buffers produced by older runs keep working.
         const std::string_view input = checkBufferArgument(state, 2);
         if (method == "CompressBuffer")
         {
-            std::string out(kCompressionMagic, sizeof(kCompressionMagic));
-            const std::uint32_t size = static_cast<std::uint32_t>(input.size());
-            for (int shift = 0; shift < 32; shift += 8)
-                out.push_back(static_cast<char>((size >> shift) & 0xff));
-            out.append(input);
-            pushBuffer(state, out);
+            const std::optional<std::string> packed = zstdCompress(input);
+            if (!packed)
+                return raiseLuaError(state, "EncodingService: CompressBuffer failed");
+            pushBuffer(state, *packed);
+            return 1;
+        }
+
+        // Real Zstd first: this is what a client produces and what a sample
+        // hands back.
+        if (looksLikeZstdFrame(input))
+        {
+            if (method == "GetDecompressedBufferSize")
+            {
+                const unsigned long long declared =
+                    ZSTD_getFrameContentSize(input.data(), input.size());
+                if (declared == ZSTD_CONTENTSIZE_UNKNOWN
+                    || declared == ZSTD_CONTENTSIZE_ERROR)
+                {
+                    // A frame need not record its size. Roblox returns an
+                    // optional number, and nil is "cannot tell" -- decompressing
+                    // just to answer would be a denial-of-service on a big one.
+                    lua_pushnil(state);
+                    return 1;
+                }
+                lua_pushnumber(state, static_cast<double>(declared));
+                return 1;
+            }
+
+            bool tooLarge = false;
+            const std::optional<std::string> plain = zstdDecompress(input, tooLarge);
+            if (!plain)
+                return raiseLuaError(state, tooLarge
+                    ? "EncodingService: DecompressBuffer refused a frame that expands "
+                      "past this host's decompression limit"
+                    : "EncodingService: DecompressBuffer could not decompress the Zstd data");
+            pushBuffer(state, *plain);
             return 1;
         }
 
@@ -3667,8 +5376,7 @@ int Environment::Impl::dispatchEncodingServiceMethod(lua_State* state, std::stri
                 return 1;
             }
             return raiseLuaError(state,
-                "EncodingService: this host can only decompress buffers produced by its own "
-                "CompressBuffer; real Zstd data is not supported");
+                "EncodingService: DecompressBuffer expects Zstd data");
         }
 
         std::uint32_t size = 0;
@@ -3686,7 +5394,17 @@ int Environment::Impl::dispatchEncodingServiceMethod(lua_State* state, std::stri
         return 1;
     }
 
-    return raiseLuaError(state, "EncodingService has no method '%s'", std::string(method).c_str());
+    // *** FALL THROUGH, DO NOT RAISE. *** This used to end the dispatch for
+    // anything it did not recognise, and its caller returned unconditionally --
+    // so EncodingService lost every GENERIC Instance method. `svc:IsA("Instance")`
+    // raised "EncodingService has no method 'IsA'" while `svc.IsA` happily
+    // answered a function: indexing and calling disagreed, which is a worse tell
+    // than either failing alone.
+    //
+    // -1 means "not mine"; the caller then continues to the generic handling,
+    // matching dispatchPath2DMethod and dispatchFloatCurveMethod. The genuine
+    // argument errors above still raise.
+    return -1;
 }
 
 void Environment::Impl::fireSignal(
@@ -3899,7 +5617,8 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
         return raiseLuaTypeError(state, 1, "Instance");
     ActiveStateScope scope(owner, state);
     InstanceBox* box = requireInstanceBox(state, 1);
-    const char* keyText = luaL_checkstring(state, 2);
+    const std::string keyStorage = checkMemberKey(state, 2, true);
+    const char* keyText = keyStorage.c_str();
     const std::string_view key = keyText ? std::string_view(keyText) : std::string_view{};
 
     if (Debugger* debugger = Debugger::active(); debugger && debugger->watchingInstances())
@@ -3968,6 +5687,72 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
     // right whenever no scrollbar is showing, and off by ScrollBarThickness
     // along an axis that is currently scrollable. Nothing here renders or
     // decides scrollbar visibility, so the alternative would be inventing one.
+    // *** CurrentPhysicalProperties: the CUSTOM one if set, else the MATERIAL's. ***
+    // Absent here, so an ordinary read raised where a client answers. Measured
+    // 2026-08-30 (probe CUSTOMPP1) across all four transitions:
+    //
+    //   default Plastic, no custom   0.699999988, 0.300000012, 0.5, 1, 1, 0.300000012
+    //   custom density 5 set         5, 0.400000006, 0.600000024, 1, 1, 1
+    //   Material -> Ice, custom set  unchanged -- the custom WINS over the material
+    //   custom cleared, Ice          0.91900003, 0.0199999996, 0.150000006, 3, 1, 0.2
+    //
+    // Six values, the last being AcousticAbsorption -- see physicalPropertiesFor.
+    // SpecificGravity is the part's DENSITY on its own -- 0.7 for default
+    // plastic, measured 0.699999988079071 (the float32 of 0.7). It takes the
+    // SAME custom-else-material route as CurrentPhysicalProperties directly
+    // below, deliberately: deriving it from Mass and Size instead was one ULP
+    // out (0.7000000476837158), because the float32 Size components make the
+    // volume inexact. Sharing the source also stops the two ever disagreeing.
+    if (key == "SpecificGravity" && box->value->isA("BasePart"))
+    {
+        if (const Value* custom = box->value->property("CustomPhysicalProperties"))
+            if (const auto* record =
+                    std::get_if<std::shared_ptr<const RecordValue>>(custom))
+                if (*record)
+                    for (const auto& field : (*record)->fields)
+                        if (field.first == "Density")
+                            if (const double* found = std::get_if<double>(&field.second))
+                            {
+                                lua_pushnumber(state, asFloat32(*found));
+                                return 1;
+                            }
+        std::string material = "Plastic";
+        if (const Value* found = box->value->property("Material"))
+            if (const EnumValue* item = std::get_if<EnumValue>(found))
+                material = item->itemName;
+        const MaterialProperties* properties = physicalPropertiesFor(material);
+        if (!properties)
+            properties = physicalPropertiesFor("Plastic");
+        lua_pushnumber(state, asFloat32(properties->density));
+        return 1;
+    }
+
+    if (key == "CurrentPhysicalProperties" && box->value->isA("BasePart"))
+    {
+        if (const Value* custom = box->value->property("CustomPhysicalProperties"))
+            if (!std::holds_alternative<std::monostate>(*custom))
+            {
+                owner->pushValue(state, *custom);
+                return 1;
+            }
+        std::string material = "Plastic";
+        if (const Value* found = box->value->property("Material"))
+            if (const EnumValue* item = std::get_if<EnumValue>(found))
+                material = item->itemName;
+        const MaterialProperties* properties = physicalPropertiesFor(material);
+        if (!properties)
+            properties = physicalPropertiesFor("Plastic");
+        owner->pushRecord(state, "PhysicalProperties", {
+            {"Density", asFloat32(properties->density)},
+            {"Friction", asFloat32(properties->friction)},
+            {"Elasticity", asFloat32(properties->elasticity)},
+            {"FrictionWeight", asFloat32(properties->frictionWeight)},
+            {"ElasticityWeight", asFloat32(properties->elasticityWeight)},
+            {"AcousticAbsorption", asFloat32(properties->acousticAbsorption)},
+        });
+        return 1;
+    }
+
     if ((key == "AbsoluteWindowSize" || key == "AbsoluteCanvasSize")
         && box->value->className() == "ScrollingFrame")
     {
@@ -4011,7 +5796,14 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
     // BasePart.BrickColor and its lowercase alias are the same kind of computed
     // view over Color that BackgroundColor is over BackgroundColor3, and they
     // must follow an assignment rather than be stored.
-    if (key == "BrickColor" || key == "brickColor")
+    // *** SCOPED TO BasePart. *** BasePart is the ONLY class in the dump that
+    // declares BrickColor or its lowercase alias, but this test used to be
+    // "has a Color3-typed Color property", which is true of a great many
+    // classes. PointLight, SpotLight, SurfaceLight and UIStroke all answered a
+    // BrickColor a client refuses -- 8 of the 42 leaks the widened property
+    // audit found, and self-inflicted: the rule was written for BasePart and
+    // never bounded to it.
+    if ((key == "BrickColor" || key == "brickColor") && box->value->isA("BasePart"))
     {
         if (const Value* value = box->value->property("Color"))
             if (const Color3* colour = std::get_if<Color3>(value))
@@ -4020,15 +5812,501 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
                 return 1;
             }
     }
-    if (key == "BackgroundColor" || key == "BorderColor")
+    // A fresh Tween's TweenInfo is exactly TweenInfo.new()'s default -- measured
+    // (BULKPROP4): Time 1, DelayTime 0, RepeatCount 0, Reverses false,
+    // EasingDirection Out, EasingStyle Quad. Served as a computed record rather
+    // than seeded, because the model's property map has no way to build one.
+    if (box->value->isA("Tween") && key == "TweenInfo")
     {
-        const std::string source = std::string(key) + "3";
+        owner->pushRecord(state, "TweenInfo", {
+            {"Time", 1.0},
+            {"EasingStyle", EnumValue{"EasingStyle", "Quad", 3}},
+            {"EasingDirection", EnumValue{"EasingDirection", "Out", 1}},
+            {"RepeatCount", std::int64_t{0}},
+            {"Reverses", false},
+            {"DelayTime", 0.0},
+        });
+        return 1;
+    }
+
+    // Players.localPlayer is the legacy lowercase alias of LocalPlayer, and
+    // must track it rather than be stored separately -- the same shape as
+    // Player.userId and Camera.CoordinateFrame.
+    // *** game.workspace AND game.lighting ARE REAL, AND OLD CODE USES THEM
+    // CONSTANTLY. *** The dump declares `workspace`, `lighting`, `Workspace`
+    // and `RunService` as ReadOnly properties ON DataModel, all Security=None.
+    // `game.Workspace` and `game.Lighting` happened to work here only because
+    // child lookup finds a service by NAME -- but `game.workspace` raised, and
+    // the lowercase spelling is the common one in older and obfuscated scripts.
+    // A raise there kills the script outright.
+    //
+    // RunService is the one that cannot come from child lookup at all: the
+    // service's Name is "Run Service", with a space, so `game.RunService` has
+    // to resolve as a PROPERTY. Captured 2026-08-31 (CAPT1-CAPT5); all three
+    // answered the service instance on a live client.
+    //
+    // Served as computed views, not stored: the service is fetched on demand,
+    // so the alias cannot go stale or hand back a service that was never
+    // created. GetService is what creates it, exactly as a client does.
+    if (box->value->isA("DataModel"))
+    {
+        const char* service = nullptr;
+        if (key == "workspace" || key == "Workspace")
+            service = "Workspace";
+        else if (key == "lighting")
+            service = "Lighting";
+        else if (key == "RunService")
+            service = "RunService";
+        if (service)
+        {
+            owner->pushInstance(state, owner->model.getService(service));
+            return 1;
+        }
+    }
+
+    if (box->value->isA("Players") && key == "localPlayer")
+    {
+        if (const Value* value = box->value->property("LocalPlayer"))
+        {
+            owner->pushValue(state, *value);
+            return 1;
+        }
+    }
+
+    // Camera.CoordinateFrame and .focus are the LEGACY ALIASES of CFrame and
+    // Focus, not separate values -- so they are computed from them rather than
+    // stored. A client answered 0, 20, 20 for CoordinateFrame, but that is
+    // wherever the Studio viewport camera was sitting, not a default: baking it
+    // in would freeze one session's camera into every run. Mirroring the real
+    // property is right whatever this host's camera is.
+    if (box->value->isA("Camera") && (key == "CoordinateFrame" || key == "focus"))
+    {
+        const char* source = key == "focus" ? "Focus" : "CFrame";
         if (const Value* value = box->value->property(source))
-            if (const Color3* colour = std::get_if<Color3>(value))
+        {
+            owner->pushValue(state, *value);
+            return 1;
+        }
+    }
+
+    // BasePart.ResizeableFaces is every face on a default part -- measured
+    // (BASEPART1). Computed rather than stored because the model has no Faces
+    // type, the same route BrickColor takes.
+    if (box->value->isA("BasePart") && key == "ResizeableFaces")
+    {
+        owner->pushRecord(state, "Faces", {
+            {"Top", true}, {"Bottom", true}, {"Left", true},
+            {"Right", true}, {"Back", true}, {"Front", true},
+        });
+        return 1;
+    }
+    // *** THE LAST THIRTEEN PROPERTY DEFAULTS: SEQUENCES AND FontFace. ***
+    // Captured 2026-08-31 (BULKPROP1/3/4). Like the Content and BrickColor
+    // ones, the model's property map has no alternative for these types, so
+    // they are computed here.
+    //
+    // Every sequence is a two-keypoint constant -- one at time 0 and one at
+    // time 1 with the same value -- which is what NumberSequence.new(v) and
+    // ColorSequence.new(c) build, and the host's own constructors already
+    // print exactly the captured strings ("0 0.5 0 1 0.5 0 ").
+    //
+    // The VALUES differ per member and are not guessable: Beam and Trail carry
+    // a 0.5 transparency, ParticleEmitter.Size is 1, and its Squash and
+    // Transparency are 0. A single blanket default would be wrong for most.
+    {
+        struct SequenceDefault
+        {
+            std::string_view className;
+            std::string_view member;
+            bool colour;
+            double value;   // ignored for colour, which is always white
+        };
+        static constexpr SequenceDefault kSequenceDefaults[] = {
+            {"Beam", "Color", true, 0.0},
+            {"Beam", "Transparency", false, 0.5},
+            {"ParticleEmitter", "Color", true, 0.0},
+            {"ParticleEmitter", "Size", false, 1.0},
+            {"ParticleEmitter", "Squash", false, 0.0},
+            {"ParticleEmitter", "Transparency", false, 0.0},
+            {"Trail", "Color", true, 0.0},
+            {"Trail", "Transparency", false, 0.5},
+            {"UIGradient", "Color", true, 0.0},
+            {"UIGradient", "Transparency", false, 0.0},
+        };
+        for (const SequenceDefault& row : kSequenceDefaults)
+        {
+            if (key != row.member || !box->value->isA(std::string(row.className)))
+                continue;
+            std::vector<std::vector<RecordField>> keypoints;
+            for (double time : {0.0, 1.0})
             {
-                owner->pushBrickColorNearest(state, colour->r, colour->g, colour->b);
+                std::vector<RecordField> keypoint{{"Time", time}};
+                if (row.colour)
+                    keypoint.push_back({"Value", Color3{1.0, 1.0, 1.0}});
+                else
+                {
+                    keypoint.push_back({"Value", row.value});
+                    keypoint.push_back({"Envelope", 0.0});
+                }
+                keypoints.push_back(std::move(keypoint));
+            }
+            owner->pushSequenceRecord(state,
+                row.colour ? "ColorSequence" : "NumberSequence",
+                row.colour ? "ColorSequenceKeypoint" : "NumberSequenceKeypoint",
+                std::move(keypoints));
+            return 1;
+        }
+    }
+
+    // TextLabel, TextButton and TextBox all default to LegacyArial at Regular
+    // weight and Normal style -- measured, and the same for all three, like
+    // their TextColor3.
+    // *** FOUR CLASSES, THREE DIFFERENT FAMILIES. *** Captured 2026-08-31
+    // (CAPT1-CAPT5). The obvious guess -- "they all default to the text
+    // classes' LegacyArial" -- is wrong twice out of four:
+    //
+    //     TextLabel/TextButton/TextBox   LegacyArial      Regular
+    //     InputActionLabel               LegacyArial      Regular
+    //     BubbleChatMessageProperties    GothamSSm        Medium
+    //     GetTextBoundsParams            SourceSansPro    Regular
+    //
+    // BubbleChatMessageProperties is the one that also differs in WEIGHT, so a
+    // table keyed on family alone would still have been wrong for it.
+    {
+        struct FontDefault
+        {
+            std::string_view className;
+            std::string_view member;
+            std::string_view family;
+            std::string_view weightName;
+            std::int64_t weight;
+        };
+        static constexpr FontDefault kFontDefaults[] = {
+            {"TextLabel", "FontFace", "LegacyArial", "Regular", 400},
+            {"TextButton", "FontFace", "LegacyArial", "Regular", 400},
+            {"TextBox", "FontFace", "LegacyArial", "Regular", 400},
+            {"InputActionLabel", "FontFace", "LegacyArial", "Regular", 400},
+            {"BubbleChatMessageProperties", "FontFace", "GothamSSm", "Medium", 500},
+            {"GetTextBoundsParams", "Font", "SourceSansPro", "Regular", 400},
+        };
+        for (const FontDefault& row : kFontDefaults)
+        {
+            if (key != row.member || !box->value->isA(std::string(row.className)))
+                continue;
+            owner->pushRecord(state, "Font", {
+                {"Family", "rbxasset://fonts/families/" + std::string(row.family) + ".json"},
+                {"Weight", EnumValue{"FontWeight", std::string(row.weightName), row.weight}},
+                {"Style", EnumValue{"FontStyle", "Normal", 0}},
+            });
+            return 1;
+        }
+    }
+
+    // *** Axes, Faces AND Ray DEFAULTS. *** Three more the model's property map
+    // cannot hold, captured the same way. ArcHandles ships all three axes and
+    // Handles all six faces -- neither is empty, which a "default-construct it"
+    // shortcut would have produced.
+    if (key == "Axes" && box->value->isA("ArcHandles"))
+    {
+        owner->pushRecord(state, "Axes", {
+            {"X", true}, {"Y", true}, {"Z", true},
+            {"Top", false}, {"Bottom", false}, {"Left", false},
+            {"Right", false}, {"Back", false}, {"Front", false},
+        });
+        return 1;
+    }
+    if (key == "Faces" && box->value->isA("Handles"))
+    {
+        owner->pushRecord(state, "Faces", {
+            {"Top", true}, {"Bottom", true}, {"Left", true},
+            {"Right", true}, {"Back", true}, {"Front", true},
+        });
+        return 1;
+    }
+    if (key == "Value" && box->value->isA("RayValue"))
+    {
+        owner->pushRecord(state, "Ray", {
+            {"Origin", Vector3{}},
+            {"Direction", Vector3{}},
+            {"Unit", Vector3{}},
+        });
+        return 1;
+    }
+
+    // *** Content-VALUED DEFAULTS. *** Captured 2026-08-31 (BULKPROP1/3/4).
+    // 25 members across 21 classes, and the model's property map has no Content
+    // alternative, so they are computed here like the BrickColor ones.
+    //
+    // Most are the EMPTY content -- Content{SourceType=None} -- but four are
+    // NOT, and those four are the reason this is a table rather than a blanket
+    // "return Content.none": ParticleEmitter ships with a sparkles texture and
+    // ScrollingFrame with three separate scrollbar images. A blanket empty
+    // would have been right 21 times out of 25 and quietly wrong four times.
+    {
+        struct ContentDefault
+        {
+            std::string_view className;
+            std::string_view member;
+            std::string_view uri;   // empty means Content{SourceType=None}
+        };
+        static constexpr ContentDefault kContentDefaults[] = {
+            {"Animation", "AnimationContent", ""},
+            {"Beam", "TextureContent", ""},
+            {"ClickDetector", "CursorIconContent", ""},
+            {"Decal", "ColorMapContent", ""},
+            {"Decal", "TextureContent", ""},
+            {"FileMesh", "MeshContent", ""},
+            {"FileMesh", "TextureContent", ""},
+            {"ImageButton", "HoverImageContent", ""},
+            {"ImageButton", "ImageContent", ""},
+            {"ImageButton", "PressedImageContent", ""},
+            {"ImageLabel", "ImageContent", ""},
+            {"MeshPart", "TextureContent", ""},
+            {"Sound", "AudioContent", ""},
+            {"SpecialMesh", "MeshContent", ""},
+            {"SpecialMesh", "TextureContent", ""},
+            {"Texture", "ColorMapContent", ""},
+            {"Texture", "TextureContent", ""},
+            {"Tool", "TextureContent", ""},
+            {"Trail", "TextureContent", ""},
+            {"UserInputService", "MouseIconContent", ""},
+            {"VideoFrame", "VideoContent", ""},
+            {"ParticleEmitter", "TextureContent",
+             "rbxasset://textures/particles/sparkles_main.dds"},
+            {"ScrollingFrame", "BottomImageContent",
+             "rbxasset://textures/ui/Scroll/scroll-bottom.png"},
+            {"ScrollingFrame", "MidImageContent",
+             "rbxasset://textures/ui/Scroll/scroll-middle.png"},
+            {"ScrollingFrame", "TopImageContent",
+             "rbxasset://textures/ui/Scroll/scroll-top.png"},
+            // *** 25 MORE, CAPTURED (CAPT1-CAPT5, 2026-08-31). *** 9 of them
+            // carry a REAL asset path, and none of those is guessable: Sky ships
+            // six skybox faces plus a sun and a moon, and ImageHandleAdornment a
+            // default surface texture. "Return Content.none for everything" would
+            // have been right 17 times out of 25 and quietly wrong 8 times -- and
+            // those 8 are exactly the kind of path a sample reads back.
+            {"AdGui", "FallbackImageContent", ""},
+            {"AudioPlayer", "AudioContent", ""},
+            {"CharacterMesh", "BaseTextureContent", ""},
+            {"CharacterMesh", "MeshContent", ""},
+            {"CharacterMesh", "OverlayTextureContent", ""},
+            {"DragDetector", "ActivatedCursorIconContent", ""},
+            {"HopperBin", "TextureContent", ""},
+            {"ImageHandleAdornment", "ImageContent",
+             "rbxasset://textures/SurfacesDefault.png"},
+            {"InputActionLabel", "ResolvedImageContent", ""},
+            {"InputBinding", "DisplayImage", ""},
+            {"Pants", "PantsTemplateContent", ""},
+            {"Shirt", "ShirtTemplateContent", ""},
+            {"ShirtGraphic", "TextureContent", ""},
+            {"Sky", "MoonTextureContent",
+             "rbxasset://sky/moon.jpg"},
+            {"Sky", "SkyboxBackContent",
+             "rbxasset://textures/sky/sky512_bk.tex"},
+            {"Sky", "SkyboxDownContent",
+             "rbxasset://textures/sky/sky512_dn.tex"},
+            {"Sky", "SkyboxFrontContent",
+             "rbxasset://textures/sky/sky512_ft.tex"},
+            {"Sky", "SkyboxLeftContent",
+             "rbxasset://textures/sky/sky512_lf.tex"},
+            {"Sky", "SkyboxRightContent",
+             "rbxasset://textures/sky/sky512_rt.tex"},
+            {"Sky", "SkyboxUpContent",
+             "rbxasset://textures/sky/sky512_up.tex"},
+            {"Sky", "SunTextureContent",
+             "rbxasset://sky/sun.jpg"},
+            {"UIDragDetector", "ActivatedCursorIconContent", ""},
+            {"UIDragDetector", "CursorIconContent", ""},
+            {"VideoPlayer", "VideoContent", ""},
+            {"WrapTextureTransfer", "ReferenceCageMeshContent", ""},
+        };
+        for (const ContentDefault& row : kContentDefaults)
+        {
+            if (key != row.member || !box->value->isA(std::string(row.className)))
+                continue;
+            if (row.uri.empty())
+            {
+                owner->pushRecord(state, "Content", {
+                    {"SourceType", EnumValue{"ContentSourceType", "None", 0}},
+                    {"Uri", Value{std::monostate{}}},
+                    {"Object", Value{std::monostate{}}},
+                });
+            }
+            else
+            {
+                owner->pushRecord(state, "Content", {
+                    {"SourceType", EnumValue{"ContentSourceType", "Uri", 1}},
+                    {"Uri", std::string(row.uri)},
+                    {"Object", Value{std::monostate{}}},
+                });
+            }
+            return 1;
+        }
+    }
+
+    // *** BrickColor-VALUED DEFAULTS, BY NAME. *** Captured 2026-08-31
+    // (BULKPROP1/3/4). The model's property map has no BrickColor alternative,
+    // so these are computed here -- the same route BasePart.BrickColor and
+    // Player.TeamColor take.
+    //
+    // BY NAME, not by nearest colour: several palette entries share a colour,
+    // and a colour lookup cannot separate them (nearest(1,1,1) answers
+    // "Institutional white" where a client says "White").
+    //
+    // The values are not guessable from the class: the constraints alone use
+    // four different colours -- Bright blue, New Yeller, Black, Earth orange
+    // and Lemon metalic -- with no pattern tying them to what the constraint
+    // does.
+    {
+        struct BrickColorDefault
+        {
+            std::string_view className;
+            std::string_view member;
+            std::string_view colour;
+        };
+        static constexpr BrickColorDefault kBrickColorDefaults[] = {
+            {"AlignOrientation", "Color", "Bright blue"},
+            {"AlignPosition", "Color", "Medium stone grey"},
+            {"BallSocketConstraint", "Color", "New Yeller"},
+            {"BrickColorValue", "Value", "Medium stone grey"},
+            {"HingeConstraint", "Color", "New Yeller"},
+            {"RodConstraint", "Color", "Black"},
+            {"RopeConstraint", "Color", "Earth orange"},
+            {"SelectionBox", "Color", "Bright blue"},
+            {"SelectionBox", "SurfaceColor", "Bright blue"},
+            {"SelectionSphere", "Color", "Bright blue"},
+            {"SelectionSphere", "SurfaceColor", "Bright blue"},
+            {"SpawnLocation", "TeamColor", "Medium stone grey"},
+            {"SpringConstraint", "Color", "Lemon metalic"},
+            {"Team", "TeamColor", "White"},
+            // *** 36 MORE, CAPTURED (CAPT1-CAPT5, 2026-08-31). *** Every one
+            // read off a live client. Not a single default here is guessable:
+            // BodyColors ships the classic avatar palette -- Cool yellow head
+            // and arms, Dark green torso, Bright blue legs -- and the adornments
+            // split between Bright blue and White. LinearVelocity is Black while
+            // the constraint next to it is New Yeller.
+            //
+            // Looked up BY NAME, not by nearest(): several palette entries share
+            // a colour and nearest() cannot separate them.
+            {"AngularVelocity", "Color", "Bright blue"},
+            {"AnimationConstraint", "Color", "Bright blue"},
+            {"ArcHandles", "Color", "Bright blue"},
+            {"BodyColors", "HeadColor", "Cool yellow"},
+            {"BodyColors", "LeftArmColor", "Cool yellow"},
+            {"BodyColors", "LeftLegColor", "Bright blue"},
+            {"BodyColors", "RightArmColor", "Cool yellow"},
+            {"BodyColors", "RightLegColor", "Bright blue"},
+            {"BodyColors", "TorsoColor", "Dark green"},
+            {"BoxHandleAdornment", "Color", "Bright blue"},
+            {"ConeHandleAdornment", "Color", "Bright blue"},
+            {"CylinderHandleAdornment", "Color", "Bright blue"},
+            {"CylindricalConstraint", "Color", "New Yeller"},
+            {"Flag", "TeamColor", "Medium stone grey"},
+            {"FlagStand", "TeamColor", "Medium stone grey"},
+            {"FloorWire", "Color", "Bright blue"},
+            {"Handles", "Color", "Bright blue"},
+            {"ImageHandleAdornment", "Color", "White"},
+            {"LineForce", "Color", "Bright blue"},
+            {"LineHandleAdornment", "Color", "Bright blue"},
+            {"LinearVelocity", "Color", "Black"},
+            {"Plane", "Color", "Medium stone grey"},
+            {"PlaneConstraint", "Color", "Medium stone grey"},
+            {"PrismaticConstraint", "Color", "New Yeller"},
+            {"PyramidHandleAdornment", "Color", "Bright blue"},
+            {"RigidConstraint", "Color", "Medium stone grey"},
+            {"SelectionPartLasso", "Color", "Bright blue"},
+            {"SelectionPointLasso", "Color", "Bright blue"},
+            {"Skin", "SkinColor", "Cool yellow"},
+            {"SphereHandleAdornment", "Color", "Bright blue"},
+            {"SurfaceSelection", "Color", "Bright blue"},
+            {"Torque", "Color", "Bright blue"},
+            {"TorsionSpringConstraint", "Color", "Lemon metalic"},
+            {"UniversalConstraint", "Color", "New Yeller"},
+            {"VectorForce", "Color", "Bright blue"},
+            {"WireframeHandleAdornment", "Color", "Bright blue"},
+        };
+        for (const BrickColorDefault& row : kBrickColorDefaults)
+        {
+            if (key != row.member || !box->value->isA(std::string(row.className)))
+                continue;
+            const BrickColorEntry& entry = brickColorByName(row.colour);
+            const Color3 colour{channelFrom255(entry.r), channelFrom255(entry.g),
+                                channelFrom255(entry.b)};
+            owner->pushRecord(state, "BrickColor", {
+                {"Name", std::string(entry.name)},
+                {"Number", static_cast<std::int64_t>(entry.number)},
+                {"Color", colour},
+                {"r", colour.r}, {"g", colour.g}, {"b", colour.b},
+            });
+            return 1;
+        }
+    }
+
+    // Player.TeamColor is the same kind of computed BrickColor view. Measured
+    // White on a real client's LocalPlayer with no Team (probe PLAYER9), which
+    // is what this host always is. The lowercase userId is the legacy alias of
+    // UserId and must track it rather than being stored separately.
+    if (box->value->isA("Player") && (key == "TeamColor" || key == "userId"))
+    {
+        if (key == "userId")
+        {
+            if (const Value* value = box->value->property("UserId"))
+            {
+                owner->pushValue(state, *value);
                 return 1;
             }
+        }
+        else
+        {
+            // *** BY NAME, NOT BY NEAREST COLOUR. *** pushBrickColorNearest(1,1,1)
+            // answers "Institutional white", which shares the palette's (1,1,1)
+            // with plain "White" and wins the nearest-match. A client says
+            // White, number 1 -- measured (PLAYER9) -- so the entry is looked up
+            // by name. A colour lookup cannot distinguish two entries that ARE
+            // the same colour.
+            const BrickColorEntry& entry = brickColorByName("White");
+            const Color3 colour{channelFrom255(entry.r), channelFrom255(entry.g),
+                                channelFrom255(entry.b)};
+            owner->pushRecord(state, "BrickColor", {
+                {"Name", std::string(entry.name)},
+                {"Number", static_cast<std::int64_t>(entry.number)},
+                {"Color", colour},
+                {"r", colour.r}, {"g", colour.g}, {"b", colour.b},
+            });
+            return 1;
+        }
+    }
+    // TextColor belongs with these: it is the legacy BrickColor mirror of
+    // TextColor3, not a stored default. A client answers Black on a fresh
+    // TextLabel because TextColor3 is black -- measured (BULKPROP3) -- so
+    // computing it keeps the pair consistent if either is assigned.
+    // *** EACH VIEW SCOPED TO THE CLASS THAT DECLARES IT. *** These three are
+    // the deprecated BrickColor views of BackgroundColor3 / BorderColor3 /
+    // TextColor3, and the test used to be "does it have the Color3 underneath",
+    // which is a property of the VALUE, not of the class.
+    //
+    // BackgroundColor and BorderColor are declared on GuiObject, so every
+    // GuiObject has them. TextColor is declared on only three classes --
+    // TextLabel, TextButton, TextBox -- and the moment InputActionLabel got a
+    // captured TextColor3, it answered a TextColor a client refuses. Exactly
+    // the BasePart.BrickColor mistake, one datatype along; caught by the
+    // reverse audit on the very next run.
+    if (key == "BackgroundColor" || key == "BorderColor" || key == "TextColor")
+    {
+        const bool scoped = (key == "TextColor")
+            ? (box->value->isA("TextLabel") || box->value->isA("TextButton")
+               || box->value->isA("TextBox"))
+            : box->value->isA("GuiObject");
+        if (scoped)
+        {
+            const std::string source = std::string(key) + "3";
+            if (const Value* value = box->value->property(source))
+                if (const Color3* colour = std::get_if<Color3>(value))
+                {
+                    owner->pushBrickColorNearest(state, colour->r, colour->g, colour->b);
+                    return 1;
+                }
+        }
     }
     if (key == "ClassName" || key == "className")
     {
@@ -4075,8 +6353,28 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
     }
     if (key == "Capabilities")
     {
-        // SecurityCapabilities is a bitfield; nothing is granted offline.
-        lua_pushnumber(state, 0.0);
+        // *** THIS USED TO ANSWER `number 0`. *** A client answers a
+        // SecurityCapabilities value whose tostring is EMPTY -- measured on
+        // Folder, Part, Script, LocalScript, Actor and ModuleScript, at real
+        // LocalScript level (studio-harness SECCAP1, 2026-08-30).
+        //
+        // The old comment argued the number was the closest honest answer
+        // because the datatype was not modelled. It is modelled now, so the
+        // reason has expired: `typeof(x.Capabilities)` said "number" here and
+        // "SecurityCapabilities" on a client, on EVERY instance, which is a
+        // tamper tell available to anything that looks. Empty is still the right
+        // CONTENT -- nothing is granted offline -- but empty-of-the-right-type.
+        //
+        // A value ASSIGNED to the property wins: a client accepts the write and
+        // reads the assigned set back, so answering the empty default regardless
+        // would make the write silently ineffective, which is the same class of
+        // defect one level along.
+        if (const Value* assigned = box->value->property("Capabilities"))
+        {
+            owner->pushValue(state, *assigned);
+            return 1;
+        }
+        owner->pushRecord(state, "SecurityCapabilities", {}, {});
         return 1;
     }
     if (const Value* property = box->value->property(key))
@@ -4104,13 +6402,44 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
         std::string signalName(key);
         if (signalName == "childAdded")
             signalName = "ChildAdded";
+        // ...and `changed` is the deprecated alias of Changed on the Value
+        // classes. Same signal, same connection list: registering it separately
+        // would give a script a signal that exists and never fires, which is
+        // worse than absent because the connect succeeds.
+        else if (signalName == "changed")
+            signalName = "Changed";
         owner->pushSignal(state, box->value, signalName);
         return 1;
     }
     if (owner->isKnownMethod(key))
     {
-        owner->pushMethodClosure(state, key);
-        return 1;
+        // *** A CLASS-SCOPED METHOD EXISTS ONLY ON THE CLASS THAT DECLARES IT
+        // (and its subclasses). *** On anything else it falls through to the
+        // "is not a valid member" error below, which is what a client answers.
+        // See kMethodOwners: this is the read side of the flat-set defect, and
+        // it is what stopped part.GetService being a function.
+        bool allowed = true;
+        if (methodIsClassScoped(key))
+        {
+            allowed = false;
+            if (box->value)
+            {
+                for (const auto& row : kMethodOwners)
+                {
+                    if (row.first == key
+                        && box->value->isA(std::string(row.second)))
+                    {
+                        allowed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (allowed)
+        {
+            owner->pushMethodClosure(state, key);
+            return 1;
+        }
     }
 
     // An Instance is not a table: reading a member it does not have throws on
@@ -4156,7 +6485,7 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
         return raiseLuaTypeError(state, 1, "Instance");
     ActiveStateScope scope(owner, state);
     InstanceBox* box = requireInstanceBox(state, 1);
-    const std::string key = luaL_checkstring(state, 2);
+    const std::string key = checkMemberKey(state, 2, true);
 
     // An Instance property write never reaches a store instruction the debugger
     // could decode, so it is reported from here.
@@ -4165,6 +6494,18 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
 
     if (key == "Name")
     {
+        // A NON-STRING is refused with Roblox's property wording, not Luau's
+        // argument error. Measured 2026-08-30 (probe NILASSIGN1):
+        //     part.Name = nil
+        //       Unable to assign property Name. string expected, got nil
+        // luaL_checklstring alone answered "invalid argument #3 to '__newindex'
+        // (string expected, got nil)", which names an internal metamethod no
+        // script mentions. A NUMBER is still accepted and coerced -- a client
+        // does that too, and part.Name = 5 reads back "5".
+        if (!lua_isstring(state, 3))
+            return raiseBareLuaError(state,
+                "Unable to assign property Name. string expected, got "
+                + std::string(luaL_typename(state, 3)));
         std::size_t length = 0;
         const char* text = luaL_checklstring(state, 3, &length);
         box->value->setName(std::string(text, length));
@@ -4233,13 +6574,45 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
     if (key == "UniqueId")
         return raiseBareLuaError(state,
             "The current thread cannot write 'UniqueId' (lacking capability RobloxScript)");
-    // Capabilities is STILL NOT RIGHT and is left deliberately: a client type-
-    // checks it against the SecurityCapabilities datatype, which this host does
-    // not model at all, so it cannot produce that message honestly. Read-only is
-    // the closest available answer. Do not "fix" it by faking the datatype.
+    // Capabilities now type-checks for real. The old note here said this was
+    // "STILL NOT RIGHT and left deliberately" because the SecurityCapabilities
+    // datatype was not modelled, so the honest message could not be produced and
+    // read-only was the nearest answer. The datatype IS modelled now, and the
+    // measured behaviour is a plain type check that ACCEPTS a valid value:
+    //
+    //     f.Capabilities = true                     Unable to assign property
+    //                                               Capabilities. SecurityCapabilities
+    //                                               expected, got boolean
+    //     f.Capabilities = 0                        ... got number
+    //     f.Capabilities = SecurityCapabilities.new(Network)
+    //                                               OK, and reads back "Network"
+    //
+    // Note the last line: "read only" was wrong in BOTH directions -- it refused
+    // a write a client accepts, and it named the wrong reason for the ones a
+    // client refuses.
     if (key == "Capabilities")
-        return raiseBareLuaError(state,
-            "Unable to assign property " + std::string(key) + ". Property is read only");
+    {
+        RecordBox* record = testRecordBox(state, 3);
+        if (!record || record->typeName != "SecurityCapabilities")
+        {
+            // "got boolean" and "got number" are the two forms measured. A
+            // Roblox datatype names ITS type rather than "userdata", which is
+            // what typeof would answer, so a record reports its own typeName.
+            RecordBox* other = testRecordBox(state, 3);
+            const std::string given = other ? other->typeName
+                                            : std::string(luaL_typename(state, 3));
+            return raiseBareLuaError(state,
+                "Unable to assign property Capabilities. SecurityCapabilities expected, got "
+                + given);
+        }
+        // Accepted. Nothing offline consults a capability set, so the value is
+        // stored on the instance like any other property rather than acted on.
+        Value stored;
+        std::string error;
+        if (owner->readValue(state, 3, stored, error))
+            box->value->setProperty("Capabilities", stored);
+        return 0;
+    }
 
     // An Instance is not a table: assigning a member it does not have throws
     // in real Roblox ("X is not a valid member of CLASS"). Allowing arbitrary
@@ -4373,14 +6746,43 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
     if (const Value* existing = box->value->property(key))
     {
         const std::size_t want = existing->index();
-        if (want >= kFirstDatatype && want != value.index())
+        // *** AN OPTIONAL DATATYPE PROPERTY ACCEPTS nil; A REQUIRED ONE DOES NOT.
+        // *** Measured 2026-08-30 (probe NILASSIGN1) against a real client:
+        //
+        //   part.CustomPhysicalProperties = nil   ACCEPTED, reads back nil
+        //   weld.Part0 = nil                      ACCEPTED
+        //   part.Size / Position / Color = nil    Unable to assign property ...
+        //   part.Name = nil                       Unable to assign property ...
+        //
+        // So nil-acceptance is PER PROPERTY, not a general rule -- blanket-allowing
+        // it would let `part.Size = nil` through, which a client refuses. Only the
+        // properties measured as optional are listed. This host refused
+        // CustomPhysicalProperties once it held a value, so a part could be given
+        // custom properties but never have them cleared; the comment beside its
+        // default even claimed nil was accepted, which it was only while the
+        // property was still unset.
+        static constexpr std::array<std::string_view, 1> kClearable = {
+            "CustomPhysicalProperties",
+        };
+        const bool clearable = std::find(kClearable.begin(), kClearable.end(), key)
+                            != kClearable.end();
+        const bool assigningNil = std::holds_alternative<std::monostate>(value);
+        if (want >= kFirstDatatype && want != value.index()
+            && !(clearable && assigningNil))
         {
+            // *** CFrame IS NAMED "CoordinateFrame" IN THIS MESSAGE. *** The
+            // legacy type name, not the one typeof() answers. Measured in the
+            // same probe: "Unable to assign property CFrame. CoordinateFrame
+            // expected, got nil". Only this message uses it.
+            std::string wanted =
+                std::holds_alternative<std::shared_ptr<const RecordValue>>(*existing)
+                    && std::get<std::shared_ptr<const RecordValue>>(*existing)
+                ? std::get<std::shared_ptr<const RecordValue>>(*existing)->typeName
+                : std::string(kValueTypeNames[want]);
+            if (wanted == "CFrame")
+                wanted = "CoordinateFrame";
             return raiseBareLuaError(state,
-                "Unable to assign property " + key + ". "
-                + (std::holds_alternative<std::shared_ptr<const RecordValue>>(*existing)
-                       && std::get<std::shared_ptr<const RecordValue>>(*existing)
-                   ? std::get<std::shared_ptr<const RecordValue>>(*existing)->typeName
-                   : std::string(kValueTypeNames[want])) + " expected, got "
+                "Unable to assign property " + key + ". " + wanted + " expected, got "
                 + luaL_typename(state, 3));
         }
     }
@@ -6294,7 +8696,10 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
     if (const int serviceResult = dispatchServiceMethod(state, self, method); serviceResult >= 0)
         return serviceResult;
 
-    if (method == "GetService")
+    // The deprecated lowercase spellings share this implementation rather than
+    // getting one of their own: an alias that can drift from the member it
+    // aliases is the childAdded trap again, one indirection further along.
+    if (method == "GetService" || method == "getService" || method == "service")
     {
         // MEASURED against a client, three ways:
         //   no argument            Argument 1 missing or nil
@@ -6413,14 +8818,14 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
     }
     if (method == "FindFirstChild" || method == "WaitForChild" || method == "findFirstChild")
     {
-        const std::string name = luaL_checkstring(state, 2);
+        const std::string name = checkMethodString(state, 2);
         const bool recursive = method != "WaitForChild" && lua_toboolean(state, 3) != 0;
         pushInstance(state, self->findFirstChild(name, recursive));
         return 1;
     }
     if (method == "FindFirstChildOfClass" || method == "FindFirstChildWhichIsA")
     {
-        const std::string className = luaL_checkstring(state, 2);
+        const std::string className = checkMethodString(state, 2);
         const bool recursive = method == "FindFirstChildWhichIsA" ? lua_toboolean(state, 3) != 0 : false;
         if (method == "FindFirstChildOfClass")
         {
@@ -6474,6 +8879,15 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         if (lua_isnoneornil(state, 2))
             // No position prefix: measured, a client answers the bare text.
             return raiseBareLuaError(state, "Argument 1 missing or nil");
+        // A non-string is ANSWERED, not refused: part:IsA({}) is false on a
+        // client, where this host raised a Luau type error. Measured 2026-08-30
+        // (ARGMISS1). Only a MISSING argument is an error; a present one of the
+        // wrong type simply cannot name a class, so nothing IsA.
+        if (!lua_isstring(state, 2))
+        {
+            lua_pushboolean(state, 0);
+            return 1;
+        }
         lua_pushboolean(state, self->isA(luaL_checkstring(state, 2)) ? 1 : 0);
         return 1;
     }
@@ -6526,12 +8940,21 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
     // the API dump) and absent here, so an ordinary call was a nil index rather
     // than a working query.
     //
-    // This host models no StyleSheets, so nothing is ever styled: GetStyled
-    // answers nil and the change signal never fires, which is what a client does
-    // for an instance no rule applies to. *** The SIGNATURES are from the API
-    // dump and the RETURNS are unverified *** -- nothing has captured a client
-    // with a StyleSheet attached, and answering nil is the honest floor rather
-    // than an invented value.
+    // *** THE RETURNS ARE NOW MEASURED, AND ALL THREE GUESSES WERE WRONG. ***
+    // This used to read "the RETURNS are unverified ... answering nil is the
+    // honest floor". Captured 2026-08-30 (probes UNMEASURED1 / STYLED1):
+    //
+    //   GetStyled answers the property's REAL VALUE, not nil -- a Part answers
+    //     Transparency 0, a Frame answers its BackgroundColor3.
+    //   A property the class does NOT have RAISES, backticks round the name:
+    //     GetStyled(): No such property named `Nope`
+    //   The changed-signal is named "<Property>Changed", not
+    //     "StyledPropertyChanged:<Property>", and an unknown name raises
+    //     "Nope is not a valid property name."  (trailing full stop)
+    //
+    // Nothing is styled here, so "the property's real value" IS its current
+    // value, which is what a client answers for an instance no rule applies to.
+    // See the implementation below and tests/instance_properties fixture.
     // *** RETURNS DOCUMENTED, NOT MEASURED. *** This host does not resimulate and
     // has no prediction, so IsResimulating is false and the rest are no-ops --
     // which is what a client reports for a session with neither. Being absent was
@@ -6563,27 +8986,59 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         lua_pushboolean(state, 0);
         return 1;
     }
-    if (method == "IsResimulating")
-    {
-        lua_pushboolean(state, 0);
-        return 1;
-    }
     if (method == "GetPredictionStatus" || method == "SetPredictionMode"
         || method == "BindToSimulation" || method == "CreateWebStreamClient" || method == "GetLayoutNodeTree")
     {
         lua_pushnil(state);
         return 1;
     }
-    if (method == "GetStyled")
+    // *** THE STYLED ACCESSORS ANSWER THE PROPERTY'S REAL VALUE AND VALIDATE
+    // THE NAME. *** Measured 2026-08-30 (probe STYLED1) against a real client;
+    // the previous behaviour was written from the API dump and the comment said
+    // as much ("the RETURNS are unverified"):
+    //
+    //   part:GetStyled("Transparency")            0            not nil
+    //   frame:GetStyled("BackgroundColor3")       the Color3
+    //   part:GetStyled("Nope")                    GetStyled(): No such property
+    //                                             named `Nope`      (BACKTICKS)
+    //   part:GetStyledPropertyChangedSignal("Transparency")
+    //                                             Signal TransparencyChanged
+    //                                             not "StyledPropertyChanged:X"
+    //   part:GetStyledPropertyChangedSignal("Nope")
+    //                                             Nope is not a valid property
+    //                                             name.              (FULL STOP)
+    //   either, with no argument                  Argument 1 missing or nil
+    //
+    // Nothing is ever styled here, so "the property's real value" is its current
+    // value -- which is what a client answers for an instance no rule applies to.
+    // Validity is decided by the ordinary property READ -- there is no schema to
+    // consult, so the check is "would indexing this instance with that name
+    // work". The read is done under pcall because __index RAISES for an unknown
+    // member, and its wording ("Nope is not a valid member of Part \"...\"") is
+    // not the one these two use.
+    if (method == "GetStyled" || method == "GetStyledPropertyChangedSignal")
     {
-        luaL_checkstring(state, 2);        // name; selector is optional
-        lua_pushnil(state);
-        return 1;
-    }
-    if (method == "GetStyledPropertyChangedSignal")
-    {
-        pushSignal(state, self,
-            "StyledPropertyChanged:" + std::string(luaL_checkstring(state, 2)));
+        const std::string name = checkMethodString(state, 2);
+        lua_pushcfunction(state, [](lua_State* L) -> int {
+            lua_gettable(L, 1);
+            return 1;
+        }, "styledprobe");
+        lua_pushvalue(state, 1);            // the instance
+        lua_pushlstring(state, name.data(), name.size());
+        const bool exists = lua_pcall(state, 2, 1, 0) == LUA_OK;
+        if (!exists)
+        {
+            lua_pop(state, 1);              // the error
+            if (method == "GetStyled")
+                return raiseLuaError(state,
+                    "GetStyled(): No such property named `%s`", name.c_str());
+            return raiseLuaError(state, "%s is not a valid property name.",
+                name.c_str());
+        }
+        if (method == "GetStyled")
+            return 1;                       // the value the read already pushed
+        lua_pop(state, 1);
+        pushSignal(state, self, name + "Changed");
         return 1;
     }
     if (method == "GetAttributeChangedSignal")
@@ -6593,14 +9048,67 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
     }
     if (method == "GetAttribute")
     {
-        const Value* value = self->attribute(luaL_checkstring(state, 2));
+        const Value* value = self->attribute(checkMethodString(state, 2));
         pushValue(state, value ? *value : Value{});
         return 1;
     }
     if (method == "SetAttribute")
     {
-        const std::string name = luaL_checkstring(state, 2);
-        if (lua_isnil(state, 3))
+        const std::string name = checkMethodString(state, 2);
+        // *** THE NAME IS VALIDATED, AND THIS HOST ACCEPTED ANYTHING. ***
+        // Measured 2026-08-30 (probes ATTRTAG1 / ATTRRULE1 / ATTRCHAR1) by
+        // walking every printable ASCII character:
+        //
+        //   legal    A-Z a-z 0-9 _ - . /        (66 characters)
+        //   illegal  everything else, including SPACE and all other punctuation
+        //            -- 28 of them -- at any position, leading or trailing
+        //
+        //     p:SetAttribute("has space", 1)
+        //       Attribute name contains illegal character ' ' ("has space")
+        //     p:SetAttribute("", 1)
+        //       Attribute name cannot be empty ("")
+        //     p:SetAttribute("RBXfoo", 1)
+        //       Attempt to assign attribute RBXfoo. CoreScript permission required
+        //
+        // The reserved prefix is "RBX" and it is CASE SENSITIVE: rbxfoo, Rbxfoo,
+        // ROBLOX and ROBLOXfoo are all accepted. Only the RBX form is reserved,
+        // so a case-insensitive test would wrongly refuse three of those.
+        //
+        // *** ORDER: empty, then the RBX PREFIX, then the characters. ***
+        // Measured 2026-08-30 (probe ATTRORDER1) -- the prefix check wins over
+        // the character check, which is the opposite of the order that reads
+        // naturally:
+        //
+        //   "RBX bad"   Attempt to assign attribute RBX bad. CoreScript permission required
+        //   "RBX!bad"   ...the same, NOT the illegal-character message
+        //   "rbx bad"   Attribute name contains illegal character ' ' ("rbx bad")
+        //
+        // So a reserved name is refused as reserved even when it is also
+        // malformed, and only a name WITHOUT the prefix reaches the character
+        // scan. This was written the other way round first, from an assumption
+        // the source admitted to; one probe settled it.
+        if (name.empty())
+            return raiseLuaError(state, "Attribute name cannot be empty (\"\")");
+        if (name.rfind("RBX", 0) == 0)
+            return raiseLuaError(state,
+                "Attempt to assign attribute %s. CoreScript permission required",
+                name.c_str());
+        for (const char c : name)
+        {
+            const bool legal = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                            || (c >= '0' && c <= '9')
+                            || c == '_' || c == '-' || c == '.' || c == '/';
+            if (!legal)
+                return raiseLuaError(state,
+                    "Attribute name contains illegal character '%c' (\"%s\")",
+                    c, name.c_str());
+        }
+        // isNONEornil: SetAttribute("a") with the value OMITTED is the same as
+        // setting it to nil on a client -- it removes the attribute and raises
+        // nothing. lua_isnil alone is false for a missing argument, so the call
+        // fell through to readValue and answered "unsupported Roblox property
+        // value of type no value". Measured 2026-08-30 (ARGMISS1).
+        if (lua_isnoneornil(state, 3))
         {
             self->removeAttribute(name);
             return 0;
@@ -6722,7 +9230,7 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         pushValue(state, CFrame{});
         return 1;
     }
-    if (method == "MoveTo")
+    if ((method == "MoveTo" || method == "moveTo"))
     {
         Value value;
         std::string error;
@@ -7340,6 +9848,176 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         return 1;
     }
 
+    // ---- DataStoreService --------------------------------------------------
+    //
+    // *** BOTH REFUSALS ARE MEASURED, AND THEY NAME DIFFERENT THINGS. ***
+    // Captured 2026-08-30 (probe VELOIX2) against a real client:
+    //
+    //     GetDataStore("")           DataStore name can't be empty string
+    //     GetDataStore("test", "")   DataStore scope can't be empty string
+    //     GetDataStore("test")       answers an Instance, ClassName "DataStore",
+    //                                Name = the store's name
+    //
+    // The third is the one that matters most: a sample reads GetDataStore and
+    // this host raised "GetDataStore is not a valid member of DataStoreService",
+    // which no client ever says.
+    if (self->className() == "DataStoreService"
+        && (method == "GetDataStore" || method == "GetOrderedDataStore"))
+    {
+        // *** DATASTORES ARE SERVER-ONLY. *** Adding GetDataStore made this host
+        // accept the call on a CLIENT too, and an anti-tamper sample caught it
+        // immediately -- its check passes only when the call RAISES, so a
+        // working DataStore in a LocalScript is itself the tell.
+        //
+        // *** THIS MESSAGE IS NOT MEASURED. *** The capture ran in Studio's edit
+        // context, which is server-side and where the call is accepted, so the
+        // client-side text could not be captured there -- confirming it needs a
+        // Play-mode run at LocalScript level. The wording below is the sample's
+        // own expected string, which is the best evidence available and is at
+        // least the right shape; treat it as unverified until captured.
+        const bool onClient = config.clientContext || config.executor;
+        if (onClient)
+            return raiseBareLuaError(state, "DataStore can't be accessed from client");
+        const std::string name = luaL_checkstring(state, 2);
+        if (name.empty())
+            return raiseBareLuaError(state, "DataStore name can't be empty string");
+        std::string scope = "global";
+        if (!lua_isnoneornil(state, 3))
+        {
+            scope = luaL_checkstring(state, 3);
+            if (scope.empty())
+                return raiseBareLuaError(state, "DataStore scope can't be empty string");
+        }
+        const bool ordered = method == "GetOrderedDataStore";
+        const std::string className = ordered ? "OrderedDataStore" : "DataStore";
+        const std::string cacheKey = className + "" + name + "" + scope;
+        auto found = dataStoreObjects.find(cacheKey);
+        if (found == dataStoreObjects.end())
+        {
+            std::shared_ptr<Instance> store = model.createInstance(className);
+            store->setName(name);
+            dataStoreKeys[store.get()] = name + "" + scope;
+            found = dataStoreObjects.emplace(cacheKey, store).first;
+        }
+        pushInstance(state, found->second);
+        return 1;
+    }
+
+    // The store methods themselves. *** THEIR RETURN SHAPES ARE NOT MEASURED,
+    // AND THAT IS NOT FOR WANT OF TRYING. *** The capture ran in Studio, where
+    // every one of them refuses:
+    //
+    //     SetAsync  403: Cannot write to DataStore from studio if API access is
+    //               not enabled.
+    //     GetAsync  502: API Services rejected request with error. Error code: 7
+    //               Reason: Studio access to APIs is not allowed.
+    //
+    // So what a client answers on SUCCESS is unknown here. What IS measured is
+    // that all seven exist and are functions, and that reading them off the
+    // store must not raise -- which is what a sample checks. The behaviour below
+    // is the one a real game SERVER has (a working key-value store), chosen
+    // because an emulator that accepts a write and loses it would be worse than
+    // one that refuses, and refusing is Studio's behaviour rather than a game's.
+    // If a sample turns out to compare the 403/502 text, this is the place to
+    // change, and the exact strings are above.
+    if (self->isA("GlobalDataStore")
+        && (method == "SetAsync" || method == "GetAsync" || method == "RemoveAsync"
+            || method == "IncrementAsync" || method == "UpdateAsync"
+            || method == "GetVersionAsync" || method == "ListKeysAsync"))
+    {
+        const auto keyed = dataStoreKeys.find(self.get());
+        const std::string storeKey =
+            keyed == dataStoreKeys.end() ? self->name() : keyed->second;
+        auto& bucket = dataStores[storeKey];
+
+        if (method == "ListKeysAsync")
+        {
+            // A client answers a DataStoreKeyPages object. Its shape is not
+            // captured, so this answers an empty table rather than inventing a
+            // pages API that a script would then call methods on and get a
+            // different wrong answer from.
+            lua_newtable(state);
+            return 1;
+        }
+
+        const std::string key = luaL_checkstring(state, 2);
+        const auto found = bucket.find(key);
+
+        if (method == "GetAsync" || method == "GetVersionAsync")
+        {
+            if (found == bucket.end())
+                lua_pushnil(state);
+            else
+                lua_getref(state, found->second);
+            return 1;
+        }
+        if (method == "SetAsync")
+        {
+            if (found != bucket.end())
+                lua_unref(state, found->second);
+            lua_pushvalue(state, 3);
+            bucket[key] = lua_ref(state, -1);
+            lua_pop(state, 1);
+            return 0;
+        }
+        if (method == "RemoveAsync")
+        {
+            if (found == bucket.end())
+            {
+                lua_pushnil(state);
+                return 1;
+            }
+            lua_getref(state, found->second);
+            lua_unref(state, found->second);
+            bucket.erase(key);
+            return 1;
+        }
+        if (method == "IncrementAsync")
+        {
+            const double delta = lua_isnoneornil(state, 3) ? 1.0 : luaL_checknumber(state, 3);
+            double current = 0.0;
+            if (found != bucket.end())
+            {
+                lua_getref(state, found->second);
+                current = lua_tonumber(state, -1);
+                lua_pop(state, 1);
+                lua_unref(state, found->second);
+            }
+            const double updated = current + delta;
+            lua_pushnumber(state, updated);
+            lua_pushvalue(state, -1);
+            bucket[key] = lua_ref(state, -1);
+            lua_pop(state, 1);
+            return 1;
+        }
+        // UpdateAsync(key, transform): the transform sees the old value and its
+        // result becomes the new one. A nil result leaves the value alone, which
+        // is how Roblox documents an aborted update.
+        luaL_checktype(state, 3, LUA_TFUNCTION);
+        lua_pushvalue(state, 3);
+        if (found == bucket.end())
+            lua_pushnil(state);
+        else
+            lua_getref(state, found->second);
+        lua_pushnil(state);   // the DataStoreKeyInfo second argument
+        lua_call(state, 2, 1);
+        if (lua_isnil(state, -1))
+        {
+            lua_pop(state, 1);
+            if (found == bucket.end())
+                lua_pushnil(state);
+            else
+                lua_getref(state, found->second);
+            return 1;
+        }
+        if (found != bucket.end())
+            lua_unref(state, found->second);
+        lua_pushvalue(state, -1);
+        bucket[key] = lua_ref(state, -1);
+        lua_pop(state, 1);
+        return 1;
+    }
+
     // ---- MemStorageService -------------------------------------------------
     if (self->className() == "MemStorageService"
         && (method == "SetItem" || method == "GetItem"
@@ -7361,9 +10039,17 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
             memStorage.erase(key);
             return 0;
         }
-        // GetItem on a key that was never set: this host answers the empty
-        // string. What a client does there has NOT been measured, and inventing
-        // an error text would be worse than answering plainly.
+        // GetItem on a key that was never set: this host answers the empty string.
+        //
+        // *** MEASURED 2026-08-30 (probe UNMEASURED1), and the answer does not
+        // settle this. *** At plugin level a client refuses the call outright:
+        //     The current thread cannot call 'GetItem' (lacking capability RobloxScript)
+        // So MemStorageService is capability-gated and nothing at ordinary script
+        // level ever sees a value, let alone the never-set case. Matching that
+        // would mean modelling the capability system for one service, and would
+        // make every MemStorage call fail rather than answer -- a bigger change
+        // than the gap it closes. Left answering plainly, now for a stated reason
+        // rather than for want of a measurement.
         const auto found = memStorage.find(key);
         const std::string value = found == memStorage.end() ? std::string() : found->second;
         lua_pushlstring(state, value.data(), value.size());
@@ -7379,7 +10065,20 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         };
         const auto pairKey = [](std::string a, std::string b) {
             if (b < a) std::swap(a, b);
-            return a + " " + b;
+            // *** THE SEPARATOR HAS TO BE A std::string. *** This was
+            // `a + "<NUL>" + b` with a RAW NUL byte in the literal, and
+            // `std::string + const char*` measures the pointer with
+            // strlen -- which is 0 for a literal that begins with NUL. So
+            // nothing was appended and the key was just a + b:
+            //     pairKey("ab","c") == pairKey("a","bc") == "abc"
+            // Setting one pair's collidability silently changed the
+            // other's. Measured: CollisionGroupSetCollidable("ab","c",false)
+            // also reported ("a","bc") as non-collidable.
+            //
+            // The raw NUL also made every text tool treat this file as
+            // BINARY -- grep refused to print matches from it -- which is
+            // how the bug stayed invisible.
+            return a + std::string(1, '\0') + b;
         };
         if (method == "GetMaxCollisionGroups")
         {
@@ -7445,7 +10144,7 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         }
     }
 
-    if (method == "GetPlayers")
+    if ((method == "GetPlayers" || method == "getPlayers" || method == "players"))
     {
         std::vector<std::shared_ptr<Instance>> players;
         for (const std::shared_ptr<Instance>& child : self->children())
@@ -7453,7 +10152,388 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         pushInstanceArray(state, players);
         return 1;
     }
-    if (method == "GetPlayerFromCharacter")
+    // *** GetCharacterAppearanceInfoAsync -- CAPTURED, NOT INVENTED. *** An
+    // anti-tamper sample reads it and checks the shape in detail: every asset
+    // must have a numeric id, a string name, and an assetType TABLE with a
+    // string name. It was absent, so the read raised and the sample "detected".
+    //
+    // Captured 2026-08-30 (Studio harness, probes VELOIX1/2/3) from a real
+    // client for userId 1 -- all 17 assets with their real ids, version ids and
+    // asset types, the six bodyColors ids, the six bodyColor3s, and the scales.
+    // Inventing this was the alternative and would have been wrong in every
+    // number; the sample only checks types, but a stricter one checks values.
+    //
+    // *** THE SAME ANSWER IS GIVEN FOR EVERY userId. *** A client fetches the
+    // requested user's avatar over the web; this host is offline, so it answers
+    // the one avatar it has a capture for. A sample that asks for two different
+    // users and compares would see through that -- it is a known limit, not an
+    // oversight, and the fix is another capture rather than a guess.
+    if (self->className() == "Players" && method == "GetCharacterAppearanceInfoAsync")
+    {
+        // A plain 1 is a DOUBLE in Luau, and luaL_checkinteger64 refused it with
+        // "integer expected, got number" -- a message no client produces here,
+        // and the sample passes exactly that literal. Any number is accepted.
+        luaL_checknumber(state, 2);
+        struct Asset
+        {
+            long long id;
+            long long currentVersionId;
+            int typeId;
+            const char* typeName;
+            const char* name;
+        };
+        static constexpr Asset kAssets[] = {
+            {301811432LL, 10151325111LL, 12, "Pants", "Oakley Pants"},
+            {607702162LL, 1171146069LL, 8, "Hat", "Roblox Baseball Cap"},
+            {607785314LL, 955993454LL, 11, "Shirt", "ROBLOX Jacket"},
+            {2510230574LL, 13806699923LL, 48, "ClimbAnimation", "Rthro Climb"},
+            {2510233257LL, 13806699941LL, 50, "FallAnimation", "Rthro Fall"},
+            {2510235063LL, 17686818829LL, 51, "IdleAnimation", "Rthro Idle"},
+            {2510236649LL, 13806699943LL, 52, "JumpAnimation", "Rthro Jump"},
+            {2510238627LL, 13806699940LL, 53, "RunAnimation", "Rthro Run"},
+            {2510240941LL, 13806699946LL, 54, "SwimAnimation", "Rthro Swim"},
+            {2510242378LL, 13806699951LL, 55, "WalkAnimation", "Rthro Walk"},
+            {10638267973LL, 39165652861187LL, 79, "DynamicHead", "Stevie Standard - Head"},
+            {10647852134LL, 70169831179700LL, 78, "MoodAnimation", "DefaultFallBackMood"},
+            {12995014400LL, 16754708924LL, 29, "LeftArm", "Man - Left Arm"},
+            {12995015868LL, 16754710931LL, 30, "LeftLeg", "Man - Left Leg"},
+            {12995017412LL, 16754713361LL, 28, "RightArm", "Man - Right Arm"},
+            {12995018829LL, 16754715470LL, 31, "RightLeg", "Man - Right Leg"},
+            {12995020128LL, 16754717279LL, 27, "Torso", "Man - Torso"},
+        };
+
+        lua_newtable(state);
+
+        lua_newtable(state);
+        int index = 1;
+        for (const Asset& asset : kAssets)
+        {
+            lua_newtable(state);
+            lua_pushnumber(state, static_cast<double>(asset.id));
+            lua_setfield(state, -2, "id");
+            lua_pushnumber(state, static_cast<double>(asset.currentVersionId));
+            lua_setfield(state, -2, "currentVersionId");
+            lua_pushstring(state, asset.name);
+            lua_setfield(state, -2, "name");
+            lua_newtable(state);
+            lua_pushnumber(state, asset.typeId);
+            lua_setfield(state, -2, "id");
+            lua_pushstring(state, asset.typeName);
+            lua_setfield(state, -2, "name");
+            lua_setfield(state, -2, "assetType");
+            lua_rawseti(state, -2, index++);
+        }
+        lua_setfield(state, -2, "assets");
+
+        // The six colour ids, and the six Color3s beside them. Both are present
+        // on a client; bodyColor3s is the newer spelling and neither replaces
+        // the other.
+        // *** THE CHANNELS ARE n/255, NOT THE PRINTED DECIMALS. *** Typing the
+        // captured 0.050980 back in loses a digit: the real channel is 13/255 =
+        // 0.05098039..., which prints as 0.0509804, while 0.050980 prints as
+        // 0.05098. The capture shows six significant digits because that is
+        // what %g gives, so it is the palette fraction that must be stored.
+        // Palette ids 194 (163,162,165), 102 (110,153,202) and 23 (13,105,172).
+        struct BodyColor { const char* idField; int id; const char* colorField;
+                           double r, g, b; };
+        static constexpr BodyColor kBodyColors[] = {
+            {"headColorId",     194, "headColor3",     163 / 255.0, 162 / 255.0, 165 / 255.0},
+            {"leftArmColorId",  194, "leftArmColor3",  163 / 255.0, 162 / 255.0, 165 / 255.0},
+            {"leftLegColorId",  102, "leftLegColor3",  110 / 255.0, 153 / 255.0, 202 / 255.0},
+            {"rightArmColorId", 194, "rightArmColor3", 163 / 255.0, 162 / 255.0, 165 / 255.0},
+            {"rightLegColorId", 102, "rightLegColor3", 110 / 255.0, 153 / 255.0, 202 / 255.0},
+            {"torsoColorId",     23, "torsoColor3",     13 / 255.0, 105 / 255.0, 172 / 255.0},
+        };
+        lua_newtable(state);
+        for (const BodyColor& row : kBodyColors)
+        {
+            lua_pushnumber(state, row.id);
+            lua_setfield(state, -2, row.idField);
+        }
+        lua_setfield(state, -2, "bodyColors");
+        lua_newtable(state);
+        for (const BodyColor& row : kBodyColors)
+        {
+            pushValue(state, Color3{row.r, row.g, row.b});
+            lua_setfield(state, -2, row.colorField);
+        }
+        lua_setfield(state, -2, "bodyColor3s");
+
+        // bodyType and proportion are 0; the other four are 1.
+        static constexpr struct { const char* name; double value; } kScales[] = {
+            {"bodyType", 0.0}, {"depth", 1.0}, {"head", 1.0},
+            {"height", 1.0}, {"proportion", 0.0}, {"width", 1.0},
+        };
+        lua_newtable(state);
+        for (const auto& row : kScales)
+        {
+            lua_pushnumber(state, row.value);
+            lua_setfield(state, -2, row.name);
+        }
+        lua_setfield(state, -2, "scales");
+
+        lua_newtable(state);
+        lua_setfield(state, -2, "emotes");   // empty on this avatar
+        lua_pushstring(state, "R15");
+        lua_setfield(state, -2, "playerAvatarType");
+        lua_pushboolean(state, 0);
+        lua_setfield(state, -2, "defaultShirtApplied");
+        lua_pushboolean(state, 0);
+        lua_setfield(state, -2, "defaultPantsApplied");
+        return 1;
+    }
+
+    // MarketplaceService:PromptPremiumPurchase(player). A sample only checks
+    // that it IS a function -- typeof(...) == "function" -- and the read raised
+    // because the member was absent, killing the script outright rather than
+    // failing a check. Measured present on a real client (VELOIX1). Prompting
+    // is a UI action with nothing to show here, so it accepts the call and does
+    // nothing, which is also what it does for a player who owns Premium.
+    if (self->className() == "MarketplaceService" && method == "PromptPremiumPurchase")
+    {
+        return 0;
+    }
+
+    // ---- BasePart physics ----------------------------------------------------
+    // Captured 2026-08-31 (probe BASEPART1). These were absent on EVERY part
+    // class -- 40 members were missing from Part, Seat and VehicleSeat alike --
+    // so they are handled at BasePart level and close the gap on all of them.
+    if (self->isA("BasePart"))
+    {
+        const auto partSize = [&]() -> Vector3 {
+            if (const Value* value = self->property("Size"))
+                if (const Vector3* size = std::get_if<Vector3>(value))
+                    return *size;
+            return Vector3{4.0, 1.2, 2.0};
+        };
+        // *** THE INERTIA TENSOR OF A UNIFORM BOX, AND IT IS EXACT. *** For a
+        // box of mass m and size (a, b, c) the diagonal is
+        //     Ixx = m(b^2 + c^2)/12,  Iyy = m(a^2 + c^2)/12,  Izz = m(a^2 + b^2)/12
+        // Checked against the client's own answers on a default part rather than
+        // assumed: AngularAccelerationToTorque(1, 2, 3) came back as
+        // 3.0464000701904297, 22.39999771118164, 29.299198150634766, and the
+        // formula reproduces the X component EXACTLY. The two methods are exact
+        // inverses of each other, which is the other thing that had to hold.
+        //
+        // *** Y AND Z ARE ~2e-7 OUT, AND THE REASON IS NOT KNOWN. *** Recorded
+        // rather than fitted:
+        //
+        //     AngularAccelerationToTorque(1, 2, 3)
+        //       client  3.0464000701904297, 22.39999771118164, 29.299198150634766
+        //       here    3.0464000701904297, 22.400001525878906, 29.29920196533203
+        //
+        // EIGHT precision models were tried -- mass as a double, as float32, as
+        // volume x density with the rounding at each of three places, and the
+        // whole tensor in float32 versus double -- and NOT ONE reproduces the
+        // client's Y. Working backwards, its Iyy is about 11.1999989, which is
+        // not the float32 of 11.2 (11.199999809), so the difference is in the
+        // MASS the client uses, not in the arithmetic here. That points at the
+        // collision geometry rather than the ideal box, and settling it needs a
+        // capture of Mass at full precision alongside these, which is a separate
+        // measurement. The form of the tensor is right; the last two digits are
+        // not, and the test asserts only what is verified.
+        const auto inertia = [&]() -> Vector3 {
+            const Vector3 size = partSize();
+            double mass = 0.0;
+            if (const Value* value = self->property("Mass"))
+                if (const double* found = std::get_if<double>(value))
+                    mass = *found;
+            const double a = size.x, b = size.y, c = size.z;
+            return Vector3{mass * (b * b + c * c) / 12.0,
+                           mass * (a * a + c * c) / 12.0,
+                           mass * (a * a + b * b) / 12.0};
+        };
+
+        if (method == "GetRootPart")
+        {
+            // A part with no assembly is its own root -- measured.
+            pushInstance(state, self);
+            return 1;
+        }
+        if (method == "CanSetNetworkOwnership")
+        {
+            lua_pushboolean(state, 0);
+            return 1;
+        }
+        if (method == "GetNetworkOwner" || method == "GetNetworkOwnershipAuto")
+        {
+            // *** MEASURED REFUSAL, note the trailing full stop. *** A client
+            // refused both in the captured context. What a real game SERVER
+            // answers is NOT captured -- the probe ran at plugin level -- so if
+            // a sample calls these under --roblox server and expects a value,
+            // this is the line to revisit.
+            return raiseBareLuaError(state,
+                "Network Ownership API can only be called from the Server.");
+        }
+        if (method == "GetVelocityAtPosition" || method == "CanCollideWith")
+        {
+            if (lua_isnoneornil(state, 2))
+                return raiseBareLuaError(state, "Argument 1 missing or nil");
+            if (method == "CanCollideWith")
+            {
+                lua_pushboolean(state, 1);
+                return 1;
+            }
+            // Nothing here moves, so every point on the part is at rest.
+            pushValue(state, Vector3{});
+            return 1;
+        }
+        if (method == "GetClosestPointOnSurface")
+        {
+            if (lua_isnoneornil(state, 2))
+                return raiseBareLuaError(state, "Argument 1 missing or nil");
+            const Vector3 point = checkVector3(state, 2);
+            const Vector3 size = partSize();
+            Vector3 origin{};
+            if (const Value* value = self->property("Position"))
+                if (const Vector3* found = std::get_if<Vector3>(value))
+                    origin = *found;
+            // Clamped to the box's half extents. Measured: a default 4 x 1.2 x 2
+            // part at the origin answers 2, 0.6, 1 for the point (10, 10, 10),
+            // which is the corner. Rotation is NOT applied -- an unrotated part
+            // is what this host ever has, and applying a rotation this model
+            // does not track would be worse than the axis-aligned answer.
+            const auto clamp = [](double v, double half) {
+                return v < -half ? -half : (v > half ? half : v);
+            };
+            pushValue(state, Vector3{
+                origin.x + clamp(point.x - origin.x, size.x / 2.0),
+                origin.y + clamp(point.y - origin.y, size.y / 2.0),
+                origin.z + clamp(point.z - origin.z, size.z / 2.0)});
+            return 1;
+        }
+        if (method == "TorqueToAngularAcceleration"
+            || method == "AngularAccelerationToTorque")
+        {
+            if (lua_isnoneornil(state, 2))
+                return raiseBareLuaError(state, "Argument 1 missing or nil");
+            const Vector3 input = checkVector3(state, 2);
+            const Vector3 i = inertia();
+            const bool toTorque = method == "AngularAccelerationToTorque";
+            const auto apply = [&](double v, double moment) {
+                if (toTorque)
+                    return static_cast<double>(static_cast<float>(v * moment));
+                return static_cast<double>(
+                    static_cast<float>(moment != 0.0 ? v / moment : 0.0));
+            };
+            pushValue(state, Vector3{apply(input.x, i.x), apply(input.y, i.y),
+                                     apply(input.z, i.z)});
+            return 1;
+        }
+    }
+
+    // ---- Player --------------------------------------------------------------
+    // Captured 2026-08-31 (probe PLAYER9) against a real client's LocalPlayer.
+    // Only the methods that answer a VALUE are here; the other forty are network
+    // and data-persistence ACTIONS (LoadCharacter, SaveString, GetFriendsOnline)
+    // that this host has nothing to perform, and they stay absent.
+    if (self->isA("Player"))
+    {
+        if (method == "IsVerified")
+        {
+            // *** MEASURED, AND NOT WHAT I WOULD HAVE WRITTEN. *** A client
+            // refuses this outright from a script, with a LOWERCASE i in the
+            // method name it reports:
+            //     isVerified() can only be called by the backend server
+            // Answering false -- the obvious implementation -- would have been a
+            // divergence on a member an account-checking sample reads.
+            return raiseBareLuaError(state,
+                "isVerified() can only be called by the backend server");
+        }
+        if (method == "HasAppearanceLoaded")
+        {
+            lua_pushboolean(state, 0);
+            return 1;
+        }
+        if (method == "GetNetworkPing")
+        {
+            // A real client answers a small varying figure (0.064 s measured).
+            // Fixed here: this host has no network, and a plausible constant
+            // beats a random number that could never be reproduced.
+            lua_pushnumber(state, 0.064);
+            return 1;
+        }
+        if (method == "IsInGroup" || (method == "IsFriendsWith" || method == "isFriendsWith")
+            || method == "GetRankInGroup" || method == "GetRoleInGroup")
+        {
+            // All four take a required first argument and refuse without one --
+            // "Argument 1 missing or nil", measured with IsInGroup().
+            if (lua_isnoneornil(state, 2))
+                return raiseBareLuaError(state, "Argument 1 missing or nil");
+            if (method == "GetRankInGroup")
+            {
+                lua_pushnumber(state, 0);
+                return 1;
+            }
+            if (method == "GetRoleInGroup")
+            {
+                // "Guest" is the role a non-member has -- measured, and not
+                // the empty string an implementation would reach for.
+                lua_pushliteral(state, "Guest");
+                return 1;
+            }
+            lua_pushboolean(state, 0);
+            return 1;
+        }
+        if (method == "DistanceFromCharacter")
+        {
+            // Zero when there is no character to measure from -- measured.
+            lua_pushnumber(state, 0);
+            return 1;
+        }
+    }
+
+    // ---- Humanoid ------------------------------------------------------------
+    // Captured 2026-08-31 (probe HUM1) on a fresh Instance.new("Humanoid").
+    // Nothing here simulates: a Humanoid with no character is not moving, has no
+    // accessories and is in no state, which is what a client answers for the
+    // same object.
+    if (self->isA("Humanoid"))
+    {
+        if (method == "GetState")
+        {
+            pushValue(state, EnumValue{"HumanoidStateType", "None", 18});
+            return 1;
+        }
+        if (method == "GetMoveVelocity")
+        {
+            pushValue(state, Vector3{});
+            return 1;
+        }
+        if (method == "GetAccessories" || method == "GetStatuses"
+            || method == "GetPlayingAnimationTracks")
+        {
+            lua_newtable(state);
+            return 1;
+        }
+        if (method == "GetStateEnabled")
+        {
+            // Every state is enabled on a fresh Humanoid -- measured with
+            // Jumping. Which state is asked for is not modelled: this host has
+            // no state machine to disable one, so the answer is the same for
+            // all of them, which is what a client answers for a Humanoid that
+            // has never had SetStateEnabled called on it.
+            if (lua_isnoneornil(state, 2))
+                return raiseBareLuaError(state, "Argument 1 missing or nil");
+            lua_pushboolean(state, 1);
+            return 1;
+        }
+        if (method == "GetLimb")
+        {
+            // "Argument 1 missing or nil" with no argument -- measured. With a
+            // part it answers which limb that part is, which needs a rig this
+            // host does not build, so only the refusal is modelled.
+            if (lua_isnoneornil(state, 2))
+                return raiseBareLuaError(state, "Argument 1 missing or nil");
+            // UNMEASURED: with a real limb part a client answers which limb it is,
+            // which needs a rig this host does not build. Only the no-argument
+            // refusal above is captured.
+            pushValue(state, EnumValue{"Limb", "Unknown", 6});
+            return 1;
+        }
+    }
+
+    if ((method == "GetPlayerFromCharacter" || method == "playerFromCharacter"))
     {
         const std::shared_ptr<Instance> character = readInstance(state, 2);
         for (const std::shared_ptr<Instance>& player : model.getService("Players")->children())
@@ -7512,7 +10592,7 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
             lua_pushnil(state);
         return 1;
     }
-    if (method == "Play" || method == "Resume")
+    if ((method == "Play" || method == "play") || method == "Resume")
     {
         if (const auto found = tweens.find(self->id()); found != tweens.end())
         {
@@ -7537,12 +10617,12 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         }
         return 0;
     }
-    if (method == "Pause")
+    if ((method == "Pause" || method == "pause"))
     {
         self->setProperty("Playing", false);
         return 0;
     }
-    if (method == "Stop" || method == "Cancel")
+    if ((method == "Stop" || method == "stop") || method == "Cancel")
     {
         if (auto found = tweens.find(self->id()); found != tweens.end())
             found->second.playing = false;
@@ -7550,7 +10630,7 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         fireSignal(self, "Stopped");
         return 0;
     }
-    if (method == "TakeDamage")
+    if ((method == "TakeDamage" || method == "takeDamage"))
     {
         const double amount = luaL_checknumber(state, 2);
         const double health = self->property("Health") ? valueToNumber(*self->property("Health")) : 0.0;
@@ -7571,7 +10651,7 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         });
         return 0;
     }
-    if (method == "Fire" || method == "FireServer" || method == "FireClient" || method == "FireAllClients")
+    if ((method == "Fire" || method == "fire") || method == "FireServer" || method == "FireClient" || method == "FireAllClients")
     {
         const std::string targetSignal = method == "Fire" ? "Event" :
             (method == "FireServer" ? "OnServerEvent" : "OnClientEvent");
@@ -7861,13 +10941,38 @@ int Environment::Impl::dispatchServiceMethod(
     }
 
     if (className == "EncodingService")
-        return dispatchEncodingServiceMethod(state, method);
+        if (const int handled = dispatchEncodingServiceMethod(state, method); handled >= 0)
+            return handled;
 
     if (className == "CollectionService")
     {
         if (method == "AddTag" || method == "RemoveTag")
         {
             const std::shared_ptr<Instance> instance = readInstance(state, 2);
+            // *** OMITTED IS FINE; AN EXPLICIT nil IS NOT -- AND THE ARGUMENT
+            // NUMBER COUNTS THE STACK, INCLUDING self. *** Measured 2026-08-30
+            // (probes ATTRTAG1 / ATTRRULE1) against a real client:
+            //
+            //   CS:AddTag(p)         OK, no error       (tag simply omitted)
+            //   CS:AddTag(p, nil)    Argument 3 missing or nil
+            //   CS:HasTag(p)         OK
+            //   CS:HasTag(p, nil)    Argument 3 missing or nil
+            //   CS:GetTagged()       Argument 1 missing or nil
+            //
+            // Note GetTagged says "Argument 1" for ITS first argument while
+            // these say "Argument 3" for their second -- the numbering is not
+            // consistent between the two, so each is written as measured rather
+            // than through a shared helper. Instance methods use yet another
+            // convention ("Argument 1" for the first argument after self); see
+            // checkMethodString.
+            //
+            // This host used luaL_checkstring, which raised Luau's
+            // "missing argument #3 to 'AddTag' (string expected)" for BOTH the
+            // omitted and the explicit-nil case.
+            if (lua_isnone(state, 3))
+                return 0;                       // omitted: a client does nothing
+            if (lua_isnil(state, 3))
+                return raiseBareLuaError(state, "Argument 3 missing or nil");
             const std::string tag = luaL_checkstring(state, 3);
             auto& instanceTags = tags[instance->id()];
             if (method == "AddTag")
@@ -7890,6 +10995,14 @@ int Environment::Impl::dispatchServiceMethod(
         if (method == "HasTag")
         {
             const std::shared_ptr<Instance> instance = readInstance(state, 2);
+            // Same rule as AddTag above: omitted answers, explicit nil raises.
+            if (lua_isnone(state, 3))
+            {
+                lua_pushboolean(state, 0);
+                return 1;
+            }
+            if (lua_isnil(state, 3))
+                return raiseBareLuaError(state, "Argument 3 missing or nil");
             const std::string tag = luaL_checkstring(state, 3);
             const auto found = tags.find(instance->id());
             lua_pushboolean(state, found != tags.end() && found->second.contains(tag));
@@ -7907,6 +11020,10 @@ int Environment::Impl::dispatchServiceMethod(
         }
         if (method == "GetTagged")
         {
+            // "Argument 1", not 3 -- the numbering differs from AddTag/HasTag
+            // above. Measured, not inferred.
+            if (lua_isnoneornil(state, 2))
+                return raiseBareLuaError(state, "Argument 1 missing or nil");
             const std::string tag = luaL_checkstring(state, 2);
             std::vector<std::shared_ptr<Instance>> values;
             for (const std::shared_ptr<Instance>& instance : model.allInstances())
@@ -7980,7 +11097,7 @@ int Environment::Impl::dispatchServiceMethod(
         return 1;
     }
 
-    if (className == "Debris" && method == "AddItem")
+    if (className == "Debris" && (method == "AddItem" || method == "addItem"))
     {
         const std::shared_ptr<Instance> instance = readInstance(state, 2);
         const double delay = luaL_optnumber(state, 3, 10.0);
@@ -8055,6 +11172,14 @@ int Environment::Impl::dispatchServiceMethod(
         // the User-Agent it sends says `Roblox/WinInet`, not RobloxStudio -- and
         // an anti-tamper check that asks both would catch the two disagreeing.
         if (method == "IsStudio")
+        {
+            lua_pushboolean(state, 0);
+            return 1;
+        }
+        // Nothing here resimulates, and a client with no resimulation in flight
+        // answers false too. Measured 2026-08-30 (RESIM1) -- the value was
+        // previously taken from the API dump rather than captured.
+        if (method == "IsResimulating")
         {
             lua_pushboolean(state, 0);
             return 1;
@@ -8223,12 +11348,59 @@ std::array<double, 9> orthonormalize(const std::array<double, 9>& r)
 }
 } // namespace
 
+namespace
+{
+// *** THE MEMBER NAME IS QUOTED FOR SOME DATATYPES AND BARE FOR OTHERS, AND THE
+// SPLIT IS NOT STRUCTURAL. *** Swept across the whole datatype set against a
+// real client 2026-08-30 (probe MISS1), reading a member that does not exist.
+// Eighteen types quote and ten do not, and the two groups do not correspond to
+// anything visible from here -- `Ray` and `Region3` are records in this host and
+// answer BARE, while `TweenInfo` beside them answers QUOTED; `UDim` quotes but
+// `UDim2` does not. Two reflection paths inside a client, so the only correct
+// model is a list.
+//
+//   quoted   'X' is not a valid member of TweenInfo
+//   bare      X is not a valid member of Vector3
+//
+// Listed as the EXCEPTIONS rather than the rule so that any datatype not
+// measured keeps the historical bare form rather than silently changing.
+// Whether a NUMBER key is coerced to a member name rather than refused. For the
+// datatypes this is exactly the quoted/bare split (15/15, probe RAWIDX1), so it
+// reuses that list instead of keeping a second one. Instance, Enum and EnumItem
+// coerce as well but report the miss with their OWN message shapes -- they are
+// outside the split, and are named here rather than being quietly assumed.
+[[nodiscard]] bool usesQuotedMemberError(std::string_view typeName) noexcept;
+[[nodiscard]] inline bool memberKeyCoercesNumber(std::string_view typeName) noexcept
+{
+    return usesQuotedMemberError(typeName) || typeName == "EnumItem"
+        || typeName == "Enum" || typeName == "Instance";
+}
+
+[[nodiscard]] bool usesQuotedMemberError(std::string_view typeName) noexcept
+{
+    static constexpr std::array<std::string_view, 21> kQuoted = {
+        // measured MISS1, 2026-08-30
+        "Vector3int16", "Vector2int16", "Region3int16", "TweenInfo",
+        "NumberSequence", "ColorSequence", "NumberSequenceKeypoint",
+        "ColorSequenceKeypoint", "PhysicalProperties", "Axes", "Faces",
+        "PathWaypoint", "BrickColor", "Font", "FloatCurveKey",
+        "UDim", "NumberRange", "Rect",
+        // measured earlier, during the name-only datatype sweep
+        "RotationCurveKey", "CatalogSearchParams", "DockWidgetPluginGuiInfo",
+    };
+    for (const std::string_view quoted : kQuoted)
+        if (typeName == quoted)
+            return true;
+    return false;
+}
+} // namespace
+
 int Environment::Impl::lValueIndex(lua_State* state)
 {
     ValueBox* box = requireValueBox(state, 1);
     Impl* owner = static_cast<Impl*>(box->owner);
     ActiveStateScope scope(owner, state);
-    const std::string key = luaL_checkstring(state, 2);
+    const std::string key = checkMemberKey(state, 2, memberKeyCoercesNumber(box->typeName));
 
     if (const auto* vector2Value = std::get_if<Vector2>(&box->value))
     {
@@ -8243,8 +11415,20 @@ int Environment::Impl::lValueIndex(lua_State* state)
         if (key == "Magnitude" || key == "magnitude") { lua_pushnumber(state, magnitudeFloat32(vector2Value->x, vector2Value->y)); return 1; }
         if (key == "Unit" || key == "unit")
         {
+            // *** THE ZERO VECTOR DIVIDES, IT DOES NOT GET A GUARD. *** This
+            // returned Vector2.zero for a zero-length vector; a client divides
+            // anyway and answers NAN, NAN. Measured 2026-08-31 (probe CTORSEM):
+            //
+            //     Vector2.new(0, 0).Unit   ->  NAN, NAN
+            //     Vector3.new(0, 0, 0).Unit -> nan, nan, nan
+            //
+            // Vector3 was already right, which is what made the Vector2 guard
+            // easy to miss -- the two disagreed with each other, and only one
+            // of them disagreed with a client. A guard here turns a NaN a
+            // script can test for into a zero it cannot.
             const double length = std::hypot(vector2Value->x, vector2Value->y);
-            owner->pushValue(state, length > 1e-12 ? Value{Vector2{vector2Value->x / length, vector2Value->y / length}} : Value{Vector2{}});
+            owner->pushValue(state,
+                Value{Vector2{vector2Value->x / length, vector2Value->y / length}});
             return 1;
         }
     }
@@ -8372,17 +11556,72 @@ int Environment::Impl::lValueIndex(lua_State* state)
     if (const auto* item = std::get_if<EnumValue>(&box->value))
         return raiseBareLuaError(state, key + " is not a valid member of \"Enum."
                                  + item->enumName + "." + item->itemName + "\"");
+    if (usesQuotedMemberError(box->typeName))
+        return raiseLuaError(state, "'%s' is not a valid member of %s",
+            key.c_str(), box->typeName.c_str());
     return raiseLuaError(state, "%s is not a valid member of %s",
         key.c_str(), box->typeName.c_str());
 }
+
+namespace
+{
+// Does this datatype expose `key`? Asked by doing the READ through the type's
+// own __index inside a pcall, because the value datatypes hold a variant rather
+// than a field list and there is no member table to consult. lValueIndex is a
+// pure read, so re-entering it has no side effect.
+[[nodiscard]] bool valueHasMember(lua_State* state, int selfIndex, int keyIndex)
+{
+    const int self = lua_absindex(state, selfIndex);
+    const int key = lua_absindex(state, keyIndex);
+    lua_pushcfunction(state, [](lua_State* L) -> int {
+        lua_gettable(L, 1);
+        return 1;
+    }, "memberprobe");
+    lua_pushvalue(state, self);
+    lua_pushvalue(state, key);
+    const bool exists = lua_pcall(state, 2, 1, 0) == LUA_OK;
+    lua_pop(state, 1);          // the result, or the error
+    return exists;
+}
+} // namespace
 
 int Environment::Impl::lValueNewIndex(lua_State* state)
 {
     // Datatypes are immutable values. Without this the write fell through to
     // the raw userdata and reported "attempt to index Vector3 with 'X'".
-    requireValueBox(state, 1);
-    const char* key = lua_tostring(state, 2);
-    return raiseLuaError(state, "%s cannot be assigned to", key ? key : "?");
+    ValueBox* box = requireValueBox(state, 1);
+    // *** NOT "?" *** -- a non-string key is refused with the same bare argument
+    // error a read gives, which is what a client answers. Measured RAWIDX1:
+    // `Vector3.new(1,2,3)[{}] = 1` is "invalid argument #2 (string expected, got
+    // table)", where this host printed "? cannot be assigned to".
+    const std::string name = checkMemberKey(state, 2, memberKeyCoercesNumber(box->typeName));
+
+    // *** THREE DIFFERENT SENTENCES, AND Vector3 IS THE ODD ONE OUT. *** Swept
+    // across fifteen datatypes against a real client 2026-08-30 (probe ASSIGN1):
+    //
+    //   Vector3.X = 1        X cannot be assigned to
+    //   Vector2.X = 1        X member of Vector2 is read-only and cannot be
+    //                        assigned to          ... and the same for Color3,
+    //                        CFrame, UDim, UDim2, NumberRange, Rect, Ray,
+    //                        Region3, Axes, BrickColor, the int16 vectors and
+    //                        the keypoints -- thirteen of them
+    //   EnumItem.Name = 1    Name is not a valid member of EnumItem
+    //   UDim.Unknown = 1     Unknown is not a valid member of UDim
+    //
+    // This host used the Vector3 wording for everything. Vector3 keeps it here
+    // because a Vector3 is a native vector rather than a boxed value and never
+    // reaches this path -- lVectorNewIndex answers it, and is left alone.
+    //
+    // The unknown-member write is BARE even for datatypes whose READ quotes the
+    // name (see usesQuotedMemberError). The two paths genuinely disagree on a
+    // client, so they must disagree here.
+    if (std::get_if<EnumValue>(&box->value))
+        return raiseLuaError(state, "%s is not a valid member of EnumItem", name.c_str());
+    if (!valueHasMember(state, 1, 2))
+        return raiseLuaError(state, "%s is not a valid member of %s",
+            name.c_str(), box->typeName.c_str());
+    return raiseLuaError(state, "%s member of %s is read-only and cannot be assigned to",
+        name.c_str(), box->typeName.c_str());
 }
 
 namespace { UDim2 checkUDim2(lua_State* state, int index);
@@ -9177,7 +12416,7 @@ int Environment::Impl::lSignalIndex(lua_State* state)
     SignalBox* signal = testBox<SignalBox>(state, 1, kSignalMeta);
     if (!signal) return raiseLuaTypeError(state, 1, "RBXScriptSignal");
     Impl* owner = static_cast<Impl*>(signal->owner);
-    const std::string key = luaL_checkstring(state, 2);
+    const std::string key = checkMemberKey(state, 2, true);
     if (key == "Connect" || key == "connect") owner->pushOwnerClosure(state, &lSignalConnect, owner->internName(key));
     else if (key == "Once") owner->pushOwnerClosure(state, &lSignalOnce, "Once");
     // ConnectParallel differs from Connect only in running the handler in a
@@ -9304,7 +12543,7 @@ int Environment::Impl::lConnectionIndex(lua_State* state)
     ConnectionBox* box = testBox<ConnectionBox>(state, 1, kConnectionMeta);
     if (!box) return raiseLuaTypeError(state, 1, "RBXScriptConnection");
     Impl* owner = static_cast<Impl*>(box->owner);
-    const std::string key = luaL_checkstring(state, 2);
+    const std::string key = checkMemberKey(state, 2, true);
     if (key == "Connected")
     {
         lua_pushboolean(state, box->connection && box->connection->connected);
@@ -9316,6 +12555,26 @@ int Environment::Impl::lConnectionIndex(lua_State* state)
         return 1;
     }
     return raiseLuaError(state, "%s is not a valid member of RBXScriptConnection", key.c_str());
+}
+
+// *** A WRITE ANSWERS "is not a valid member", EVEN FOR A MEMBER THAT READS. ***
+// c.Connected reads fine, but assigning to it is refused the same way an unknown
+// member is -- Roblox does not distinguish read-only from unknown here, unlike
+// the value datatypes, which say "... is read-only and cannot be assigned to".
+// Measured 2026-08-30 (probe SIGNAL1):
+//
+//     c.Connected = false   Connected is not a valid member of RBXScriptConnection
+//
+// There was no __newindex at all, so the write fell through to the raw userdata
+// and reported Luau's "attempt to index RBXScriptConnection with 'Connected'",
+// which names no datatype a script would recognise.
+int Environment::Impl::lConnectionNewIndex(lua_State* state)
+{
+    if (!testBox<ConnectionBox>(state, 1, kConnectionMeta))
+        return raiseLuaTypeError(state, 1, "RBXScriptConnection");
+    const std::string keyStorage = checkMemberKey(state, 2, true);
+    return raiseLuaError(state, "%s is not a valid member of RBXScriptConnection",
+        keyStorage.c_str());
 }
 
 int Environment::Impl::lConnectionDisconnect(lua_State* state)
@@ -9405,9 +12664,13 @@ int Environment::Impl::lColor3FromRGB(lua_State* state)
         // by a float32 reciprocal instead -- two different code paths on a
         // client, measured to disagree at 58, 125, 3 and 248, and one formula
         // cannot serve both. See channelFrom255 for the other one.
-        std::clamp(luaL_optnumber(state, 1, 0) / 255.0, 0.0, 1.0),
-        std::clamp(luaL_optnumber(state, 2, 0) / 255.0, 0.0, 1.0),
-        std::clamp(luaL_optnumber(state, 3, 0) / 255.0, 0.0, 1.0),
+        // *** NOT CLAMPED. *** A client divides and stops -- fromRGB(300, -5, 0)
+        // answers 1.17647, -0.0196078, 0, not 1, 0, 0. Measured 2026-08-30
+        // (probe CLAMP1). Color3.new is unclamped here too, so clamping only
+        // this one made the two constructors disagree about the same channel.
+        luaL_optnumber(state, 1, 0) / 255.0,
+        luaL_optnumber(state, 2, 0) / 255.0,
+        luaL_optnumber(state, 3, 0) / 255.0,
     });
     return 1;
 }
@@ -9446,23 +12709,255 @@ int Environment::Impl::lColor3FromHex(lua_State* state)
     return 1;
 }
 
+// *** A CHROMATIC COLOUR WHOSE HUE IS EXACTLY 0 REPORTS 1, NOT 0. *** Measured
+// 2026-08-30 (probes APIGAP1 and HSV2, 25 colours around the wheel) against a
+// real client:
+//
+//     Color3.new(1, 0, 0)       -> 1        1  1      (textbook says hue 0)
+//     Color3.new(1, 0.25, 0.25) -> 1        0.75  1
+//     Color3.new(1, 0.999, 0.999) -> 1      0.001 1
+//     Color3.new(1, 0.0001, 0)  -> 1.667e-05    1  1
+//     Color3.new(1, 0, 0.0001)  -> 0.99998331   1  1
+//
+// The last two are the point: hue is CONTINUOUS either side of red, running up
+// to just under 1 and starting again just above 0, and only the exact-zero case
+// answers 1. So it is not "red is at 1"; it is the half-open interval (0, 1]
+// with a single discontinuity. Writing the textbook formula would have returned
+// 0 for pure red, which is the most likely colour anything actually tests.
+//
+// An ACHROMATIC colour still answers 0: white, black and grey all give hue 0,
+// so the rule is conditioned on there being a hue at all.
+//
+// *** 23 OF THE 25 CAPTURED COLOURS MATCH EXACTLY. TWO DO NOT, AND THE REASON
+// IS NOT KNOWN. *** They are recorded here rather than fitted to, because a
+// constant chosen to make two points agree is how a wrong rule gets frozen in:
+//
+//     Color3.new(0.6, 0.4, 0.2)     client 0.083333335816860199
+//                                     here 0.083333328366279602   (one ULP)
+//     Color3.new(1, 0.0001, 0)      client 1.6669431715854444e-05
+//                                     here 1.6666666851961054e-05 (1.7e-4 rel)
+//
+// The first is a single ULP and could be an ordering difference. The second is
+// far too large for float32 rounding, so something structural differs on a
+// near-zero hue -- and its mirror image, Color3.new(1, 0, 0.0001), matches
+// exactly at 0.99998331069946289, which is what makes it odd. Computing the
+// whole thing in double instead of float was tried and changes NEITHER point,
+// so it is not a precision question. Left as measured, and flagged.
+int Environment::Impl::lColor3ToHSV(lua_State* state)
+{
+    // The channels are float32 on a client and every captured answer is a
+    // float32, so the whole computation is done in float rather than double.
+    // "invalid argument #1 to 'toHSV' (Color3 expected, got string)" -- measured
+    // (VELOIX2). This host had no toHSV at all, so the call was a nil index and
+    // said "attempt to call a nil value" instead.
+    ValueBox* box = testValueBox(state, 1);
+    const Color3* colour = box ? std::get_if<Color3>(&box->value) : nullptr;
+    if (!colour)
+        raiseEnumLookupArgError(state, lua_isnoneornil(state, 1), 1, "toHSV", "Color3");
+    const float red = static_cast<float>(colour->r);
+    const float green = static_cast<float>(colour->g);
+    const float blue = static_cast<float>(colour->b);
+
+    const float high = std::max({red, green, blue});
+    const float low = std::min({red, green, blue});
+    const float delta = high - low;
+
+    float hue = 0.0f;
+    if (delta > 0.0f)
+    {
+        if (high == red)
+            hue = (green - blue) / delta;
+        else if (high == green)
+            hue = 2.0f + (blue - red) / delta;
+        else
+            hue = 4.0f + (red - green) / delta;
+        hue /= 6.0f;
+        if (hue < 0.0f)
+            hue += 1.0f;
+        // ...and this is the measured quirk: exact zero reports as one.
+        if (hue == 0.0f)
+            hue = 1.0f;
+    }
+
+    const float saturation = high > 0.0f ? delta / high : 0.0f;
+    lua_pushnumber(state, hue);
+    lua_pushnumber(state, saturation);
+    lua_pushnumber(state, high);
+    return 3;
+}
+
+int Environment::Impl::lFontFromEnum(lua_State* state)
+{
+    // *** Enum.Font.Unknown IS REFUSED WITH ITS OWN SENTENCE. *** Measured
+    // (FONT1) -- and it is the one an anti-tamper sample compares:
+    //     Enum.Font.Unknown can't be passed to Font.fromEnum
+    // Anything that is not a Font item at all, including nothing, gets the
+    // generic "Invalid value for enum 'Font'" instead. Two different refusals
+    // for two different mistakes.
+    const EnumValue* item = nullptr;
+    if (ValueBox* box = testValueBox(state, 1))
+        if (const EnumValue* candidate = std::get_if<EnumValue>(&box->value))
+            if (candidate->enumName == "Font")
+                item = candidate;
+    if (!item)
+        raiseBareLuaError(state, "Invalid value for enum 'Font'");
+    for (const FontFamilyRow& row : kFontFamilies)
+    {
+        if (row.item != item->itemName)
+            continue;
+        Impl* owner = upvalueOwner(state);
+        owner->pushRecord(state, "Font", {
+            {"Family", std::string(row.family)},
+            {"Weight", EnumValue{"FontWeight", std::string(row.weight),
+                                 fontWeightValue(row.weight)}},
+            {"Style", EnumValue{"FontStyle", std::string(row.style),
+                                row.style == "Italic" ? 1 : 0}},
+        });
+        return 1;
+    }
+    // Unknown is the only Font item with no family, which is why it is absent
+    // from the captured table rather than special-cased with a sentinel.
+    return raiseBareLuaError(state,
+        "Enum.Font." + item->itemName + " can't be passed to Font.fromEnum");
+}
+
+int Environment::Impl::lFontFromName(lua_State* state)
+{
+    // A bare family NAME becomes the standard asset path. Measured (FONT1):
+    // Font.fromName("Arial") is rbxasset://fonts/families/Arial.json.
+    const std::string name = luaL_checkstring(state, 1);
+    const EnumValue weight = fontEnumArgument(state, 2, "FontWeight", "Regular", 400);
+    const EnumValue style = fontEnumArgument(state, 3, "FontStyle", "Normal", 0);
+    Impl* owner = upvalueOwner(state);
+    owner->pushRecord(state, "Font", {
+        {"Family", "rbxasset://fonts/families/" + name + ".json"},
+        {"Weight", weight}, {"Style", style},
+    });
+    return 1;
+}
+
+int Environment::Impl::lFontFromId(lua_State* state)
+{
+    // An asset id becomes rbxassetid://<id> -- note the DIFFERENT scheme from
+    // fromName, and no .json suffix. Measured (FONT1).
+    const double id = luaL_checknumber(state, 1);
+    const EnumValue weight = fontEnumArgument(state, 2, "FontWeight", "Regular", 400);
+    const EnumValue style = fontEnumArgument(state, 3, "FontStyle", "Normal", 0);
+    Impl* owner = upvalueOwner(state);
+    owner->pushRecord(state, "Font", {
+        {"Family", "rbxassetid://" + formatLuauNumber(id)},
+        {"Weight", weight}, {"Style", style},
+    });
+    return 1;
+}
+
+int Environment::Impl::lInstanceHandleNew(lua_State* state)
+{
+    // *** TWO DIFFERENT VERBS. *** Measured (IHANDLE1):
+    //     InstanceHandle.new()   -> InstanceHandle.new requires an Instance argument
+    //     InstanceHandle.new(5)  -> InstanceHandle.new expects an Instance argument
+    // "requires" for absent, "expects" for present-but-wrong. Using one sentence
+    // for both would be wrong half the time, and a sample compares the text.
+    if (lua_gettop(state) < 1)
+        raiseBareLuaError(state, "InstanceHandle.new requires an Instance argument");
+    InstanceBox* box = testBox<InstanceBox>(state, 1, kInstanceMeta);
+    if (!box || !box->value)
+        raiseBareLuaError(state, "InstanceHandle.new expects an Instance argument");
+    // A further argument is ignored rather than refused; measured with
+    // InstanceHandle.new(part, 2), which answers a handle.
+    Impl* owner = upvalueOwner(state);
+    pushBox<InstanceHandleBox>(state, kInstanceHandleMeta,
+                               InstanceHandleBox{owner, box->value});
+    return 1;
+}
+
+int Environment::Impl::lInstanceHandleGet(lua_State* state)
+{
+    InstanceHandleBox* box = testBox<InstanceHandleBox>(state, 1, kInstanceHandleMeta);
+    if (!box)
+        raiseEnumLookupArgError(state, lua_gettop(state) == 0, 1, "Get", "InstanceHandle");
+    // The handle holds a shared_ptr, so this still answers after the instance is
+    // destroyed -- measured: h:Get() after part:Destroy() is still the part.
+    upvalueOwner(state)->pushInstance(state, box->value);
+    return 1;
+}
+
+int Environment::Impl::lInstanceHandleIndex(lua_State* state)
+{
+    InstanceHandleBox* box = testBox<InstanceHandleBox>(state, 1, kInstanceHandleMeta);
+    if (!box)
+        luaL_typeerror(state, 1, "InstanceHandle");
+    const std::string key = checkMemberKey(state, 2, true);
+    if (key == "Get")
+    {
+        Impl* owner = upvalueOwner(state);
+        lua_pushlightuserdata(state, owner);
+        lua_pushcclosure(state, &lInstanceHandleGet, "Get", 1);
+        return 1;
+    }
+    // Unquoted, and with no "Instance" suffix -- measured.
+    return raiseLuaError(state, "%s is not a valid member of InstanceHandle", key.c_str());
+}
+
+int Environment::Impl::lInstanceHandleToString(lua_State* state)
+{
+    InstanceHandleBox* box = testBox<InstanceHandleBox>(state, 1, kInstanceHandleMeta);
+    // A handle prints as its instance's NAME, exactly as the instance does.
+    const std::string name = (box && box->value) ? box->value->name() : std::string();
+    lua_pushlstring(state, name.data(), name.size());
+    return 1;
+}
+
+int Environment::Impl::lInstanceHandleEqual(lua_State* state)
+{
+    InstanceHandleBox* left = testBox<InstanceHandleBox>(state, 1, kInstanceHandleMeta);
+    InstanceHandleBox* right = testBox<InstanceHandleBox>(state, 2, kInstanceHandleMeta);
+    // BY THE WRAPPED INSTANCE, not by identity: two handles built separately
+    // from one part compare equal. Comparing the boxes would answer false.
+    lua_pushboolean(state, left && right && left->value == right->value);
+    return 1;
+}
+
 int Environment::Impl::lColor3FromHSV(lua_State* state)
 {
     // A bespoke sentence, not the luaL_ wording. Measured, RBX_121.
     if (lua_gettop(state) < 3)
         raiseBareLuaError(state, "Color3.fromHSV requires three arguments");
     Impl* owner = upvalueOwner(state);
-    double hue = std::fmod(luaL_checknumber(state, 1), 1.0);
-    if (hue < 0.0) hue += 1.0;
-    const double saturation = std::clamp(luaL_checknumber(state, 2), 0.0, 1.0);
-    const double value = std::clamp(luaL_checknumber(state, 3), 0.0, 1.0);
+    // *** NOTHING IS WRAPPED AND NOTHING IS CLAMPED. *** This used to fmod the
+    // hue into [0,1) and clamp saturation and value into [0,1], which is the
+    // textbook conversion and is not what a client does. Measured 2026-08-31
+    // (probes CTORSEM / RECTHSV / HSVPRED):
+    //
+    //     fromHSV(0.1, 3, 0.2)    ->  0.2, -0.04, -0.4     (host gave 0.2, 0.12, 0)
+    //     fromHSV(1.5, 2, -1)     ->  -1, 1, 7             (host gave 0, 0, 0)
+    //     fromHSV(2.5, -1, 2)     ->  2, 4, 22             (host gave 1, 1, 1)
+    //     fromHSV(-0.25, 0.5, 0.5) ->  0, 0, 0             (host gave 0.375, 0.25, 0.5)
+    //
+    // A Color3 can hold components outside [0,1] -- Color3.new(2,-1,0.5) keeps
+    // them -- so clamping here was inventing a limit the datatype does not have.
+    //
+    // The sector rule has TWO asymmetric edges, and both matter:
+    //   * above:  the index is CLAMPED to 5, not taken modulo 6. That is why
+    //             fromHSV(2.5,...) lands in sector 5 with a fraction of 10
+    //             rather than wrapping back to sector 3.
+    //   * below:  a NEGATIVE index matches no case at all and the result stays
+    //             default-constructed BLACK -- it is not clamped to sector 0.
+    //
+    // Fitted to nine measured points, then CHECKED AGAINST FIVE IT WAS NOT
+    // FITTED TO (probe HSVPRED); all five predicted exactly, including
+    // fromHSV(3,1,1) -> 1, 0, -12.
+    const double hue = luaL_checknumber(state, 1);
+    const double saturation = luaL_checknumber(state, 2);
+    const double value = luaL_checknumber(state, 3);
     const double scaled = hue * 6.0;
-    const int sector = static_cast<int>(std::floor(scaled)) % 6;
-    const double fraction = scaled - std::floor(scaled);
+    const double floored = std::floor(scaled);
+    const int sector = floored > 5.0 ? 5 : static_cast<int>(floored);
+    const double fraction = scaled - static_cast<double>(sector);
     const double p = value * (1.0 - saturation);
     const double q = value * (1.0 - fraction * saturation);
     const double t = value * (1.0 - (1.0 - fraction) * saturation);
-    Color3 result;
+    Color3 result;   // black, and that IS the answer for a negative sector
     switch (sector)
     {
     case 0: result = {value, t, p}; break;
@@ -9470,7 +12965,8 @@ int Environment::Impl::lColor3FromHSV(lua_State* state)
     case 2: result = {p, value, t}; break;
     case 3: result = {p, q, value}; break;
     case 4: result = {t, p, value}; break;
-    default: result = {value, p, q}; break;
+    case 5: result = {value, p, q}; break;
+    default: break;   // sector < 0 -- no case matches, black survives
     }
     owner->pushValue(state, result);
     return 1;
@@ -9637,28 +13133,66 @@ int Environment::Impl::lCFrameLookAt(lua_State* state)
 int Environment::Impl::lRectNew(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
+    // *** ONLY 0, 2 OR 4 ARGUMENTS. *** Measured 2026-08-31 (probe RECTHSV):
+    //
+    //     Rect.new()              0, 0, 0, 0
+    //     Rect.new(1)             Invalid number of arguments: 1
+    //     Rect.new(1,2)           invalid argument #1 to 'new' (Vector2 expected, got number)
+    //     Rect.new(1,2,3)         Invalid number of arguments: 3
+    //     Rect.new(1,2,3,4)       1, 2, 3, 4
+    //     Rect.new(1,2,3,4,5)     Invalid number of arguments: 5
+    //
+    // Two arguments are the VECTOR overload, so two numbers is a type error and
+    // not an arity one -- the existing check below already answers that. This
+    // host used luaL_optnumber throughout and so accepted every count, quietly
+    // filling the gaps with zeros: Rect.new(1) returned 0, 0, 1, 0.
+    //
+    // Note the punctuation differs from Content.fromUri's "Invalid number of
+    // arguments." -- this one carries a colon and the count, and no full stop.
+    const int given = lua_gettop(state);
+    if (given != 0 && given != 2 && given != 4)
+        return raiseBareLuaError(state,
+            "Invalid number of arguments: " + std::to_string(given));
     if (ValueBox* minimumBox = testValueBox(state, 1))
     {
         ValueBox* maximumBox = requireValueBox(state, 2);
         const auto* minimum = std::get_if<Vector2>(&minimumBox->value);
         const auto* maximum = std::get_if<Vector2>(&maximumBox->value);
         if (!minimum || !maximum) return raiseLuaError(state, "Rect.new expects two Vector2 values");
-        owner->pushValue(state, Rect{*minimum, *maximum});
+        owner->pushValue(state, normaliseRect(*minimum, *maximum));
     }
     else
     {
+        // *** NAME THE VECTOR OVERLOAD, NOT THE NUMERIC ONE. *** A Vector3 is a
+        // native vector here rather than a ValueBox, so it misses the branch
+        // above and used to fall through to luaL_optnumber, which reported
+        //     invalid argument #1 to 'new' (number expected, got Vector3)
+        // naming a type the caller never mentioned. A client answers
+        //     invalid argument #1 to 'new' (Vector2 expected, got Vector3)
+        // Measured 2026-08-30 (probe CTOR1). Only argument 1 is checked, which
+        // is the case that was captured; the numeric overload is otherwise
+        // untouched, and Rect.new() with no arguments still defaults to zeros.
+        if (!lua_isnoneornil(state, 1) && !lua_isnumber(state, 1))
+            return raiseLuaTypeError(state, 1, "Vector2");
+        // TWO arguments is the VECTOR overload, so reaching here with two of
+        // them means argument 1 was not a Vector2 -- a TYPE error, not an arity
+        // one. Rect.new(1, 2) answers
+        //     invalid argument #1 to 'new' (Vector2 expected, got number)
+        // where this host used to fill the missing pair with zeros and hand
+        // back 0, 0, 1, 2. Measured 2026-08-31 (probe RECTHSV).
+        if (given == 2)
+            return raiseLuaTypeError(state, 1, "Vector2");
         // NARROWED AT CONSTRUCTION, as a client does. Measured
         // (studio-harness/STORAGE1.txt): Rect.new(1/3,...).Min.X reads back
         // 0.3333333432674408 on a client, i.e. float32. This host kept the
         // double in the stored value and narrowed only on the property READ, so
         // the two disagreed -- tostring printed 0.333333333 where a client
         // prints 0.333333343. A sample that digests the string sees that.
-        owner->pushValue(state, Rect{
-            {asFloat32(luaL_optnumber(state, 1, 0.0)),
-             asFloat32(luaL_optnumber(state, 2, 0.0))},
-            {asFloat32(luaL_optnumber(state, 3, 0.0)),
-             asFloat32(luaL_optnumber(state, 4, 0.0))},
-        });
+        owner->pushValue(state, normaliseRect(
+            Vector2{asFloat32(luaL_optnumber(state, 1, 0.0)),
+                    asFloat32(luaL_optnumber(state, 2, 0.0))},
+            Vector2{asFloat32(luaL_optnumber(state, 3, 0.0)),
+                    asFloat32(luaL_optnumber(state, 4, 0.0))}));
     }
     return 1;
 }
@@ -9669,6 +13203,12 @@ int Environment::Impl::lNumberRangeNew(lua_State* state)
     // Strict on purpose: unlike Vector3.new, NumberRange.new() errors on Roblox.
     const double minimum = luaL_checknumber(state, 1);
     const double maximum = lua_isnoneornil(state, 2) ? minimum : luaL_checknumber(state, 2);
+    // *** AN INVERTED RANGE IS REFUSED. *** NumberRange.new(5, 1) raises
+    // "NumberRange: invalid range" on a client; this host built it happily and
+    // handed back a range whose Min exceeded its Max. Measured 2026-08-30
+    // (probe CLAMP1). Bare, like the other datatype sentences.
+    if (minimum > maximum)
+        return raiseBareLuaError(state, "NumberRange: invalid range");
     owner->pushValue(state, NumberRange{minimum, maximum});
     return 1;
 }
@@ -9690,6 +13230,126 @@ void Environment::Impl::pushBrickColorNearest(lua_State* state, double r, double
 
 // BrickColor.palette / .random / and the named shorthands. `new` goes through
 // the record constructor like every other datatype.
+// Content: the FOUR statics a client has, and the `new` it does NOT.
+//
+// Measured 2026-08-30 (studio-harness DTYPE1..DTYPE3). A client's Content table
+// carries exactly `none`, `fromUri`, `fromAssetId` and `fromObject` -- and no
+// `new`. This host had the reverse: a generic `new` and none of the four. That
+// is a tamper tell in BOTH directions at once, so the table is rebuilt rather
+// than extended.
+//
+//   Content.none                      Content{SourceType=None}   (a VALUE, not a call)
+//   Content.fromUri("rbxassetid://1")  Content{SourceType=Uri, Uri=rbxassetid://1}
+//   Content.fromUri("")                *** collapses to SourceType=None ***
+//   Content.fromUri(123)               accepted; Uri is the string "123"
+//   Content.fromAssetId(123)           Uri = "rbxassetid://123"
+//   Content.fromAssetId("12")          accepted -- a numeric STRING coerces
+//   Content.fromAssetId(-5)            "rbxassetid://-5"; negatives are not refused
+//
+// Error wording is not uniform, and each form below is measured rather than
+// chosen: the arity failures are BARE sentences, while a bad argument TYPE
+// keeps the positioned luaL wording.
+//
+//   fromUri() / fromUri(a,b) / fromAssetId()   "Invalid number of arguments."
+//   fromAssetId("abc")   invalid argument #1 to 'fromAssetId' (number expected, got string)
+//   fromObject(nil)      "Expected Object, got nil."
+//   fromObject(part)     invalid argument #1 to 'fromObject' (Object expected, got Instance)
+//
+// The three members are SourceType, Uri and Object. All three are readable on
+// every Content; Uri and Object simply hold nil when they do not apply, which
+// is NOT the same as being absent -- an absent member raises, and reading
+// `Content.none.Uri` does not.
+int Environment::Impl::lContentStatic(lua_State* state)
+{
+    Impl* owner = upvalueOwner(state);
+    const std::string which = lua_tostring(state, lua_upvalueindex(2));
+    ActiveStateScope scope(owner, state);
+    const int count = lua_gettop(state);
+
+    const auto pushContent = [&](bool uriSource, std::string uri) {
+        owner->pushRecord(state, "Content", {
+            {"SourceType", EnumValue{"ContentSourceType",
+                                     uriSource ? "Uri" : "None",
+                                     uriSource ? 1 : 0}},
+            {"Uri", uriSource ? Value{std::move(uri)} : Value{std::monostate{}}},
+            // Object is always nil offline: fromObject is the only route to a
+            // non-nil one and this host has no class a client would accept.
+            {"Object", Value{std::monostate{}}},
+        });
+    };
+
+    if (which == "fromUri")
+    {
+        if (count != 1)
+            raiseBareLuaError(state, "Invalid number of arguments.");
+        // A number is accepted and rendered as a string; only nil and the other
+        // non-stringables are refused, which luaL_checklstring already does.
+        std::size_t length = 0;
+        const char* text = luaL_checklstring(state, 1, &length);
+        std::string uri(text, length);
+        // An EMPTY uri is not an empty Uri source -- a client answers None.
+        // The test is taken into a named value FIRST: passing `!uri.empty()`
+        // and `std::move(uri)` as sibling arguments leaves their evaluation
+        // order unspecified, and the move can empty the string before the test
+        // reads it -- which made every fromUri answer None.
+        const bool hasUri = !uri.empty();
+        pushContent(hasUri, std::move(uri));
+        return 1;
+    }
+
+    if (which == "fromAssetId")
+    {
+        if (count != 1)
+            raiseBareLuaError(state, "Invalid number of arguments.");
+        // luaL_checknumber gives exactly the measured sentence for a
+        // non-numeric string, and coerces a numeric one, which is what a client
+        // does. The id is rendered as an integer: every measured value came
+        // back without a decimal point. A fractional id is unmeasured.
+        const double id = luaL_checknumber(state, 1);
+        pushContent(true, "rbxassetid://" + std::to_string(static_cast<std::int64_t>(id)));
+        return 1;
+    }
+
+    if (which == "fromObject")
+    {
+        // Offline there is no object a client would accept -- fromObject takes
+        // an EditableImage or EditableMesh, and a Part is refused on a real
+        // client too. Both refusals are reproduced rather than collapsed into
+        // one, because they are different sentences.
+        if (count < 1 || lua_isnil(state, 1))
+            raiseBareLuaError(state, "Expected Object, got nil.");
+        const char* given = lua_isuserdata(state, 1) ? "Instance" : luaL_typename(state, 1);
+        luaL_error(state, "invalid argument #1 to 'fromObject' (Object expected, got %s)",
+                   given);
+        return 0; // unreachable
+    }
+
+    // Unreachable: only the three names above are registered.
+    return raiseLuaError(state, "unknown Content constructor '%s'", which.c_str());
+}
+
+// SecurityCapabilities.fromCurrent(): the capability set of the calling
+// context. Measured at real LocalScript security level and at plugin level on
+// the same client -- BOTH returned the identical 592-byte, 42-name string, so
+// this is not a privileged answer being handed to an unprivileged caller.
+//
+// The set is reproduced verbatim rather than derived. Deriving it would mean
+// deciding which capabilities an offline host "has", which is a policy this
+// host has no standing to invent -- and a sandboxed script claiming a set no
+// client ever prints is exactly the kind of tell the rest of this file exists
+// to avoid.
+int Environment::Impl::lSecurityCapabilitiesFromCurrent(lua_State* state)
+{
+    Impl* owner = upvalueOwner(state);
+    ActiveStateScope scope(owner, state);
+    std::vector<Value> capabilities;
+    capabilities.reserve(kSecurityCapabilityOrder.size());
+    for (const std::string_view name : kSecurityCapabilityOrder)
+        capabilities.emplace_back(std::string(name));
+    owner->pushRecord(state, "SecurityCapabilities", {}, std::move(capabilities));
+    return 1;
+}
+
 int Environment::Impl::lBrickColorNew(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
@@ -9748,7 +13408,8 @@ int Environment::Impl::lRandomIndex(lua_State* state)
     RandomBox* box = testBox<RandomBox>(state, 1, kRandomMeta);
     if (!box)
         return 0;
-    const char* key = luaL_checkstring(state, 2);
+    const std::string keyStorage = checkMemberKey(state, 2, true);
+    const char* key = keyStorage.c_str();
     static const struct { const char* name; lua_CFunction fn; } methods[] = {
         {"NextInteger", &lRandomNextInteger},
         {"NextNumber", &lRandomNextNumber},
@@ -9785,7 +13446,8 @@ int Environment::Impl::lSecretIndex(lua_State* state)
     SecretBox* box = testBox<SecretBox>(state, 1, kSecretMeta);
     if (!box)
         return 0;
-    const char* key = luaL_checkstring(state, 2);
+    const std::string keyStorage = checkMemberKey(state, 2, true);
+    const char* key = keyStorage.c_str();
     if (std::strcmp(key, "AddPrefix") == 0 || std::strcmp(key, "AddSuffix") == 0)
     {
         lua_pushlightuserdata(state, box->owner);
@@ -9970,7 +13632,8 @@ int Environment::Impl::lVectorIndex(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
     const Vector3 self = checkVector3(state, 1);
-    const char* key = luaL_checkstring(state, 2);
+    const std::string keyStorage = checkMemberKey(state, 2, false);
+    const char* key = keyStorage.c_str();
     const std::string name = key ? key : "";
 
     if (name == "Magnitude")
@@ -10007,8 +13670,9 @@ int Environment::Impl::lVectorIndex(lua_State* state)
 
 int Environment::Impl::lVectorNewIndex(lua_State* state)
 {
-    const char* key = lua_tostring(state, 2);
-    return raiseLuaError(state, "%s cannot be assigned to", key ? key : "?");
+    // Vector3 is in the BARE family, which refuses a number key outright.
+    const std::string keyStorage = checkMemberKey(state, 2, false);
+    return raiseLuaError(state, "%s cannot be assigned to", keyStorage.c_str());
 }
 
 int Environment::Impl::lVectorMethod(lua_State* state)
@@ -10254,8 +13918,9 @@ int Environment::Impl::lRandomNextInteger(lua_State* state)
         // input. Measured, RBX_120: 57 of 61 functions matched and these were
         // the whole difference.
         raiseEnumLookupArgError(state, lua_gettop(state) == 0, 1, "NextInteger", "Random");
-    const lua_Integer low = luaL_checkinteger(state, 2);
-    const lua_Integer high = luaL_checkinteger(state, 3);
+    // Bare wording, no "to 'NextInteger'" -- see checkIntegerArgumentBare.
+    const lua_Integer low = checkIntegerArgumentBare(state, 2);
+    const lua_Integer high = checkIntegerArgumentBare(state, 3);
     // MEASURED, on ONE point: Random.new(1):NextInteger(10, 1) answers 10 on a
     // client -- the low bound -- rather than raising. Raising here inverted a
     // pcall around it. Fitted on that single measurement: a second inverted
@@ -10286,12 +13951,32 @@ int Environment::Impl::lRandomNextNumber(lua_State* state)
         // input. Measured, RBX_120: 57 of 61 functions matched and these were
         // the whole difference.
         raiseEnumLookupArgError(state, lua_gettop(state) == 0, 1, "NextNumber", "Random");
+    // *** IT TAKES 0 OR 2 ARGUMENTS, AND SAYS SO ITSELF. *** Measured
+    // 2026-08-30 (probe VELOIX2) against a real client:
+    //
+    //     Random.new():NextNumber(1)
+    //     -> Random:NextNumber requires 0 or 2 arguments
+    //
+    // This host reached luaL_checknumber on argument 3 as soon as argument 2
+    // was present and answered "missing argument #3 to 'NextNumber' (number
+    // expected)" -- Luau's wording, naming an argument the caller never wrote,
+    // where a client names the method and states the rule. A sample compares
+    // this text verbatim.
+    // *** ONLY *ONE* ARGUMENT IS REFUSED -- THREE IS FINE. *** The message says
+    // "requires 0 or 2 arguments", and I first read that as refusing 3 as well.
+    // It does not: measured 2026-08-30 (probe APIGAP1), NextNumber(1, 2, 3)
+    // ANSWERS, with the same value as NextNumber(1, 2) -- the extra argument is
+    // ignored. The sentence describes the two useful shapes, not a whitelist,
+    // and refusing 3 would have been a divergence invented out of its wording.
+    const int given = lua_gettop(state) - 1;
+    if (given == 1)
+        return raiseBareLuaError(state, "Random:NextNumber requires 0 or 2 arguments");
     double low = 0.0;
     double high = 1.0;
-    if (!lua_isnoneornil(state, 2) || !lua_isnoneornil(state, 3))
+    if (given >= 2)
     {
-        low = luaL_checknumber(state, 2);
-        high = luaL_checknumber(state, 3);
+        low = checkNumberArgumentBare(state, 2);
+        high = checkNumberArgumentBare(state, 3);
     }
     // Reversed bounds are legal: Roblox returns a value in the same span
     // rather than erroring, so this interpolates instead of building a
@@ -10489,6 +14174,73 @@ EnumValue checkEnumItem(lua_State* state, int index, const char* enumName)
     }
     return *value;
 }
+
+// *** THE SAME CHECK, WITH THE OTHER SENTENCE. *** A client has (at least)
+// three wordings for a bad enum argument, and which one appears is a property
+// of the DATATYPE, not of the enum. Measured 2026-08-30, one run:
+//
+//   FloatCurveKey.new(0,5,'Cubic')      Invalid value for enum 'KeyInterpolationMode'
+//   FloatCurveKey.new(0,5,3)            Invalid value for enum 'KeyInterpolationMode'
+//   RotationCurveKey.new(0,CF,'Cubic')  Invalid value for enum 'KeyInterpolationMode'
+//   Font.new('rbxasset://x','Bold')     Invalid value for enum 'FontWeight'
+//   SecurityCapabilities.new('Run...')  Invalid value for enum 'SecurityCapability'
+//   TweenInfo.new(1,'Quad')             TweenInfo.new second argument expects Enum.EasingStyle input
+//   PathWaypoint.new(Vector3.new(),'Walk')   ACCEPTED -- coerced, no error at all
+//   Axes.new('X')                            ACCEPTED
+//
+// So the bare form cannot be pushed into checkEnumItem for everyone: TweenInfo
+// has its own sentence and two datatypes do not refuse strings in the first
+// place. Only the types measured to use this wording call it. Note a NUMBER is
+// refused here too, which is why this does not fall back to enum coercion.
+EnumValue checkEnumItemBare(lua_State* state, int index, const char* enumName)
+{
+    ValueBox* box = testValueBox(state, index);
+    const EnumValue* value = box ? std::get_if<EnumValue>(&box->value) : nullptr;
+    if (!value || value->enumName != enumName)
+        raiseBareLuaError(state, std::string("Invalid value for enum '") + enumName + "'");
+    return *value;
+}
+
+// *** TWEENINFO'S OWN SENTENCE -- THE THIRD WORDING. *** It names the DATATYPE
+// and the ARGUMENT ORDINAL rather than the enum, and it is not the generic
+// luaL_typeerror form this used to raise. Measured against a real client
+// 2026-08-30 (probes ERRWORD1/2/3/4):
+//
+//   TweenInfo.new(1,'Quad')            second argument expects Enum.EasingStyle input
+//   TweenInfo.new(1,Quad,'Bogus')      third argument expects Enum.EasingDirection input
+//   TweenInfo.new(1, 0)                ACCEPTED -> Linear   (coerced BY VALUE)
+//   TweenInfo.new(1, 3)                ACCEPTED -> Quad
+//   TweenInfo.new(1, 2.9)              ACCEPTED -> Back     (truncates toward zero)
+//   TweenInfo.new(1, 11) / (1, -1)     refused with the same sentence
+//   TweenInfo.new(1)                   ACCEPTED -> Quad     (omitted = default)
+//   TweenInfo.new(1, nil)              REFUSED              (explicit nil is NOT default)
+//
+// That last row is why the caller tests `count`, not `lua_isnoneornil`: a
+// client distinguishes an omitted argument from an explicit nil, and this host
+// treated them alike.
+EnumValue checkTweenEnum(lua_State* state, int index, const char* enumName,
+    const char* ordinal)
+{
+    if (ValueBox* box = testValueBox(state, index))
+    {
+        const EnumValue* item = std::get_if<EnumValue>(&box->value);
+        if (item && item->enumName == enumName)
+            return *item;
+    }
+    else if (lua_isnumber(state, index))
+    {
+        // Truncation toward zero, not rounding: 2.9 answers Back (2), not Quad (3).
+        const std::int64_t wanted =
+            static_cast<std::int64_t>(lua_tonumber(state, index));
+        if (const auto* list = customluau::robloxenums::members(enumName))
+            for (const auto& member : *list)
+                if (member.value == wanted)
+                    return enumItem(enumName, member.name);
+    }
+    raiseBareLuaError(state, std::string("TweenInfo.new ") + ordinal
+        + " argument expects Enum." + enumName + " input");
+    return EnumValue{}; // unreachable
+}
 } // namespace
 
 void Environment::Impl::pushRecord(lua_State* state, std::string_view typeName,
@@ -10591,45 +14343,289 @@ int Environment::Impl::lRecordNew(lua_State* state)
     const int count = lua_gettop(state);
     ActiveStateScope scope(owner, state);
 
-    // *** FOUR CONSTRUCTORS WITH BESPOKE SENTENCES, none of them the luaL
-    // wording. *** Measured, RBX_121, called with no arguments. Note the
-    // trailing full stops on the two sequences and the trailing COLON on
-    // PhysicalProperties -- a client really does end the message there, with the
-    // list of four ways omitted.
-    if (count == 0)
+    // *** THREE CONSTRUCTORS WITH BESPOKE SENTENCES, none of them the luaL
+    // wording. *** Measured, RBX_121, called with no arguments.
+    //
+    // PhysicalProperties USED TO BE HANDLED HERE and was wrong. The comment
+    // claimed a client "really does end the message there, with the list of
+    // four ways omitted" -- reading the trailing COLON as deliberate. It is not:
+    // the colon is there because four indented lines follow it, and the probe
+    // that captured it kept only the text up to the first newline. Re-measured
+    // 2026-08-30 (PPARITY2) with a probe that flattens newlines first: the
+    // no-argument message is the SAME full four-line message as 2, 4 and 7
+    // arguments, and is raised by the arity check in the PhysicalProperties
+    // branch below. A trailing colon on a captured message is a truncation
+    // smell, not a finding.
+    // NumberSequence and ColorSequence keep their bespoke sentence when the
+    // first argument is an explicit nil too -- measured at one and two
+    // arguments (FINGER2B, 2026-09-01). Gating on count alone sent new(nil)
+    // down the generic path, which answered with the wrong wording AND, for
+    // ColorSequence, the wrong expected type. Font is deliberately NOT included:
+    // it agrees with a client at every arity already.
+    const bool firstAbsentOrNil = count == 0 || lua_isnil(state, 1);
+    if (firstAbsentOrNil)
     {
         if (typeName == "NumberSequence")
             raiseBareLuaError(state,
                 "NumberSequence.new(): table of NumberSequenceKeypoints expected.");
         if (typeName == "ColorSequence")
             raiseBareLuaError(state, "ColorSequence.new(): table expected.");
-        if (typeName == "PhysicalProperties")
-            raiseBareLuaError(state,
-                "Invalid number of arguments: 0. Four ways to call PhysicalProperties.new:");
-        // Font took no arguments and returned a Font; a client refuses.
-        if (typeName == "Font")
+        // Font took no arguments and returned a Font; a client refuses. Note
+        // the CONSTRUCTOR names itself here ("to 'new'"), as Random.new does.
+        if (typeName == "Font" && count == 0)
             raiseEnumLookupArgError(state, true, 1, "new", "string");
     }
 
-    if (typeName == "FloatCurveKey")
+    // *** Font WAS A STUB: it constructed and exposed NOTHING. *** Family,
+    // Weight, Style and Bold all raised "'Family' is not a valid member of
+    // Font", and fromEnum/fromName/fromId did not exist. Captured 2026-08-30
+    // (probes FONT1 and FONT2) against a real client.
+    //
+    //     Font.new(family, weight?, style?)   weight defaults Regular (400),
+    //                                         style defaults Normal (0)
+    //     Font.new(5)                         ACCEPTED -- the family coerces to
+    //                                         the string "5" rather than raising
+    if (typeName == "Font")
     {
-        // new(time, value, interpolation). All three are required -- a client
-        // does not default them -- and the third must be a genuine
-        // KeyInterpolationMode item, so the string "Linear" is rejected.
-        if (count < 3)
-            return raiseLuaError(
-                state, "Trying to create a FloatCurveKey with wrong number of arguments");
-        const double time = luaL_checknumber(state, 1);
-        const double value = luaL_checknumber(state, 2);
-        const EnumValue interpolation = checkEnumItem(state, 3, "KeyInterpolationMode");
-        owner->pushRecord(state, "FloatCurveKey", {
-            {"Time", time},
-            {"Value", value},
-            {"Interpolation", interpolation},
-            // Only consulted by Cubic, but readable in every mode, as on a client.
-            {"LeftTangent", 0.0},
-            {"RightTangent", 0.0},
+        const std::string family = luaL_checkstring(state, 1);
+        const EnumValue weight =
+            fontEnumArgument(state, 2, "FontWeight", "Regular", 400);
+        const EnumValue style =
+            fontEnumArgument(state, 3, "FontStyle", "Normal", 0);
+        owner->pushRecord(state, "Font", {
+            {"Family", family}, {"Weight", weight}, {"Style", style},
         });
+        return 1;
+    }
+
+    if (typeName == "DockWidgetPluginGuiInfo")
+    {
+        // new(initialDockState, initialEnabled, overrideEnabledRestore,
+        //     floatXSize, floatYSize, minWidth, minHeight) -- every argument
+        // optional, and a client accepts a PARTIAL call (one argument works).
+        //
+        // Measured 2026-08-30 (DTYPE2/DTYPE3). The members are deliberately NOT
+        // exposed: a client refuses `info.InitialDockState`, so tostring is the
+        // ONLY observable this type has, which makes it load-bearing rather
+        // than cosmetic.
+        //
+        //   defaults      InitialDockState:Right, everything else 0
+        //   booleans      print as 0 / 1, not false / true
+        //   sizes         TRUNCATE TOWARD ZERO -- (-1.5, -2.6, 2.4, 2.6)
+        //                 becomes (-1, -2, 2, 2), and 1e10 saturates to
+        //                 -2147483648, i.e. an int32 wrap rather than a clamp
+        //   a string dock state
+        //                 "DockWidgetPluginGuiInfo.new first argument expects
+        //                  InitialDockState input"
+        //   a numeric bool
+        //                 "DockWidgetPluginGuiInfo.new second arg should be a
+        //                  boolean for InitialEnabled."   (trailing full stop)
+        EnumValue dockState{"InitialDockState", "Right", 3};
+        // The `!lua_isnil` here silently ACCEPTED new(nil) and returned the
+        // Right default; a client raises the InitialDockState sentence for an
+        // explicit nil at one, two and three arguments. Absent still defaults.
+        // Measured 2026-09-01 (FINGER2B, NILVAL1).
+        if (count >= 1)
+        {
+            ValueBox* given = testValueBox(state, 1);
+            const EnumValue* item = given ? std::get_if<EnumValue>(&given->value) : nullptr;
+            if (!item || item->enumName != "InitialDockState")
+                raiseBareLuaError(state,
+                    "DockWidgetPluginGuiInfo.new first argument expects InitialDockState input");
+            dockState = *item;
+        }
+        const auto flag = [&](int index, const char* member) {
+            if (count < index || lua_isnil(state, index))
+                return false;
+            if (!lua_isboolean(state, index))
+                raiseBareLuaError(state,
+                    std::string("DockWidgetPluginGuiInfo.new second arg should be a boolean for ")
+                    + member + ".");
+            return lua_toboolean(state, index) != 0;
+        };
+        const bool enabled = flag(2, "InitialEnabled");
+        const bool override = flag(3, "InitialEnabledShouldOverrideRestore");
+        // Truncation toward zero, and OUT OF RANGE GOES TO INT32_MIN -- not a
+        // modular wrap. Measured: 1e10 prints -2147483648. A wrap would give
+        // 1410065408 (1e10 mod 2^32), so the two are easy to tell apart and the
+        // client is doing the x86 float-to-int conversion, which yields the
+        // "integer indefinite" 0x80000000 for anything it cannot represent.
+        // NaN takes the same path on that instruction; that case is unmeasured.
+        //
+        // Stored as an integer rather than a double so tostring renders
+        // -2147483648 in full: the shared %.9g formatter would print
+        // -2.14748365e+09, which no client shows. The fields are unreadable
+        // from Lua on this type, so the storage choice only affects tostring.
+        const auto size = [&](int index) -> std::int64_t {
+            if (count < index || lua_isnil(state, index))
+                return 0;
+            const double raw = luaL_checknumber(state, index);
+            const double truncated = std::trunc(raw);
+            if (!(truncated >= -2147483648.0 && truncated <= 2147483647.0))
+                return -2147483648ll;
+            return static_cast<std::int64_t>(truncated);
+        };
+        owner->pushRecord(state, "DockWidgetPluginGuiInfo", {
+            {"InitialDockState", dockState},
+            {"InitialEnabled", enabled},
+            {"InitialEnabledShouldOverrideRestore", override},
+            {"FloatingXSize", size(4)},
+            {"FloatingYSize", size(5)},
+            {"MinWidth", size(6)},
+            {"MinHeight", size(7)},
+        });
+        return 1;
+    }
+
+    if (typeName == "CatalogSearchParams")
+    {
+        // The fourteen members and their defaults, measured 2026-08-30
+        // (studio-harness DTYPE1..DTYPE3, CSP2). Every one is writable; this
+        // host exposed NONE of them and refused every write as
+        // "SearchKeyword cannot be assigned to".
+        //
+        // MaxPrice's default is INT32_MAX, not a sentinel this host invented,
+        // and Limit defaults to 30 rather than 0. BundleTypes and AssetTypes are
+        // arrays and live in the record's side table, exactly as the params
+        // objects' instance lists do; they read back as real Lua tables.
+        owner->pushRecord(state, "CatalogSearchParams", {
+            {"SearchKeyword", std::string()},
+            {"MinPrice", 0.0},
+            {"MaxPrice", 2147483647.0},
+            {"SortType", EnumValue{"CatalogSortType", "Relevance", 0}},
+            {"SortAggregation", EnumValue{"CatalogSortAggregation", "AllTime", 0}},
+            {"CategoryFilter", EnumValue{"CatalogCategoryFilter", "None", 0}},
+            {"SalesTypeFilter", EnumValue{"SalesTypeFilter", "All", 1}},
+            {"IncludeOffSale", false},
+            {"CreatorName", std::string()},
+            {"CreatorType", EnumValue{"CreatorTypeFilter", "All", 0}},
+            {"CreatorId", 0.0},
+            {"Limit", 30.0},
+        });
+        return 1;
+    }
+
+    if (typeName == "SecurityCapabilities")
+    {
+        // *** THE ORDER IS THE CLIENT'S OWN, NOT THE ARGUMENT ORDER AND NOT
+        // THIS HOST'S ENUM NUMBERING. *** Measured 2026-08-30 at real
+        // LocalScript level:
+        //     new(Network, RunClientScript) -> "RunClientScript | Network"
+        //     new(RunClientScript, Network) -> "RunClientScript | Network"
+        //     the two compare EQUAL, so it is a set, not a sequence
+        //     new(Network, Network)         -> "Network"   (duplicates collapse)
+        //
+        // kSecurityCapabilityOrder below is the exact sequence a client printed
+        // for fromCurrent(). It is NOT the order in RobloxEnumTable.hpp -- that
+        // table numbers AssetRequire 3 and Avatar 16, and this client's list
+        // contains neither, carrying Unassigned, LoadUnownedAsset and
+        // AvatarAppearance in their place. Sorting by enum VALUE would therefore
+        // produce a different string from the one measured, so the measured
+        // sequence is used directly. A name outside it keeps enum order after
+        // the known ones -- unmeasured, and flagged as such rather than guessed
+        // into the middle.
+        // new() takes any number of Enum.SecurityCapability items, INCLUDING
+        // none. Measured 2026-08-30:
+        //     new()                              tostring is "" (length 0)
+        //     new(RunClientScript)               "RunClientScript"
+        //     new(Network, RunClientScript)      " | "-joined
+        //     new("RunClientScript")             Invalid value for enum 'SecurityCapability'
+        //     new(0)                             the same -- a NUMBER is refused too,
+        //                                        so the usual enum coercion is not in play
+        //
+        // The names are kept as positional strings: a client exposes no members
+        // at all on this type, so there is nothing for `fields` to answer and a
+        // field would invent a member that a client refuses.
+        std::vector<std::string> names;
+        names.reserve(static_cast<std::size_t>(count));
+        for (int index = 1; index <= count; ++index)
+        {
+            std::string name = checkEnumItemBare(state, index, "SecurityCapability").itemName;
+            if (std::find(names.begin(), names.end(), name) == names.end())
+                names.push_back(std::move(name));
+        }
+        std::sort(names.begin(), names.end(),
+            [](const std::string& a, const std::string& b) {
+                const std::size_t ra = securityCapabilityRank(a);
+                const std::size_t rb = securityCapabilityRank(b);
+                return ra != rb ? ra < rb : a < b;
+            });
+        std::vector<Value> capabilities;
+        capabilities.reserve(names.size());
+        for (std::string& name : names)
+            capabilities.emplace_back(std::move(name));
+        owner->pushRecord(state, "SecurityCapabilities", {}, std::move(capabilities));
+        return 1;
+    }
+
+    if (typeName == "FloatCurveKey" || typeName == "RotationCurveKey")
+    {
+        // *** BOTH CURVE KEYS, MEASURED TOGETHER (DTYPE1/2/3, 2026-08-30). ***
+        // The previous model of FloatCurveKey was wrong in three separate ways
+        // and RotationCurveKey constructed a record with no members at all.
+        //
+        //   arity        two OR three; the interpolation DEFAULTS to Cubic.
+        //                Any other count -- 0, 1, 4, 5 -- raises the same bare
+        //                sentence, measured at each of those counts:
+        //                  "<Type>.new expects 2 or 3 input arguments"
+        //                The old "Trying to create a ... with wrong number of
+        //                arguments" wording is not a client's, and the old
+        //                `count < 3` rejected the legal two-argument form.
+        //   tangents     FloatCurveKey leaves LeftTangent/RightTangent NIL
+        //                until they are written; RotationCurveKey starts them
+        //                at 0. The old code gave BOTH a 0, under a comment
+        //                asserting "readable in every mode, as on a client" --
+        //                for FloatCurveKey a client answers nil, and the
+        //                difference shows in tostring as `nil` vs `0`.
+        //                They are stored as monostate so the member EXISTS and
+        //                reads nil, which is not the same as being absent: an
+        //                absent member raises, and these do not.
+        //   Value        RotationCurveKey keeps the ROTATION ONLY. Measured:
+        //                RotationCurveKey.new(1, CFrame.new(4,5,6)).Value is
+        //                "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1" -- the position
+        //                is dropped, the 3x3 basis kept. A non-CFrame value is
+        //                not refused; it silently yields the identity.
+        const bool rotation = typeName == "RotationCurveKey";
+        if (count < 2 || count > 3)
+            raiseBareLuaError(state, typeName + ".new expects 2 or 3 input arguments");
+        // *** AN EXPLICIT nil READS AS 0 HERE, IT DOES NOT RAISE. *** With two
+        // nils a client builds {Cubic, 0, 0, nil, nil}; luaL_checknumber
+        // refused it with the generic "(number expected, got nil)". Measured
+        // 2026-09-01 (FINGER2B, NILVAL1, NILVAL2): new(nil,7) keeps Value 7 and
+        // new(3,nil) keeps Time 3, so the two slots default independently.
+        const double time = lua_isnil(state, 1) ? 0.0 : luaL_checknumber(state, 1);
+        // Cubic is the default when the third argument is omitted; a string is
+        // still refused, so the ordinary enum coercion does not apply here.
+        const EnumValue interpolation = count >= 3
+            ? checkEnumItemBare(state, 3, "KeyInterpolationMode")
+            : EnumValue{"KeyInterpolationMode", "Cubic", 3};
+
+        // *** FLOAT32 AT CONSTRUCTION, like every sibling datatype. *** This one
+        // kept the double, so tostring printed 0.1 and 0.333333333 where a client
+        // prints 0.100000001 and 0.333333343 -- the float32 values at %.9g.
+        // Measured 2026-08-30 (FMT1). NumberSequenceKeypoint beside it already
+        // narrowed; this was the last record scalar that did not.
+        std::vector<RecordField> fields;
+        fields.push_back({"Time", asFloat32(time)});
+        if (rotation)
+        {
+            CFrame value;
+            Value given;
+            std::string ignored;
+            if (owner->readValue(state, 2, given, ignored))
+                if (const CFrame* frame = std::get_if<CFrame>(&given))
+                    value.rotation = frame->rotation; // position deliberately dropped
+            fields.push_back({"Value", value});
+        }
+        else
+        {
+            fields.push_back({"Value",
+                asFloat32(lua_isnil(state, 2) ? 0.0 : luaL_checknumber(state, 2))});
+        }
+        fields.push_back({"Interpolation", interpolation});
+        fields.push_back({"LeftTangent", rotation ? Value{0.0} : Value{std::monostate{}}});
+        fields.push_back({"RightTangent", rotation ? Value{0.0} : Value{std::monostate{}}});
+        owner->pushRecord(state, typeName, std::move(fields));
         return 1;
     }
 
@@ -10695,7 +14691,13 @@ int Environment::Impl::lRecordNew(lua_State* state)
     {
         // Roblox has a bespoke message for this one rather than the generic
         // "invalid argument #1" form.
-        if (!lua_isnoneornil(state, 1) && !lua_isnumber(state, 1))
+        // *** AN EXPLICIT nil IS NOT AN ABSENT ARGUMENT. *** lua_isnoneornil
+        // let TweenInfo.new(nil) through and it CONSTRUCTED a TweenInfo; a
+        // client raises this same sentence for a nil, and goes on blaming the
+        // FIRST argument at two and three arguments rather than moving on to
+        // complain about the second. Only a genuinely absent argument defaults.
+        // Measured 2026-09-01 (FINGER2B, NILVAL1).
+        if (count >= 1 && !lua_isnumber(state, 1))
             return raiseLuaError(state, "TweenInfo.new first argument expects a number for time.");
         // *** THE LAST DATATYPE SCALAR THAT WAS NOT NARROWED. *** Every other
         // record narrows at construction -- PhysicalProperties explicitly,
@@ -10713,10 +14715,12 @@ int Environment::Impl::lRecordNew(lua_State* state)
         const double time = asFloat32(luaL_optnumber(state, 1, 1.0));
         EnumValue style = enumItem("EasingStyle", "Quad");
         EnumValue direction = enumItem("EasingDirection", "Out");
-        if (!lua_isnoneornil(state, 2))
-            style = checkEnumItem(state, 2, "EasingStyle");
-        if (!lua_isnoneornil(state, 3))
-            direction = checkEnumItem(state, 3, "EasingDirection");
+        // `count`, not lua_isnoneornil: a client takes the default only when the
+        // argument is OMITTED. An explicit nil is refused. See checkTweenEnum.
+        if (count >= 2)
+            style = checkTweenEnum(state, 2, "EasingStyle", "second");
+        if (count >= 3)
+            direction = checkTweenEnum(state, 3, "EasingDirection", "third");
         const std::int64_t repeatCount = static_cast<std::int64_t>(luaL_optinteger(state, 4, 0));
         const bool reverses = lua_isnoneornil(state, 5) ? false : lua_toboolean(state, 5) != 0;
         const double delayTime = asFloat32(luaL_optnumber(state, 6, 0.0));
@@ -10747,7 +14751,20 @@ int Environment::Impl::lRecordNew(lua_State* state)
             ValueBox* box = testValueBox(state, 2);
             const Color3* value = box ? std::get_if<Color3>(&box->value) : nullptr;
             if (!value)
-                return raiseLuaTypeError(state, 2, "Color3");
+                // *** A FOURTH ERROR WORDING. *** Not the generic luaL_typeerror
+                // form the siblings use -- this datatype has its own sentence,
+                // with "arg" rather than "argument", the type spelled out, and a
+                // trailing full stop. Measured against a real client 2026-08-30
+                // (probe CTOR1):
+                //     ColorSequenceKeypoint.new(0, Vector3.new(1,2,3))
+                //       -> could not parse arg #2 to ColorSequenceKeypoint.new(),
+                //          Color3 expected.
+                // NumberSequenceKeypoint, which shares this constructor, uses the
+                // GENERIC form for its own argument 2 ("invalid argument #2 to
+                // 'new' (number expected, got Color3)") and is verified unchanged
+                // -- so the wording is per-datatype even inside one code path.
+                return raiseLuaError(state,
+                    "could not parse arg #2 to ColorSequenceKeypoint.new(), Color3 expected.");
             fields.push_back({"Value", *value});
         }
         else
@@ -10823,13 +14840,63 @@ int Environment::Impl::lRecordNew(lua_State* state)
 
     if (typeName == "PhysicalProperties")
     {
-        // The Enum.Material overload uses Roblox's defaults for plastic; the
-        // per-material table is not modelled here.
-        if (testValueBox(state, 1) != nullptr)
+        // *** THE VALID ARITIES ARE 1, 3, 5 AND 6 -- AND THEY ARE NOT
+        // CONTIGUOUS. *** Measured 2026-08-30 (probe PPARITY2) against a real
+        // client: 0, 2, 4 and 7+ each raise the same multi-line usage message.
+        // The message's exact SHAPE -- a trailing newline after the colon, then
+        // four lines each indented by five tabs, then a final newline -- comes
+        // from PHYSPROP1, which logged it raw; PPARITY2 flattens whitespace runs
+        // to " | " and so pins the wording and the arity set but not the indent.
+        //
+        // A single MATERIAL gives that material's properties; a single NUMBER
+        // does NOT make a part of that density -- it answers an all-zero
+        // "default" object whose tostring is the word "default". Both are
+        // one-argument calls, so the TYPE decides, not the count.
+        const int given = lua_gettop(state);
+        if (given != 1 && given != 3 && given != 5 && given != 6)
+            return raiseBareLuaError(state,
+                "Invalid number of arguments: " + std::to_string(given)
+                + ". Four ways to call PhysicalProperties.new:\n"
+                  "\t\t\t\t\t1. new(material: Material)  -- returns default properties for the given material\n"
+                  "\t\t\t\t\t2. new(density: number, friction: number, elasticity: number)\n"
+                  "\t\t\t\t\t3. new(density: number, friction: number, elasticity: number, frictionWeight: number, elasticityWeight: number)\n"
+                  "\t\t\t\t\t4. new(density: number, friction: number, elasticity: number, frictionWeight: number, elasticityWeight: number, acousticAbsorption: number)\n");
+
+        // A lone NUMBER: the all-zero default object. Reachable only this way --
+        // the numeric constructor below floors density at 0.0001, so no valid
+        // 3/5/6-argument call can produce six zeroes, which is what makes the
+        // all-zero state a sound marker for tostring to print "default".
+        // A lone explicit nil lands here too: a client answers the same
+        // all-zero "default" object it gives a lone number, where this host
+        // fell through to the numeric path and raised. Measured 2026-09-01
+        // (FINGER2B, NILVAL1).
+        if (given == 1 && (lua_isnumber(state, 1) || lua_isnil(state, 1)))
         {
             owner->pushRecord(state, typeName, {
-                {"Density", 0.7}, {"Friction", 0.3}, {"Elasticity", 0.5},
-                {"FrictionWeight", 1.0}, {"ElasticityWeight", 1.0},
+                {"Density", 0.0}, {"Friction", 0.0}, {"Elasticity", 0.0},
+                {"FrictionWeight", 0.0}, {"ElasticityWeight", 0.0},
+                {"AcousticAbsorption", 0.0},
+            });
+            return 1;
+        }
+
+        // The Enum.Material overload answers that material's own properties --
+        // see physicalPropertiesFor, measured across every material. An enum
+        // this host does not know still falls back to plastic, which is what it
+        // did for everything before.
+        if (ValueBox* given = testValueBox(state, 1); given != nullptr)
+        {
+            const EnumValue* item = std::get_if<EnumValue>(&given->value);
+            const MaterialProperties* properties =
+                item ? physicalPropertiesFor(item->itemName) : nullptr;
+            owner->pushRecord(state, typeName, {
+                {"Density", asFloat32(properties ? properties->density : 0.7)},
+                {"Friction", asFloat32(properties ? properties->friction : 0.3)},
+                {"Elasticity", asFloat32(properties ? properties->elasticity : 0.5)},
+                {"FrictionWeight", asFloat32(properties ? properties->frictionWeight : 1.0)},
+                {"ElasticityWeight", asFloat32(properties ? properties->elasticityWeight : 1.0)},
+                {"AcousticAbsorption",
+                 asFloat32(properties ? properties->acousticAbsorption : 0.3)},
             });
             return 1;
         }
@@ -10837,12 +14904,40 @@ int Environment::Impl::lRecordNew(lua_State* state)
         // the same struct on a client. Narrowing only the measured one would
         // leave the record internally mixed, which is the mistake that made
         // CFrame .X disagree with GetComponents().
+        // *** THE VALUES ARE CLAMPED, AND THIS HOST DID NOT CLAMP AT ALL. ***
+        // Measured 2026-08-30 (probe ACOUSTIC2) against a real client:
+        //
+        //   new(1, 2, 3, 4, 5, 6)      1, 2, 1, 4, 5, 1     elasticity and
+        //                                                   acoustic cut to 1
+        //   new(1, 2, -1, 4, 5, -1)    1, 2, 0, 4, 5, 0     ...and to 0
+        //   new(-1, -2, -3)            9.99999975e-05, 0, 0, 1, 1, 1
+        //
+        // So density has a FLOOR of 0.0001 rather than 0, friction a floor of
+        // 0, and elasticity and acoustic absorption are held to [0, 1]. The two
+        // WEIGHTS are not clamped -- 4 and 5 pass through untouched -- which is
+        // why they are not run through the same helper.
+        const auto clamp = [](double value, double low, double high) {
+            return value < low ? low : (value > high ? high : value);
+        };
+        // *** A PROVIDED nil IS 0; ONLY AN ABSENT SLOT TAKES THE DEFAULT. ***
+        // luaL_optnumber cannot tell the two apart -- it returns the default
+        // for both -- so new(nil,nil,nil) came out with friction 0.3 and
+        // elasticity 0.5 where a client gives 0 and 0. Measured 2026-09-01
+        // (NILVAL2): new(nil,nil,nil) is "9.99999975e-05, 0, 0, 1, 1, 1", so
+        // the three PROVIDED slots read 0 (density then floored to 0.0001)
+        // while the three ABSENT ones keep 1, 1 and 1.
+        const auto argnum = [&](int index, double fallback) {
+            if (index > given)
+                return fallback;
+            return lua_isnil(state, index) ? 0.0 : luaL_checknumber(state, index);
+        };
         owner->pushRecord(state, typeName, {
-            {"Density", asFloat32(luaL_checknumber(state, 1))},
-            {"Friction", asFloat32(luaL_optnumber(state, 2, 0.3))},
-            {"Elasticity", asFloat32(luaL_optnumber(state, 3, 0.5))},
-            {"FrictionWeight", asFloat32(luaL_optnumber(state, 4, 1.0))},
-            {"ElasticityWeight", asFloat32(luaL_optnumber(state, 5, 1.0))},
+            {"Density", asFloat32(clamp(argnum(1, 0.0), 0.0001, 1e30))},
+            {"Friction", asFloat32(clamp(argnum(2, 0.3), 0.0, 1e30))},
+            {"Elasticity", asFloat32(clamp(argnum(3, 0.5), 0.0, 1.0))},
+            {"FrictionWeight", asFloat32(argnum(4, 1.0))},
+            {"ElasticityWeight", asFloat32(argnum(5, 1.0))},
+            {"AcousticAbsorption", asFloat32(clamp(argnum(6, 1.0), 0.0, 1.0))},
         });
         return 1;
     }
@@ -10853,8 +14948,24 @@ int Environment::Impl::lRecordNew(lua_State* state)
         if (count >= 1)
             position = checkVector3(state, 1);
         EnumValue action = enumItem("PathWaypointAction", "Walk");
-        if (!lua_isnoneornil(state, 2))
-            action = checkEnumItem(state, 2, "PathWaypointAction");
+        // *** A CLIENT IGNORES A NON-ENUMITEM HERE; IT DOES NOT REFUSE IT. ***
+        // Measured 2026-08-30 (ERRWORD2/4): a string -- whether or not it names
+        // a real member -- a number and a boolean all leave the default Walk in
+        // place and raise NOTHING.
+        //
+        //   PathWaypoint.new(v, "Jump")   -> Action = Walk   (NOT Jump: no coercion)
+        //   PathWaypoint.new(v, "Bogus")  -> Action = Walk
+        //   PathWaypoint.new(v, 1)        -> Action = Walk
+        //   PathWaypoint.new(v, true)     -> no error
+        //
+        // The "Jump" row is the one that matters: this is silent DISCARD, not
+        // coercion by name, and reading ERRWORD1 alone would have suggested
+        // coercion because the string tested there happened to equal the
+        // default. Axes/Faces already behave this way (`if (!item) continue`).
+        if (ValueBox* given = testValueBox(state, 2))
+            if (const EnumValue* item = std::get_if<EnumValue>(&given->value);
+                item && item->enumName == "PathWaypointAction")
+                action = *item;
         std::string label;
         if (!lua_isnoneornil(state, 3))
             label = luaL_checkstring(state, 3);
@@ -10903,7 +15014,28 @@ int Environment::Impl::lRecordNew(lua_State* state)
     if (typeName == "BrickColor")
     {
         const BrickColorEntry* entry = nullptr;
-        if (lua_type(state, 1) == LUA_TSTRING)
+        // *** ONE nil AND TWO nils DO DIFFERENT THINGS. *** Measured 2026-09-01
+        // (FINGER2B, NILVAL1, NILVAL2) against a real client:
+        //   new(nil)           "invalid argument #1 to 'new' (Color3 expected,
+        //                       got nil)" -- it lands on the Color3 overload,
+        //                       NOT the numeric one this host was naming
+        //   new(nil,nil)       Really black (1003), i.e. the no-argument default
+        //   new(nil,nil,nil)   Really black as well
+        // Only an ALL-nil call is handled here. A mixed call such as
+        // new(nil, 5) answers "Lime green" on a client and still does not here;
+        // one data point is not enough to model that overload and guessing it
+        // would be worse than leaving it visible.
+        bool allNil = count >= 1;
+        for (int index = 1; index <= count; ++index)
+            if (!lua_isnil(state, index))
+                allNil = false;
+        if (allNil)
+        {
+            if (count == 1)
+                raiseEnumLookupArgError(state, false, 1, "new", "Color3");
+            entry = &brickColorByNumber(1003);
+        }
+        else if (lua_type(state, 1) == LUA_TSTRING)
             entry = &brickColorByName(lua_tostring(state, 1));
         else if (count >= 3)
             entry = &brickColorNearest(luaL_checknumber(state, 1),
@@ -10981,19 +15113,47 @@ int Environment::Impl::lRecordNew(lua_State* state)
 
     if (typeName == "Region3int16")
     {
-        // Roblox takes Vector3int16 here; this host has no such datatype, so it
-        // accepts Vector3 and keeps the integer semantics by truncating.
-        Vector3 minimum;
-        Vector3 maximum;
-        if (count >= 1)
-            minimum = checkVector3(state, 1);
-        if (count >= 2)
-            maximum = checkVector3(state, 2);
-        const auto truncate = [](Vector3 value) {
-            return Vector3{std::trunc(value.x), std::trunc(value.y), std::trunc(value.z)};
+        // *** IT TAKES Vector3int16, NOT Vector3, AND THIS HOST HAD IT EXACTLY
+        // BACKWARDS. *** The comment here used to read "Roblox takes Vector3int16
+        // here; this host has no such datatype, so it accepts Vector3". That
+        // stopped being true when Vector3int16 was added as a record type, and
+        // this constructor was never revisited -- so every CORRECT use of the
+        // datatype raised, and every incorrect one was accepted.
+        //
+        // Measured against a real client 2026-08-30 (probe R3I16):
+        //
+        //   Region3int16.new(Vector3int16, Vector3int16)
+        //       -> Min / Max, and typeof(Min) is "Vector3int16"
+        //   Region3int16.new(Vector3, Vector3)
+        //       -> invalid argument #1 to 'new' (Vector3int16 expected, got Vector3)
+        //   Region3int16.new(Vector3int16, Vector3)
+        //       -> the same, reported against argument #2
+        //   Region3int16.new()
+        //       -> Min = Max = (0, 0, 0)
+        //
+        // The members are themselves Vector3int16, which is why they are stored
+        // as nested records rather than as Vector3 -- `typeof(r.Min)` is part of
+        // the observable surface and answered "Vector3" before.
+        const auto corner = [&](int index) -> std::shared_ptr<const RecordValue> {
+            auto built = std::make_shared<RecordValue>();
+            built->typeName = "Vector3int16";
+            if (count < index)
+            {
+                // An omitted corner is (0, 0, 0), as it is on a client.
+                built->fields.emplace_back("X", 0.0);
+                built->fields.emplace_back("Y", 0.0);
+                built->fields.emplace_back("Z", 0.0);
+                return built;
+            }
+            RecordBox* given = testRecordBox(state, index);
+            if (!given || given->typeName != "Vector3int16")
+                raiseLuaTypeError(state, index, "Vector3int16");
+            for (const RecordField& field : given->fields)
+                built->fields.emplace_back(field.name, field.value);
+            return built;
         };
         owner->pushRecord(state, typeName, {
-            {"Min", truncate(minimum)}, {"Max", truncate(maximum)},
+            {"Min", corner(1)}, {"Max", corner(2)},
         });
         return 1;
     }
@@ -11022,6 +15182,26 @@ int Environment::Impl::lRecordIndex(lua_State* state)
         luaL_typeerror(state, 1, "Roblox datatype");
     Impl* owner = static_cast<Impl*>(box->owner);
     ActiveStateScope scope(owner, state);
+
+    // *** THE KEY IS CHECKED FIRST, BEFORE ANY PER-TYPE BRANCH BELOW. *** Every
+    // branch here is guarded by `lua_type(state, 2) == LUA_TSTRING`, so a NUMBER
+    // key used to fall past all of them and reach the nil at the end:
+    // PhysicalProperties.new(1,1,1)[1] quietly answered nil where a client
+    // raises "'1' is not a valid member of PhysicalProperties", and Region3[1]
+    // answered nil where a client refuses the key outright. Measured RAWIDX1.
+    // luaL_checkstring converts the slot in place, so the branches below still
+    // see a string for the coercing family.
+    const std::string key = checkMemberKey(state, 2, memberKeyCoercesNumber(box->typeName));
+
+    // *** DockWidgetPluginGuiInfo STORES its seven values but EXPOSES none. ***
+    // Measured: `info.InitialDockState` raises on a client even though the
+    // constructor clearly kept the value, because tostring prints it back. So
+    // the fields exist for the formatter and are unreachable from Lua -- which
+    // is why they are refused here rather than simply not stored. The message
+    // is the quoted form for this type.
+    if (box->typeName == "DockWidgetPluginGuiInfo" && lua_type(state, 2) == LUA_TSTRING)
+        return raiseLuaError(state, "'%s' is not a valid member of DockWidgetPluginGuiInfo",
+                             lua_tostring(state, 2));
 
     // A table-valued field set on a params object lives beside the record.
     if (lua_type(state, 2) == LUA_TSTRING)
@@ -11086,6 +15266,16 @@ int Environment::Impl::lRecordIndex(lua_State* state)
             lua_createtable(state, 0, 0);
             return 1;
         }
+        // An untouched CatalogSearchParams answers an EMPTY TABLE for its two
+        // array members, not nil and not a missing member. Measured; without
+        // this they would fall through to the field lookup, find nothing, and
+        // raise on an object a client hands you a table for.
+        if (box->typeName == "CatalogSearchParams"
+            && (wanted == "BundleTypes" || wanted == "AssetTypes"))
+        {
+            lua_createtable(state, 0, 0);
+            return 1;
+        }
     }
 
     if (lua_type(state, 2) == LUA_TNUMBER)
@@ -11098,7 +15288,17 @@ int Environment::Impl::lRecordIndex(lua_State* state)
         return 1;
     }
 
-    const std::string key = luaL_checkstring(state, 2);
+    // Font.Bold is DERIVED from Weight rather than stored -- see
+    // fontWeightIsBold. It is answered before the field lookup because there is
+    // no Bold field to find.
+    if (box->typeName == "Font" && key == "Bold")
+    {
+        const Value* weight = recordField(*box, "Weight");
+        const auto* item = weight ? std::get_if<EnumValue>(weight) : nullptr;
+        lua_pushboolean(state, item && fontWeightIsBold(item->value) ? 1 : 0);
+        return 1;
+    }
+
     if (const Value* field = recordField(*box, key))
     {
         owner->pushValue(state, *field);
@@ -11145,6 +15345,27 @@ int Environment::Impl::lRecordIndex(lua_State* state)
         return 1;
     }
 
+    // *** THE MEMBER NAME IS QUOTED FOR SOME DATATYPES AND BARE FOR OTHERS. ***
+    // Not a style choice on this side -- measured 2026-08-30, same client, same
+    // run, reading a member that does not exist:
+    //
+    //     'RotationValue' is not a valid member of RotationCurveKey     quoted
+    //     'NOT_A_REAL_MEMBER' is not a valid member of CatalogSearchParams
+    //     'InitialDockState' is not a valid member of DockWidgetPluginGuiInfo
+    //     Value is not a valid member of Content                        bare
+    //     Capabilities is not a valid member of SecurityCapabilities    bare
+    //
+    // Two different reflection paths inside a client produce the two forms. The
+    // quoted set is listed rather than the bare one because every datatype that
+    // predates this measurement already matched the bare wording, so listing
+    // the exceptions keeps the untouched types untouched. Anything not measured
+    // keeps the historical form.
+    // The list moved to usesQuotedMemberError beside lValueIndex: the same split
+    // applies to the VALUE datatypes (UDim, NumberRange and Rect all quote), so
+    // one table now serves both reflection paths rather than two that can drift.
+    if (usesQuotedMemberError(box->typeName))
+        return raiseLuaError(state, "'%s' is not a valid member of %s",
+            key.c_str(), box->typeName.c_str());
     return raiseLuaError(state, "%s is not a valid member of %s", key.c_str(), box->typeName.c_str());
 }
 
@@ -11153,14 +15374,164 @@ int Environment::Impl::lRecordNewIndex(lua_State* state)
     RecordBox* box = testRecordBox(state, 1);
     if (!box)
         luaL_typeerror(state, 1, "Roblox datatype");
-    const char* key = lua_tostring(state, 2);
-    const std::string name = key ? key : "";
+    const std::string name = checkMemberKey(state, 2, memberKeyCoercesNumber(box->typeName));
 
     // Most datatypes are immutable values. OverlapParams and RaycastParams are
     // not: they are configuration objects a script fills in after constructing
     // them, so refusing the write stopped any real use of them at the first
     // assignment.
-    if (box->typeName == "OverlapParams" || box->typeName == "RaycastParams")
+    // *** CatalogSearchParams: fourteen writable members, each with its own
+    // coercion rule. *** Measured 2026-08-30 (CSP2). Not one rule but four,
+    // and they disagree with each other, so a single generic path would be
+    // wrong somewhere:
+    //
+    //   numbers   TRUNCATE -- MinPrice = 1.5 reads back 1. Negatives are fine.
+    //   strings   coerce a number -- SearchKeyword = 5 becomes "5".
+    //   booleans  coerce anything truthy -- IncludeOffSale = "yes" becomes true.
+    //   enums     do NOT coerce. CategoryFilter = 3 raises
+    //             "Invalid value for enum 'CatalogCategoryFilter'", bare.
+    //
+    // The two array members are validated then handed to the shared side-table
+    // path below, which is what makes them read back as real Lua tables.
+    // *** Font IS MUTABLE. *** Measured (FONT2): f.Family, f.Weight and f.Bold
+    // all take a write, and tostring reflects it immediately. Writing BOLD moves
+    // WEIGHT -- true sets Bold (700), false sets Regular (400) -- because Bold
+    // is derived and has nowhere of its own to live.
+    //
+    // Note the asymmetry with the read path, which is measured and not a slip:
+    // a missing member READS as "'NoSuch' is not a valid member of Font" with
+    // quotes, and WRITES as "NoSuch is not a valid member of Font" without.
+    if (box->typeName == "Font")
+    {
+        const auto assignFont = [&](const char* field, Value value) {
+            for (RecordField& existing : box->fields)
+                if (existing.name == field)
+                {
+                    existing.value = std::move(value);
+                    return;
+                }
+            box->fields.push_back(RecordField{field, std::move(value)});
+        };
+        if (name == "Family")
+        {
+            // Coerced, not refused: f.Family = 5 reads back "5".
+            assignFont("Family", std::string(luaL_checkstring(state, 3)));
+            return 0;
+        }
+        if (name == "Weight")
+        {
+            assignFont("Weight", fontEnumArgument(state, 3, "FontWeight", "Regular", 400));
+            return 0;
+        }
+        if (name == "Style")
+        {
+            assignFont("Style", fontEnumArgument(state, 3, "FontStyle", "Normal", 0));
+            return 0;
+        }
+        if (name == "Bold")
+        {
+            const bool bold = lua_toboolean(state, 3) != 0;
+            assignFont("Weight", bold ? EnumValue{"FontWeight", "Bold", 700}
+                                      : EnumValue{"FontWeight", "Regular", 400});
+            return 0;
+        }
+        return raiseLuaError(state, "%s is not a valid member of Font", name.c_str());
+    }
+
+    if (box->typeName == "CatalogSearchParams")
+    {
+        struct MemberRule { const char* name; char kind; const char* enumName; };
+        static constexpr std::array<MemberRule, 14> kMembers = {{
+            {"SearchKeyword", 's', nullptr},
+            {"MinPrice", 'n', nullptr},
+            {"MaxPrice", 'n', nullptr},
+            {"SortType", 'e', "CatalogSortType"},
+            {"SortAggregation", 'e', "CatalogSortAggregation"},
+            {"CategoryFilter", 'e', "CatalogCategoryFilter"},
+            {"SalesTypeFilter", 'e', "SalesTypeFilter"},
+            {"BundleTypes", 'a', "BundleType"},
+            {"AssetTypes", 'a', "AvatarAssetType"},
+            {"IncludeOffSale", 'b', nullptr},
+            {"CreatorName", 's', nullptr},
+            {"CreatorType", 'e', "CreatorTypeFilter"},
+            {"CreatorId", 'n', nullptr},
+            {"Limit", 'n', nullptr},
+        }};
+        const MemberRule* rule = nullptr;
+        for (const MemberRule& candidate : kMembers)
+            if (name == candidate.name)
+                rule = &candidate;
+        if (!rule)
+            return raiseLuaError(state, "'%s' is not a valid member of CatalogSearchParams",
+                                 name.c_str());
+
+        Impl* owner = static_cast<Impl*>(box->owner);
+        const auto assign = [&](Value value) {
+            for (RecordField& field : box->fields)
+            {
+                if (field.name == name)
+                {
+                    field.value = std::move(value);
+                    return;
+                }
+            }
+            box->fields.push_back(RecordField{name, std::move(value)});
+        };
+
+        switch (rule->kind)
+        {
+        case 'n':
+            // "invalid argument #3 (number expected, got string)" -- positioned,
+            // and with NO function name, which is how a client words it here.
+            if (!lua_isnumber(state, 3))
+                return raiseLuaError(state, "invalid argument #3 (number expected, got %s)",
+                                     luaL_typename(state, 3));
+            assign(std::trunc(lua_tonumber(state, 3)));
+            return 0;
+        case 's':
+            if (!lua_isstring(state, 3))
+                return raiseLuaError(state, "invalid argument #3 (string expected, got %s)",
+                                     luaL_typename(state, 3));
+            assign(std::string(lua_tostring(state, 3)));
+            return 0;
+        case 'b':
+            // Anything truthy, including a string; a client does not refuse it.
+            assign(lua_toboolean(state, 3) != 0);
+            return 0;
+        case 'e':
+            assign(checkEnumItemBare(state, 3, rule->enumName));
+            return 0;
+        case 'a':
+        default:
+            if (!lua_istable(state, 3))
+                return raiseLuaError(state, "invalid argument #3 (table expected, got %s)",
+                                     luaL_typename(state, 3));
+            // Every element must be an item of the right enum. A raw number is
+            // refused with its own bare sentence, distinct from the enum one.
+            for (int index = 1;; ++index)
+            {
+                lua_rawgeti(state, 3, index);
+                if (lua_isnil(state, -1))
+                {
+                    lua_pop(state, 1);
+                    break;
+                }
+                ValueBox* element = testValueBox(state, -1);
+                const EnumValue* item = element ? std::get_if<EnumValue>(&element->value) : nullptr;
+                const bool ok = item && item->enumName == rule->enumName;
+                lua_pop(state, 1);
+                if (!ok)
+                    raiseBareLuaError(state,
+                        std::string("Invalid value for property, should be an array of enum '")
+                        + rule->enumName + "'");
+            }
+            break; // fall through to the shared side-table store below
+        }
+        (void)owner;
+    }
+
+    if (box->typeName == "OverlapParams" || box->typeName == "RaycastParams"
+        || box->typeName == "CatalogSearchParams")
     {
         Impl* owner = static_cast<Impl*>(box->owner);
         // The filter lists are arrays of Instances, which no datatype value can
@@ -11230,8 +15601,62 @@ int Environment::Impl::lRecordNewIndex(lua_State* state)
         return 0;
     }
 
-    // Roblox datatypes are immutable values; the assignment names the member.
-    return raiseLuaError(state, "%s cannot be assigned to", key ? key : "?");
+    // *** THE CURVE KEYS ARE MUTABLE. *** Measured 2026-08-30: every one of
+    // Time, Value, Interpolation, LeftTangent and RightTangent accepts a write
+    // on both types, and the tangents are NOT type-checked -- a client accepts
+    // `key.LeftTangent = "x"` without complaint. That is why this path does not
+    // validate: refusing the string would be a divergence in the strict
+    // direction, which is just as visible as the loose one.
+    //
+    // Writing Value on a RotationCurveKey drops the position exactly as the
+    // constructor does: `key.Value = CFrame.new(9,9,9)` reads back as the
+    // identity, so the rule belongs on both paths, not just construction.
+    if (box->typeName == "FloatCurveKey" || box->typeName == "RotationCurveKey")
+    {
+        Impl* owner = static_cast<Impl*>(box->owner);
+        Value value;
+        std::string error;
+        if (!owner || !owner->readValue(state, 3, value, error))
+            return raiseLuaError(state, "%s", error.empty() ? "unsupported value" : error.c_str());
+        if (box->typeName == "RotationCurveKey" && name == "Value")
+        {
+            CFrame kept;
+            if (const CFrame* frame = std::get_if<CFrame>(&value))
+                kept.rotation = frame->rotation;
+            value = kept;
+        }
+        for (RecordField& field : box->fields)
+        {
+            if (field.name == name)
+            {
+                field.value = std::move(value);
+                return 0;
+            }
+        }
+        // Only the five known members exist; anything else is refused the way
+        // an unknown member is refused everywhere else on these types -- which,
+        // measured 2026-08-30, is "is not a valid member of" and NOT the
+        // "cannot be assigned to" wording only Vector3 uses.
+        return raiseLuaError(state, "%s is not a valid member of %s",
+            name.c_str(), box->typeName.c_str());
+    }
+
+    // Same split as the value datatypes, and here the member list is to hand so
+    // the two cases are exact. Measured 2026-08-30 (probes FMT1 / ASSIGN1):
+    //
+    //   TweenInfo.Time = 1       Time member of TweenInfo is read-only and
+    //                            cannot be assigned to
+    //   TweenInfo.Unknown = 1    Unknown is not a valid member of TweenInfo
+    //
+    // Both were "<name> cannot be assigned to" here, which is the wording only
+    // Vector3 uses on a client.
+    for (const RecordField& field : box->fields)
+        if (field.name == name)
+            return raiseLuaError(state,
+                "%s member of %s is read-only and cannot be assigned to",
+                name.c_str(), box->typeName.c_str());
+    return raiseLuaError(state, "%s is not a valid member of %s",
+        name.c_str(), box->typeName.c_str());
 }
 
 int Environment::Impl::lRecordMethod(lua_State* state)
@@ -11365,6 +15790,25 @@ int Environment::Impl::lRecordToString(lua_State* state)
     if (!box)
         luaL_typeerror(state, 1, "Roblox datatype");
 
+    // Font prints its three fields, with the enum items as BARE NAMES rather
+    // than "Enum.FontWeight.Regular" -- measured (FONT1):
+    //   Font { Family = rbxasset://fonts/families/GothamSSm.json,
+    //          Weight = Regular, Style = Normal }
+    if (box->typeName == "Font")
+    {
+        const auto text = [&](const char* field) -> std::string {
+            const Value* value = recordField(*box, field);
+            if (!value) return {};
+            if (const auto* item = std::get_if<EnumValue>(value)) return item->itemName;
+            if (const auto* str = std::get_if<std::string>(value)) return *str;
+            return robloxValueToString(*value);
+        };
+        const std::string rendered = "Font { Family = " + text("Family")
+            + ", Weight = " + text("Weight") + ", Style = " + text("Style") + " }";
+        lua_pushlstring(state, rendered.data(), rendered.size());
+        return 1;
+    }
+
     if (box->typeName == "Vector2int16" || box->typeName == "Vector3int16")
     {
         // Rendered like the other vectors -- "3, 4" -- not as the type name.
@@ -11381,21 +15825,95 @@ int Environment::Impl::lRecordToString(lua_State* state)
         return 1;
     }
 
+    // *** AN EMBEDDED Vector3 IS NOT FORMATTED LIKE A BARE ONE. *** A standalone
+    // Vector3 prints with Luau's NUMBER formatting, but the same vector inside
+    // another datatype's tostring prints at %.9g. Measured 2026-08-30 (FMT1):
+    //
+    //   tostring(Vector3.new(0.1,0,0))          0.10000000149011612, 0, 0
+    //   tostring(Ray.new(Vector3.new(0.1,0,0)…)) {0.100000001, 0, 0}, …
+    //
+    // This host reused robloxValueToString for the embedded case, so Ray,
+    // Region3 and PathWaypoint printed their vectors at full width.
+    const auto embeddedVector = [&](const char* field) {
+        const Vector3 v = recordVector3(*box, field);
+        return formatComponent(v.x) + ", " + formatComponent(v.y) + ", "
+             + formatComponent(v.z);
+    };
+
     if (box->typeName == "Ray")
     {
         // Roblox renders a Ray as its two braced vectors.
-        const std::string text = "{" + robloxValueToString(Value{recordVector3(*box, "Origin")}) + "}, {" +
-            robloxValueToString(Value{recordVector3(*box, "Direction")}) + "}";
+        const std::string text = "{" + embeddedVector("Origin") + "}, {"
+            + embeddedVector("Direction") + "}";
         lua_pushlstring(state, text.data(), text.size());
         return 1;
+    }
+
+    if (box->typeName == "Region3int16")
+    {
+        // "0, 0, 0; 1, 2, 3" -- the two corners, semicolon separated, the same
+        // shape Region3 uses. This had no branch at all, so it fell through to
+        // the type name. Measured 2026-08-30 (FMT1).
+        const auto corner = [&](const char* field) {
+            const Value* value = recordField(*box, field);
+            const auto* nested = value
+                ? std::get_if<std::shared_ptr<const RecordValue>>(value) : nullptr;
+            if (!nested || !*nested)
+                return std::string("0, 0, 0");
+            std::string text;
+            for (const char* axis : {"X", "Y", "Z"})
+            {
+                for (const auto& field2 : (*nested)->fields)
+                    if (field2.first == axis)
+                    {
+                        if (!text.empty())
+                            text += ", ";
+                        text += robloxValueToString(field2.second);
+                    }
+            }
+            return text;
+        };
+        const std::string text = corner("Min") + "; " + corner("Max");
+        lua_pushlstring(state, text.data(), text.size());
+        return 1;
+    }
+
+    if (box->typeName == "PathWaypoint")
+    {
+        // "{0.100000001, 0, 0}, Walk, " -- braced position, the action's bare
+        // item name, then the label, with the trailing separator present even
+        // when the label is empty. Measured 2026-08-30 (FMT1); this had no
+        // branch and printed the type name.
+        const Value* action = recordField(*box, "Action");
+        const EnumValue* item = action ? std::get_if<EnumValue>(action) : nullptr;
+        const Value* label = recordField(*box, "Label");
+        const std::string* labelText = label ? std::get_if<std::string>(label) : nullptr;
+        const std::string text = "{" + embeddedVector("Position") + "}, "
+            + (item ? item->itemName : std::string()) + ", "
+            + (labelText ? *labelText : std::string());
+        lua_pushlstring(state, text.data(), text.size());
+        return 1;
+    }
+
+    if (box->typeName == "DateTime")
+    {
+        // A client prints the UNIX TIMESTAMP, nothing else. Measured 2026-08-30
+        // (FMT1): DateTime.fromUnixTimestamp(0) is "0". No branch existed.
+        if (const Value* stamp = recordField(*box, "UnixTimestamp"))
+        {
+            const std::string text = robloxValueToString(*stamp);
+            lua_pushlstring(state, text.data(), text.size());
+            return 1;
+        }
     }
 
     if (box->typeName == "Region3")
     {
         // Roblox prints the centre CFrame and the size, semicolon-separated.
         const Value* frame = recordField(*box, "CFrame");
-        const std::string text = robloxValueToString(frame ? *frame : Value{CFrame{}}) + "; " +
-            robloxValueToString(Value{recordVector3(*box, "Size")});
+        // The Size is an EMBEDDED vector -- %.9g, not Luau number width.
+        const std::string text = robloxValueToString(frame ? *frame : Value{CFrame{}}) + "; "
+            + embeddedVector("Size");
         lua_pushlstring(state, text.data(), text.size());
         return 1;
     }
@@ -11411,16 +15929,224 @@ int Environment::Impl::lRecordToString(lua_State* state)
             }
     }
 
+    if (box->typeName == "DockWidgetPluginGuiInfo")
+    {
+        // Space separated `Member:value`, no braces and no type-name prefix --
+        // a different shape again from Content's and the curve keys'. Booleans
+        // render as 0/1. Measured default:
+        //   "InitialDockState:Right InitialEnabled:0
+        //    InitialEnabledShouldOverrideRestore:0 FloatingXSize:0
+        //    FloatingYSize:0 MinWidth:0 MinHeight:0"
+        // This is the ONLY observable the type has: a client refuses every
+        // member read, so anything examining one of these is reading this
+        // string.
+        const auto item = [&](const char* field) {
+            const Value* value = recordField(*box, field);
+            const EnumValue* found = value ? std::get_if<EnumValue>(value) : nullptr;
+            return found ? found->itemName : std::string();
+        };
+        const auto flag = [&](const char* field) {
+            const Value* value = recordField(*box, field);
+            const bool* found = value ? std::get_if<bool>(value) : nullptr;
+            return std::string((found && *found) ? "1" : "0");
+        };
+        // The sizes are stored as integers, so they render in full rather than
+        // through the %.9g float formatter -- which would turn -2147483648 into
+        // -2.14748365e+09.
+        const auto number = [&](const char* field) {
+            const Value* value = recordField(*box, field);
+            const std::int64_t* found = value ? std::get_if<std::int64_t>(value) : nullptr;
+            return std::to_string(found ? *found : 0);
+        };
+        const std::string text = "InitialDockState:" + item("InitialDockState")
+            + " InitialEnabled:" + flag("InitialEnabled")
+            + " InitialEnabledShouldOverrideRestore:" + flag("InitialEnabledShouldOverrideRestore")
+            + " FloatingXSize:" + number("FloatingXSize")
+            + " FloatingYSize:" + number("FloatingYSize")
+            + " MinWidth:" + number("MinWidth")
+            + " MinHeight:" + number("MinHeight");
+        lua_pushlstring(state, text.data(), text.size());
+        return 1;
+    }
+
+    if (box->typeName == "CatalogSearchParams")
+    {
+        // *** THREE MEMBERS ARE OMITTED WHEN THEY HOLD THEIR DEFAULT. ***
+        // Measured: a fresh object prints ELEVEN entries, and MinPrice, MaxPrice
+        // and CreatorId only appear once they differ from 0, 2147483647 and 0.
+        // Assigning a default explicitly does NOT make them appear, so the rule
+        // is the VALUE, not whether it was written. Limit is unconditional and
+        // prints even at 0.
+        //
+        // The array members print their enum VALUES, comma separated with no
+        // space -- "AssetTypes=2,8,11" -- and an empty list prints nothing after
+        // the "=". Order below is a client's, not field order.
+        const auto number = [&](const char* field) {
+            const Value* value = recordField(*box, field);
+            const double* found = value ? std::get_if<double>(value) : nullptr;
+            return found ? *found : 0.0;
+        };
+        const auto text = [&](const char* field) {
+            const Value* value = recordField(*box, field);
+            const std::string* found = value ? std::get_if<std::string>(value) : nullptr;
+            return found ? *found : std::string();
+        };
+        const auto item = [&](const char* field) {
+            const Value* value = recordField(*box, field);
+            const EnumValue* found = value ? std::get_if<EnumValue>(value) : nullptr;
+            return found ? found->itemName : std::string();
+        };
+        const auto flag = [&](const char* field) {
+            const Value* value = recordField(*box, field);
+            const bool* found = value ? std::get_if<bool>(value) : nullptr;
+            return std::string((found && *found) ? "true" : "false");
+        };
+        // The array members live in the side table, so they are read back off
+        // the Lua side rather than out of `fields`.
+        const auto list = [&](const char* field) {
+            std::string joined;
+            lua_getfield(state, LUA_REGISTRYINDEX, kRecordTableFieldsKey);
+            if (lua_istable(state, -1))
+            {
+                lua_pushlightuserdata(state, box);
+                lua_rawget(state, -2);
+                if (lua_istable(state, -1))
+                {
+                    lua_getfield(state, -1, field);
+                    if (lua_istable(state, -1))
+                    {
+                        for (int index = 1;; ++index)
+                        {
+                            lua_rawgeti(state, -1, index);
+                            if (lua_isnil(state, -1))
+                            {
+                                lua_pop(state, 1);
+                                break;
+                            }
+                            if (ValueBox* element = testValueBox(state, -1))
+                                if (const EnumValue* enumItem =
+                                        std::get_if<EnumValue>(&element->value))
+                                {
+                                    if (!joined.empty())
+                                        joined += ",";
+                                    joined += std::to_string(enumItem->value);
+                                }
+                            lua_pop(state, 1);
+                        }
+                    }
+                    lua_pop(state, 1);
+                }
+                lua_pop(state, 1);
+            }
+            lua_pop(state, 1);
+            return joined;
+        };
+
+        std::string out = "CatalogSearchParams{SearchKeyword=" + text("SearchKeyword");
+        if (number("MinPrice") != 0.0)
+            out += ", MinPrice=" + robloxValueToString(Value{number("MinPrice")});
+        if (number("MaxPrice") != 2147483647.0)
+            out += ", MaxPrice=" + robloxValueToString(Value{number("MaxPrice")});
+        out += ", CategoryFilter=" + item("CategoryFilter");
+        out += ", SortType=" + item("SortType");
+        out += ", SortAggregation=" + item("SortAggregation");
+        out += ", SalesTypeFilter=" + item("SalesTypeFilter");
+        out += ", CreatorName=" + text("CreatorName");
+        out += ", Limit=" + robloxValueToString(Value{number("Limit")});
+        if (number("CreatorId") != 0.0)
+            out += ", CreatorId=" + robloxValueToString(Value{number("CreatorId")});
+        out += ", CreatorType=" + item("CreatorType");
+        out += ", BundleTypes=" + list("BundleTypes");
+        out += ", AssetTypes=" + list("AssetTypes");
+        out += ", IncludeOffSale=" + flag("IncludeOffSale");
+        out += "}";
+        lua_pushlstring(state, out.data(), out.size());
+        return 1;
+    }
+
+    if (box->typeName == "Content")
+    {
+        // Braced and PREFIXED with the type name, unlike the curve keys.
+        // Measured: "Content{SourceType=None}" and
+        // "Content{SourceType=Uri, Uri=rbxassetid://123}". The Uri clause is
+        // present only when there is one -- a None content prints the source
+        // type alone rather than "Uri=nil".
+        const Value* source = recordField(*box, "SourceType");
+        const EnumValue* item = source ? std::get_if<EnumValue>(source) : nullptr;
+        std::string text = "Content{SourceType=" + (item ? item->itemName : std::string("None"));
+        if (const Value* uri = recordField(*box, "Uri"))
+            if (const std::string* value = std::get_if<std::string>(uri))
+                text += ", Uri=" + *value;
+        text += "}";
+        lua_pushlstring(state, text.data(), text.size());
+        return 1;
+    }
+
+    if (box->typeName == "SecurityCapabilities")
+    {
+        // The capability names, " | "-separated. An EMPTY set prints as the
+        // empty string -- measured, length 0, not "none" and not the type name.
+        // That empty string is what every Instance.Capabilities answers offline,
+        // so it is the common case rather than an edge one.
+        std::string text;
+        for (const Value& entry : box->positional)
+        {
+            const std::string* name = std::get_if<std::string>(&entry);
+            if (!name)
+                continue;
+            if (!text.empty())
+                text += " | ";
+            text += *name;
+        }
+        lua_pushlstring(state, text.data(), text.size());
+        return 1;
+    }
+
+    if (box->typeName == "FloatCurveKey" || box->typeName == "RotationCurveKey")
+    {
+        // Braced, comma separated, in CONSTRUCTOR order with the interpolation
+        // FIRST -- not field order, and not the order the members read back in.
+        // Measured 2026-08-30:
+        //   FloatCurveKey.new(0, 5)          "{Cubic, 0, 5, nil, nil}"
+        //   after .LeftTangent = 7           "{Cubic, 0, 5, 7, nil}"
+        //   RotationCurveKey.new(0,CFrame)   "{Cubic, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0}"
+        // The rotation key expands its CFrame into all twelve components, so
+        // the two types differ only in how the Value slot is rendered. An unset
+        // FloatCurveKey tangent really does print the word `nil`, which the
+        // shared formatter already produces for a monostate.
+        const auto render = [&](const char* name) {
+            const Value* value = recordField(*box, name);
+            return value ? robloxValueToString(*value) : std::string("nil");
+        };
+        const Value* interpolation = recordField(*box, "Interpolation");
+        const EnumValue* item = interpolation ? std::get_if<EnumValue>(interpolation) : nullptr;
+        const std::string text = "{" + (item ? item->itemName : std::string())
+            + ", " + render("Time")
+            + ", " + render("Value")
+            + ", " + render("LeftTangent")
+            + ", " + render("RightTangent") + "}";
+        lua_pushlstring(state, text.data(), text.size());
+        return 1;
+    }
+
     if (box->typeName == "TweenInfo")
     {
         // Field-by-field, space separated, booleans Capitalised and the two enums
         // as their bare item NAMES. Measured, RBX_121:
         //   "Time:1 DelayTime:0 RepeatCount:0 Reverses:False
         //    EasingDirection:Out EasingStyle:Quad"
+        // *** %g, SIX DIGITS -- NOT the %.9g the vector datatypes use. ***
+        // Measured 2026-08-30 (FMT1) against a real client. The values are
+        // stored as float32 either way; only the rendering differs:
+        //     client   0.1 0.333333 0
+        //     %.9g     0.100000001 0.333333343 0
+        // The sequence family and TweenInfo print this way; Ray, Region3, Rect,
+        // UDim and the rest print at %.9g, and a bare Vector3 wider still. Four
+        // formatters, all measured, none derivable from the others.
         const auto number = [&](const char* name) {
             const Value* value = recordField(*box, name);
             const double* found = value ? std::get_if<double>(value) : nullptr;
-            return robloxValueToString(Value{found ? *found : 0.0});
+            return formatShortComponent(found ? *found : 0.0);
         };
         const auto flag = [&](const char* name) {
             const Value* value = recordField(*box, name);
@@ -11481,10 +16207,11 @@ int Environment::Impl::lRecordToString(lua_State* state)
                     if (entry.name == name) return &entry.value;
                 return nullptr;
             };
+            // %g, six digits -- see the note on TweenInfo above.
             const auto number = [&](std::string_view name) {
                 const Value* value = find(name);
                 const double* found = value ? std::get_if<double>(value) : nullptr;
-                text += robloxValueToString(Value{found ? *found : 0.0});
+                text += formatShortComponent(found ? *found : 0.0);
                 text += " ";
             };
             number("Time");
@@ -11495,7 +16222,7 @@ int Environment::Impl::lRecordToString(lua_State* state)
                 const Color3 rgb = channels ? *channels : Color3{};
                 for (const double channel : {rgb.r, rgb.g, rgb.b})
                 {
-                    text += robloxValueToString(Value{channel});
+                    text += formatShortComponent(channel);
                     text += " ";
                 }
             }
@@ -11519,7 +16246,8 @@ int Environment::Impl::lRecordToString(lua_State* state)
         const auto number = [&](std::string_view name) {
             const Value* value = recordField(*box, name);
             const double* found = value ? std::get_if<double>(value) : nullptr;
-            text += robloxValueToString(Value{found ? *found : 0.0});
+            // %g, six digits -- the same rule as the sequence that contains it.
+            text += formatShortComponent(found ? *found : 0.0);
             text += " ";
         };
         number("Time");
@@ -11530,7 +16258,7 @@ int Environment::Impl::lRecordToString(lua_State* state)
             const Color3 rgb = channels ? *channels : Color3{};
             for (const double channel : {rgb.r, rgb.g, rgb.b})
             {
-                text += robloxValueToString(Value{channel});
+                text += formatShortComponent(channel);
                 text += " ";
             }
         }
@@ -11549,19 +16277,39 @@ int Environment::Impl::lRecordToString(lua_State* state)
         // models five: *** measured "1.10000002, 0.300000012, 0.5, 1, 1, 1" for
         // PhysicalProperties.new(1.1, 0.3, 0.5).
         //
-        // The sixth is 1 and this host has no member for it. It is emitted as the
-        // constant a client shows rather than invented as a named property --
-        // guessing the name would expose a member a client might not have, which
-        // is a tamper tell in the opposite direction. One capture of the field
-        // name would settle it.
-        // Six values where this record models five: measured
-        // "1.10000002, 0.300000012, 0.5, 1, 1, 1". The nine digits come from the
-        // shared formatter -- these fields hold float32s. The sixth value is 1 and
-        // this host has no member for it; it is emitted as the constant a client
-        // shows rather than invented as a named property, because guessing the
-        // name would expose a member a client might not have.
+        // *** THE SIXTH IS AcousticAbsorption, AND IT IS NO LONGER A CONSTANT. ***
+        // This note used to read "the sixth is 1 and this host has no member for
+        // it ... one capture of the field name would settle it". It was captured
+        // 2026-08-30 (probes ACOUSTIC1/ACOUSTIC2): the member exists, is readable,
+        // and FOLLOWS THE MATERIAL -- Plastic 0.3, Ice 0.2, Rubber 0.5, Air 0.01,
+        // ForceField 0 -- so emitting the constant 1 was wrong for all 45 material
+        // overloads, not merely incomplete. The nine digits come from the shared
+        // formatter; these fields hold float32s.
+        // SIX fields, the last of them AcousticAbsorption -- named, not the
+        // constant 1 this used to append. It follows the MATERIAL (Plastic 0.3,
+        // Ice 0.2, Rubber 0.5, Air 0.01), so the constant was wrong for every
+        // material overload. Measured 2026-08-30 (ACOUSTIC1/ACOUSTIC2).
         static constexpr const char* kFields[] = {
-            "Density", "Friction", "Elasticity", "FrictionWeight", "ElasticityWeight"};
+            "Density", "Friction", "Elasticity", "FrictionWeight",
+            "ElasticityWeight", "AcousticAbsorption"};
+        // The all-zero object -- what PhysicalProperties.new(<a number>) answers --
+        // prints the word "default", not six zeroes. Measured 2026-08-30
+        // (PHYSPROP1). No valid numeric call reaches all-zero because density
+        // floors at 0.0001, so this cannot swallow a legitimate value.
+        {
+            bool allZero = true;
+            for (const char* name : kFields)
+            {
+                const Value* value = recordField(*box, name);
+                const double* found = value ? std::get_if<double>(value) : nullptr;
+                if (!found || *found != 0.0) { allZero = false; break; }
+            }
+            if (allZero)
+            {
+                lua_pushliteral(state, "default");
+                return 1;
+            }
+        }
         std::string text;
         for (const char* name : kFields)
         {
@@ -11570,7 +16318,6 @@ int Environment::Impl::lRecordToString(lua_State* state)
             if (!text.empty()) text += ", ";
             text += robloxValueToString(Value{found ? *found : 0.0});
         }
-        text += ", 1";
         lua_pushlstring(state, text.data(), text.size());
         return 1;
     }
@@ -11583,12 +16330,18 @@ int Environment::Impl::lRecordToString(lua_State* state)
         // Left and Right -- correct, an axis spans two faces -- so printing every
         // true member would give "X, Left, Right" where a client says "X".
         //
-        // The separator for a MULTI-member set is NOT measured; only single-member
-        // cases were captured. ", " matches how a client renders every other
-        // comma-separated datatype, and is the assumption to check first if a
-        // multi-member row ever disagrees.
+        // *** THE ORDER IS Enum.NormalId ORDER, AND IT IS NOT THE ONE THAT WAS
+        // HERE. *** This listed Top, Bottom, Left, Right, Back, Front; a client
+        // prints Right, Top, Back, Left, Bottom, Front -- which is NormalId 0..5.
+        // Measured 2026-08-31 (probe FACES1), and the order is CANONICAL, not
+        // the construction order: Faces.new built forwards and backwards both
+        // print the same thing, and Faces.new(Front, Top) prints "Top, Front".
+        //
+        // The separator was recorded here as UNMEASURED, with ", " assumed. It
+        // is measured now and the assumption was right -- "Top, Front" and
+        // "X, Z" -- so the note is replaced rather than left standing.
         static constexpr const char* kFaceNames[] = {
-            "Top", "Bottom", "Left", "Right", "Back", "Front"};
+            "Right", "Top", "Back", "Left", "Bottom", "Front"};
         static constexpr const char* kAxisNames[] = {"X", "Y", "Z"};
         std::string text;
         const auto emit = [&](const char* name) {
@@ -11835,6 +16588,19 @@ int Environment::Impl::lEnumRootIndex(lua_State* state)
     lua_pushlstring(state, enumName.data(), enumName.size());
     lua_pushcclosure(state, &lEnumTypeIndex, "__index", 2);
     lua_setfield(state, -2, "__index");
+    // A write names the TYPE ("Enum"), not the path -- see the note on the
+    // Enums root above. Measured: Enum.Axis.X = 1 answers
+    // "X is not a valid member of Enum".
+    lua_pushliteral(state, "Enum");
+    lua_pushcclosure(state, [](lua_State* L) -> int {
+        // A non-string key is refused with the bare argument error, not printed
+        // as the literal "?". Measured RAWIDX1.
+        const std::string keyStorage = checkMemberKey(L, 2, true);
+        const char* typeName = lua_tostring(L, lua_upvalueindex(1));
+        return raiseLuaError(L, "%s is not a valid member of %s",
+            keyStorage.c_str(), typeName ? typeName : "?");
+    }, "__newindex", 1);
+    lua_setfield(state, -2, "__newindex");
     lua_pushliteral(state, "Enum");
     lua_setfield(state, -2, "__type");
     lua_pushlstring(state, enumName.data(), enumName.size());
@@ -11933,6 +16699,22 @@ int Environment::Impl::lEnumFromLookup(lua_State* state)
             return 1;
         }
     }
+
+    // FromName resolves the same hidden aliases direct access does -- a client
+    // answers Enum.KeyCode.None for FromName("Unknown") rather than nil. Only
+    // FromName: an alias is a second NAME for one item, not a second value, so
+    // FromValue has nothing extra to match.
+    if (!byValue)
+        if (const std::string* canonical =
+                robloxenums::alias(enumName, lua_tostring(state, 2)))
+            for (const robloxenums::EnumMember& member : *members)
+                if (member.name == *canonical)
+                {
+                    owner->pushValue(state,
+                        EnumValue{enumName, member.name, member.value});
+                    return 1;
+                }
+
     lua_pushnil(state);
     return 1;
 }
@@ -11966,11 +16748,20 @@ int Environment::Impl::lEnumTypeIndex(lua_State* state)
     // An unknown item RAISES, for the same reason the level above does. The
     // EnumItem level below already behaved this way; these two did not, and the
     // asymmetry is what a probe walks into.
+    // A hidden legacy alias resolves to its canonical item before anything
+    // else looks at the name, exactly as a client does: Enum.KeyCode.Unknown IS
+    // Enum.KeyCode.None, value 0, and neither side lists "Unknown" in
+    // GetEnumItems(). Resolving here rather than adding a member keeps the item
+    // list and its ordering untouched.
+    std::string resolvedItem = itemName;
+    if (const std::string* canonical = robloxenums::alias(enumName, itemName))
+        resolvedItem = *canonical;
+
     if (const std::vector<robloxenums::EnumMember>* members = robloxenums::members(enumName))
     {
         bool valid = false;
         for (const robloxenums::EnumMember& member : *members)
-            if (member.name == itemName)
+            if (member.name == resolvedItem)
             {
                 valid = true;
                 break;
@@ -11990,7 +16781,8 @@ int Environment::Impl::lEnumTypeIndex(lua_State* state)
     // Enum.Axis.Z into a GETIMPORT whose result the closure caches; the
     // accessor routes below had no such cover and minted a new object per call.
     // All four routes reach pushValue, so interning there covers them at once.
-    owner->pushValue(state, EnumValue{enumName, itemName, enumNumericValue(enumName, itemName)});
+    owner->pushValue(state,
+        EnumValue{enumName, resolvedItem, enumNumericValue(enumName, resolvedItem)});
     return 1;
 }
 
@@ -12117,6 +16909,42 @@ int Environment::Impl::lRequire(lua_State* state)
 // returned by a call, plus version/printidentity/ypcall. Each singleton is
 // created once and returned by identity, the way Roblox hands back the same
 // object every time.
+// *** THE SETTINGS TREE IS NAMED FOR DISPLAY, NOT AFTER ITS CLASSES. ***
+// tostring(service) answers the instance NAME, and for everything under game
+// that is the class name -- checked, all of them (probe SVCNAME1). The settings
+// tree is the exception, and this host named every singleton after its class:
+//
+//     settings()                    was GlobalSettings   is "Global Settings"
+//     UserSettings()                was UserSettings     is "GlobalBasicSettings"
+//     settings():GetService(...)
+//         NetworkSettings           was NetworkSettings  is "Network"
+//         TaskScheduler             was TaskScheduler    is "Task Scheduler"
+//         GameSettings              was GameSettings     is "Game Options"
+//         DebugSettings             was DebugSettings    is "Diagnostics"
+//         RenderSettings            was RenderSettings   is "Rendering"
+//         LuaSettings               was LuaSettings      is "Lua"
+//         PhysicsSettings           was PhysicsSettings  is "Physics"
+//     UserSettings():GetService(...)
+//         UserGameSettings          was UserGameSettings is "GameSettings"
+//
+// Note UserGameSettings answers "GameSettings" while the OTHER GameSettings
+// answers "Game Options" -- two different objects whose names cross over, which
+// is exactly the sort of thing that has to be captured rather than derived.
+[[nodiscard]] inline std::string_view settingsDisplayName(std::string_view className) noexcept
+{
+    if (className == "GlobalSettings") return "Global Settings";
+    if (className == "UserSettings") return "GlobalBasicSettings";
+    if (className == "UserGameSettings") return "GameSettings";
+    if (className == "GameSettings") return "Game Options";
+    if (className == "NetworkSettings") return "Network";
+    if (className == "TaskScheduler") return "Task Scheduler";
+    if (className == "DebugSettings") return "Diagnostics";
+    if (className == "RenderSettings") return "Rendering";
+    if (className == "LuaSettings") return "Lua";
+    if (className == "PhysicsSettings") return "Physics";
+    return {};
+}
+
 int Environment::Impl::lSingletonGlobal(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
@@ -12132,7 +16960,11 @@ int Environment::Impl::lSingletonGlobal(lua_State* state)
         found = owner->singletons.emplace(className,
             owner->model.createInstance(className)).first;
         if (found->second)
-            found->second->setName(className);
+        {
+            const std::string_view display = settingsDisplayName(className);
+            found->second->setName(display.empty() ? std::string(className)
+                                                   : std::string(display));
+        }
     }
     owner->pushInstance(state, found->second);
     return 1;
@@ -12563,7 +17395,31 @@ bool decodeCodepointAt(const char* text, std::size_t length, std::size_t& offset
 
 // Expand one codepoint: Hangul by arithmetic, everything else from the
 // generated canonical decomposition table (already fully recursive).
-void appendDecomposed(std::vector<char32_t>& out, char32_t codepoint)
+// *** A SINGLETON IS TREATED SPECIALLY IN BOTH DIRECTIONS, AND NOT THE WAY
+// UNICODE SAYS. *** Measured 2026-09-03 against a real client through the
+// Studio harness (probes NORM1/NORM2/NORM3, 17 rows, 10 of which this host got
+// wrong):
+//
+//   nfdnormalize expands a singleton AND THEN WRITES A NUL CODEPOINT.
+//       U+212B  -> 41 CC 8A 00        U+2126 -> CE A9 00
+//       U+FA00  -> E5 88 87 00        U+037E -> 3B 00
+//   It is positional and one per singleton, not a terminator:
+//       "a" U+2126 "b"      -> 61 CE A9 00 62
+//       U+2126 U+212B       -> CE A9 00 41 CC 8A 00
+//   A NON-singleton gets none: U+00E9 -> 65 CC 81, Hangul U+AC01 -> nine bytes.
+//   That is a length bug in their normaliser, but it is what a client returns,
+//   and a v14.8 sample digests these answers -- so it is reproduced, not fixed.
+//   `utf8.len` counts the NUL, and nfd(nfd(x)) keeps it: it is a real codepoint.
+//
+//   nfcnormalize does the opposite: it NEVER expands a singleton, so the
+//   character passes through untouched and no NUL appears.
+//       U+212B -> E2 84 AB (unchanged), where the Unicode answer is U+00C5.
+//
+// The table cannot answer "is this a singleton", because it stores the FULLY
+// EXPANDED form -- U+212B is a singleton but expands to two codepoints, exactly
+// like U+00E9, which is not one. unicodenorm::isSingleton is generated from the
+// PRIMARY decomposition for this.
+void appendDecomposed(std::vector<char32_t>& out, char32_t codepoint, bool compose)
 {
     if (codepoint >= kHangulSBase && codepoint < kHangulSBase + kHangulSCount)
     {
@@ -12574,11 +17430,22 @@ void appendDecomposed(std::vector<char32_t>& out, char32_t codepoint)
             out.push_back(kHangulTBase + static_cast<char32_t>(index % kHangulTCount));
         return;
     }
+    const bool singleton = unicodenorm::isSingleton(codepoint);
+    // NFC leaves a singleton alone entirely -- decomposing it here and letting
+    // canonicalCompose rebuild would answer U+00C5 for U+212B, because a
+    // singleton is a composition exclusion and never recomposes.
+    if (singleton && compose)
+    {
+        out.push_back(codepoint);
+        return;
+    }
     const char32_t* data = nullptr;
     std::size_t length = 0;
     if (unicodenorm::decomposition(codepoint, data, length))
     {
         out.insert(out.end(), data, data + length);
+        if (singleton)
+            out.push_back(0);   // the client's NUL, one per expanded singleton
         return;
     }
     out.push_back(codepoint);
@@ -12609,8 +17476,17 @@ void canonicalOrder(std::vector<char32_t>& codepoints)
     }
 }
 
-// Decode to codepoints, decompose, then canonically order: this is NFD.
-bool decomposeToNfd(const std::string& input, std::vector<char32_t>& out)
+// Decode to codepoints and decompose. *** NO CANONICAL ORDERING. *** Unicode
+// says a normaliser sorts each run of combining marks by combining class; a
+// real client does not, in either direction (NORM1/NORM2):
+//
+//     "q" U+0307 U+0331   ->   unchanged, 71 CC 87 CC B1
+//
+// where the Unicode answer puts U+0331 (class 220) before U+0307 (class 230).
+// canonicalOrder is kept below because canonicalCompose's blocking rule is
+// written against it and reads clearer with it present, but it is deliberately
+// not called -- reordering here made ten of the seventeen measured rows wrong.
+bool decomposeToNfd(const std::string& input, std::vector<char32_t>& out, bool compose)
 {
     std::size_t offset = 0;
     char32_t codepoint = 0;
@@ -12618,9 +17494,8 @@ bool decomposeToNfd(const std::string& input, std::vector<char32_t>& out)
     {
         if (!decodeCodepointAt(input.data(), input.size(), offset, codepoint))
             return false;
-        appendDecomposed(out, codepoint);
+        appendDecomposed(out, codepoint, compose);
     }
-    canonicalOrder(out);
     return true;
 }
 
@@ -12680,7 +17555,7 @@ int normalizeText(lua_State* state, bool compose)
 
     std::vector<char32_t> codepoints;
     codepoints.reserve(input.size());
-    if (!decomposeToNfd(input, codepoints))
+    if (!decomposeToNfd(input, codepoints, compose))
     {
         // *** NOW MEASURED. *** The note here used to say malformed input kept a
         // pass-through "because what Roblox does there has not been measured".
@@ -13254,8 +18129,55 @@ bool Environment::initialize(std::vector<std::string>& warnings, std::string& er
     // with an empty message, which is what took every Obscura sample down after
     // the GetMemStats gate was cleared. PlaceId is checked the same way
     // elsewhere in that program.
-    impl_->model.root()->setProperty("PlaceId", std::int64_t{1818});
-    impl_->model.root()->setProperty("GameId", std::int64_t{1818});
+    //
+    // The default is a REAL-LOOKING place id, not 1818. A five-digit id is a
+    // tell in itself: nothing published sits down there, so a protector that
+    // reads PlaceId to decide whether it is running somewhere real gets a
+    // suspicious answer even though the value is technically valid. --placeid
+    // overrides it; zero means "not given" and falls back to this default
+    // rather than reaching the DataModel, where it would trip the `id <= 0`
+    // check above.
+    //
+    // PlaceId and GameId are given the SAME value. They are different things on
+    // Roblox -- a place versus its universe -- but this host has always
+    // reported them equal, and splitting them would need a second flag and a
+    // second invented number, neither of which anything has asked for.
+    static constexpr std::int64_t kDefaultPlaceId = 2521313714;
+    const std::int64_t placeId =
+        impl_->config.placeId > 0 ? impl_->config.placeId : kDefaultPlaceId;
+    impl_->model.root()->setProperty("PlaceId", placeId);
+    impl_->model.root()->setProperty("GameId", placeId);
+    // *** THE DataModel IS NAMED AFTER THE PLACE, NOT "Game". *** Measured
+    // 2026-08-30 (probes DMNAME1 and INST1) against a real client, which
+    // answered its place name in all four places the string surfaces:
+    //
+    //     game.Name          = Place5      (this host said "Game")
+    //     tostring(game)     = Place5
+    //     game:GetFullName() = Place5
+    //     game.NoSuchProp    = NoSuchProp is not a valid member of DataModel "Place5"
+    //
+    // The name VARIES with the place -- two captures minutes apart read Place4
+    // and then Place5 -- so there is no single right literal to bake in, which
+    // is why it is a flag. Everything else about paths was already right: a
+    // descendant's GetFullName still leaves the DataModel out (Workspace.Part,
+    // not Place5.Workspace.Part), which the same capture confirms.
+    if (!impl_->config.placeName.empty())
+        impl_->model.root()->setProperty("Name", impl_->config.placeName);
+
+    // Player.CharacterAppearance is the avatar-fetch URL for THIS account in
+    // THIS place, so it can only be built once both ids are known. Measured
+    // (probe PLAYER9) against a real client, which answered
+    //   https://api.roblox.com/v1.1/avatar-fetch/?placeId=<place>&userId=<user>
+    if (const std::shared_ptr<Instance> player = impl_->model.localPlayer())
+    {
+        std::int64_t userId = 0;
+        if (const Value* value = player->property("UserId"))
+            if (const std::int64_t* found = std::get_if<std::int64_t>(value))
+                userId = *found;
+        player->setProperty("CharacterAppearance",
+            "https://api.roblox.com/v1.1/avatar-fetch/?placeId="
+            + std::to_string(placeId) + "&userId=" + std::to_string(userId));
+    }
     // A real running game server reports a real job GUID. Randomised per run so
     // a protector's license request carries a plausible, non-fixed JobId rather
     // than the nil GUID (which is itself a tell that no live client produces).
@@ -13265,7 +18187,13 @@ bool Environment::initialize(std::vector<std::string>& warnings, std::string& er
     impl_->model.root()->setProperty("CreatorId", std::int64_t{1});
     impl_->model.root()->setProperty("PrivateServerId", std::string{});
     impl_->model.root()->setProperty("PrivateServerOwnerId", std::int64_t{0});
-    impl_->model.root()->setProperty("Loaded", true);
+    // *** Loaded IS AN EVENT, NOT A BOOLEAN. *** Setting it as a property
+    // shadowed the signal: game.Loaded answered `true`, so the extremely
+    // common `game.Loaded:Wait()` failed with "attempt to index boolean"
+    // where a client hands back an RBXScriptSignal. kSignalOwners already
+    // scopes {"Loaded", "DataModel"}, so removing the property is all it
+    // takes. The boolean lives on game:IsLoaded(), which is a separate
+    // member and already answers true.
 
     for (const EnvironmentMount& mount : impl_->config.mounts)
     {

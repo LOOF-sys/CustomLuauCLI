@@ -13,13 +13,33 @@ its event fires, and drives execution with `context.resume()` / `context.step()`
 ```
 
 `--debugger` requires a setup script. Everything the engine exposes lives on one
-global, `xdebug`.
+name, `xdebug`, in the debugger's own environment.
 
-Under `--roblox`, `xdebug` exists **only** in the debugger environment -- the
-setup script and the handlers and hooks it creates -- and the guest cannot see
-it. Under `--executor` the guest shares the executor environment by design, so
-`xdebug` is visible there like the rest of the executor surface; use `--roblox`
-when the program under inspection must not be able to see the tooling.
+**The guest can never see it, in any mode.** `xdebug` is not a global: the table
+is held in the Lua *registry*, which script code cannot reach, and is placed into
+the debugger's callback environment explicitly. The setup script, its handlers,
+and the hooks they create get it; the program being debugged does not.
+
+This was not always true. `xdebug` used to be installed with `lua_setglobal`, and
+under `--executor` the guest shared that environment -- so the whole debugger API
+sat in the globals of the program under inspection. Two things were wrong with
+it, and both are the same mistake:
+
+- A guest could **read and call** the debugger's own surface: hook functions,
+  unlock what the host locked, inspect the thing inspecting it. A program that
+  can reach the observer can disarm it.
+- No real Roblox client has a global named `xdebug`, so its mere presence was a
+  one-index tamper tell for any sample that bothers to look.
+
+A debugger whose purpose is to watch a program that must not know it is there
+cannot advertise itself in that program's environment, and there is no mode in
+which doing so is the right default. `--roblox` is no longer the way to hide the
+tooling; it is hidden everywhere.
+
+The two environments are separate in the other direction too: the debugger's is
+a *snapshot* taken when the session starts, so a guest that replaces `print` or
+clears a library does not change what the debugger sees. See
+[Hooking](#hooking).
 
 - [Setup and lifecycle](#setup-and-lifecycle)
 - [connect and disconnect](#connect-and-disconnect)
@@ -341,9 +361,15 @@ different order, with `Host` in the middle rather than first, several
 deliberately **empty** values, and `Connection: close`.
 
 ```lua
-xdebug.setrequestform()            --> "roblox"    (the default)
+xdebug.setrequestform()            --> "executor"  under --executor
+xdebug.setrequestform()            --> "roblox"    under --roblox
 xdebug.setrequestform("executor")  --> "executor"
 ```
+
+The default follows the MODE, not a fixed value: `--executor` starts in the
+executor form and `--roblox` starts in the Roblox one, which is what each mode
+is emulating. Both were measured. Set it explicitly whenever the shape matters
+to what you are capturing, rather than relying on the default being either.
 
 Returns the form now in effect; with no argument it only reports. Any other
 argument is an error rather than a silent no-op.
@@ -461,7 +487,7 @@ always `nil`, it cannot tell that from having restored something.
 ### `secure_call`
 
 ```lua
-secure_call(func, lvl, ...) -> func's results
+secure_call(lvl, func, ...) -> func's results
 ```
 
 Calls `func` with the `lvl` call frames directly below the call hidden from the
@@ -523,8 +549,12 @@ virtual filesystem uses -- an absolute path, a drive letter, or a `..` segment
 is refused -- so what reaches the disk is always inside the folder:
 
 ```lua
-writefile("../escape.txt", "x")     --> writefile path must stay inside the workspace folder
-writefile("C:/tmp/escape.txt", "x") --> writefile path must stay inside the workspace folder
+-- both raise the same message, which names the ABSOLUTE folder and the escape
+-- hatch, so don't match on a short prefix:
+writefile("../escape.txt", "x")
+writefile("C:/tmp/escape.txt", "x")
+--> writefile path must stay inside <cwd>\workspace
+    -- pass --no-sandbox to write outside it
 ```
 
 This is scoped to callbacks, not to the debugger being enabled: the program
@@ -587,10 +617,21 @@ in the callback would re-enter it.
   never turns stepping on at all.
 - **`--debugger` steps the whole program**, including the parts you are not
   watching. That is the price of covering the first frame.
-- **`--debugger` also compiles the guest differently**: library globals are
-  declared mutable so builtin calls are not folded into fastcalls, which is what
-  lets `monitor calls` and `xdebug.hookfunc` see them. Timings below were taken
-  before that change and understate the cost of a debugged run slightly.
+- **`--debugger` does NOT compile the guest differently.** It used to be
+  documented here that library globals are declared mutable so builtin calls are
+  never folded into fastcalls; that is not what happens, and nothing in the
+  compile options does it. What actually changes is `safeenv`. Building a stop
+  context hands the callback a live view of the guest's environment, and doing
+  so calls `lua_setsafeenv(..., false)` to retire Luau's import cache (so a
+  removal through that view is visible). An environment that is not `safeenv`
+  makes every `LOP_FASTCALL` **bail** into the ordinary `GETIMPORT`+`CALL` that
+  follows it. So under the debugger a builtin call is normally observed on the
+  ordinary call path rather than inline -- and the first call or two, made
+  before any context exists, may still run inline. Both outcomes are reported
+  exactly once; see `tests/fastcall_call_monitor_runtime.cmake`, which exists
+  because they were once reported twice. To keep the guest's own compilation
+  and still force real calls, use `--disable-builtins` or `--mutable-globals`.
+  Timings below were taken before this was understood.
 
 Measured on a three-million-iteration arithmetic loop, so this is close to the
 worst case — a tight loop is almost all instruction dispatch and almost no real
@@ -627,9 +668,10 @@ in dispatch pays much less than the table above suggests.
 ## The `xdebug` surface
 
 Everything the engine exposes, in one table, available to the setup script and
-to the handlers and hooks it creates. Under `--roblox` it is confined to that
-debugger environment and the guest cannot see it; under `--executor` the guest
-shares the executor environment and can.
+to the handlers and hooks it creates -- and to nothing else. The table lives in
+the Lua registry rather than in any globals table, so the program being debugged
+cannot reach it in any mode -- see the opening section for why that is not a
+mode you can turn off.
 
 | Member | Purpose |
 |---|---|
@@ -639,23 +681,31 @@ shares the executor environment and can.
 | `hookfunc(target, hook)` | Hook a function, concealed from the guest. |
 | `restorefunc(target)` | Undo a hook. Always returns `nil`. |
 | `ishooked(f)` / `isdbghooked(f)` | Whether `f` is hooked / was hooked from debugger level. |
-| `getaddress(value)` | `"0x..."` identity for anything reference-shaped, `nil` for a scalar. **Debugger-only** — the guest never sees it. |
-| `secure_call(func, lvl, ...)` | Call `func` with `lvl` frames hidden from the guest. |
+| `getaddress(value)` | Bare uppercase hex identity (`000001A3FAE56140`, no `0x`) for anything reference-shaped, `nil` for a scalar. **Debugger-only** — the guest never sees it. |
+| `secure_call(lvl, func, ...)` | Call `func` with `lvl` frames hidden from the guest. |
 | `lock()` / `unlock()` / `islocked()` | Cooperative turn-taking between debugging threads. |
 
 ### Every `xdebug` function, in full
 
-The table above is the index; this is the reference. Fourteen functions, and
-**all fourteen are present under plain `--executor`** — you do not need
-`--debugger` for the table to exist:
+The table above is the index; this is the reference. Fourteen functions, all of
+them reachable **only from the debugger's own environment**:
 
 ```
 connect  disconnect  getaddress  getfenv  hookfunc  isdbghooked  ishooked
 islocked  lock  restorefunc  secure_call  setrequestform  unlock  useragent
 ```
 
-Under `--roblox` the table is confined to the debugger environment and the guest
-cannot reach it.
+*** THE GUEST NEVER SEES `xdebug`, IN ANY MODE. *** The table lives in the
+registry, which Lua code cannot address, and is placed into the debugger's
+callback environment explicitly. A guest script reads `nil` for `xdebug` and for
+`getfenv(0).xdebug` under `--executor`, under `--executor --debugger`, and under
+`--roblox --debugger` alike — verified in all three.
+
+This is not incidental tidiness. No real Roblox client has a global named
+`xdebug`, so its presence would be a one-index tamper tell, and a sample that
+could see the debugger API could call it and disarm the observer. The debugger
+is invisible to the program it debugs; `xdebug.getfenv()` is how the debugger
+reaches the guest, and there is no route in the other direction.
 
 #### `xdebug.connect(kind, callback, ...)` → registration
 
@@ -665,9 +715,15 @@ the remaining arguments mean:
 
 | kind | extra arguments | fires on |
 |---|---|---|
+| `"watch"` | a name, then `"read"`, `"write"` or `"access"`, optionally a function or level | a read/write of that variable, table, global or buffer |
 | `"execution"` | `"instruction"` or `"line"` | every instruction, or every line change |
 | `"operation"` | one or more operation names | the named VM operations |
 | `"monitor"` | `"calls"`, `"globals"` or `"error"` | see below |
+
+There are **four** kinds. `"watch"` was missing from this table for a long time
+even though it is the one most setup scripts reach for first, and it appears in
+the index near the top of this file and in the examples further down -- so the
+reference table was the only place that disagreed.
 
 Argument errors are specific rather than generic, which is worth knowing when
 you are debugging your own setup script:
@@ -725,7 +781,7 @@ Whether `f` was hooked **from debugger level** specifically, i.e. via
 `xdebug.hookfunc` rather than the guest's `hookfunction`. This is the pair that
 lets a debugger distinguish its own instrumentation from the guest's.
 
-#### `xdebug.secure_call(func, lvl, ...)` → results of `func`
+#### `xdebug.secure_call(lvl, func, ...)` → results of `func`
 
 Calls `func` with the `lvl` frames directly below this one **hidden** from the
 guest's own `debug.info` and `traceback` for the duration of the call, then
@@ -919,8 +975,9 @@ end
 The innermost live frame running the function is used, so recursion resolves to
 the current invocation.
 
-A function that is **not** running still answers, because its prototype carries
-the names it declares even though its values are gone:
+A function that is **not** running has no frame and therefore no values, so
+`getlocals` hands back an empty table. `n` is present and zero, so a caller never
+has to special-case the shape:
 
 ```lua
 local function test()
@@ -928,17 +985,25 @@ local function test()
 end
 test()                          -- returns; no frame left
 
-for _, l in debug.getlocals(test) do
-    print(l.name, l.value, l.live, l.register)
-end
---> hi   nil   false   0
+local locals = debug.getlocals(test)
+locals.n        --> 0
+locals[1]       --> nil
+locals.hi       --> nil
 ```
 
-Each record gains `live`, which is `true` when it was read from a real frame and
-`false` when it came from the prototype. A non-live record has no `value` — there
-is no frame to read one from — and carries `register`, the slot the local
-occupies when the function does run. `debug.getlocal(f, n)` behaves the same way,
-returning the declared name with a `nil` value.
+**The declared names are still readable, one at a time, through
+`debug.getlocal`** — the prototype carries them even though the values are gone:
+
+```lua
+debug.getlocal(test, 1)   --> "hi", nil     -- declared name, no value
+```
+
+> An earlier version of this section described `getlocals` as returning
+> `{name=, value=, live=, register=}` records, with a non-running function
+> reporting `hi nil false 0`. **It never did.** `getlocals` returns the VALUES,
+> positionally and keyed by name, for a live frame only. The record design was
+> abandoned; `pushDeclaredLocals` in `ExecutorEnvironment.cpp` is what is left of
+> it and has no callers.
 
 `debug.getstack` and `debug.setstack` are the exception: they read and write
 register slots, which only exist while a frame is live, so they still raise for a
@@ -958,6 +1023,18 @@ local function target()
     debug.setlocal(1, 99, 0)              --> nil, no such local
 end
 ```
+
+*** THE WRITE IS ONLY OBSERVABLE AT `-O0`. *** The example above prints
+`99  after` under `-O0` and `1  before` under `-O1` and `-O2` — and `-O2` is the
+DEFAULT here, as it is on Roblox. `setlocal` still reports the name it wrote at
+every level, so the call looks like it succeeded; it is the later READ that does
+not see it, because the optimiser keeps the local in a register it has already
+reasoned about. Reading is unaffected: `getlocal` and `getlocals` answer
+correctly at every level.
+
+This is Luau optimisation semantics rather than a defect, and the same effect
+stops `hookfunction` taking on a directly-called local function at `-O2`. If a
+write appears to do nothing, add `-O0` before concluding anything else.
 
 Unlike `debug.setstack`, which addresses a raw register slot, this reaches only
 locals the compiler kept a name for, and only while they are in scope at the

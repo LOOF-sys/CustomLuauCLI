@@ -103,7 +103,8 @@ foreach(expected
         "hl-depthmode true"
         "hl-fill true"
         "hl-outline true"
-        "sbox-brickcolor-absent true"
+        # Color/SurfaceColor are PRESENT now, as captured computed views
+        "sbox-color true"
         "ws-gravity true"
         "ws-fallheight true"
         "ws-airdensity true"
@@ -132,7 +133,8 @@ foreach(expected
         "pl-localeid true"
         "pl-team-nil true"
         "pl-appearanceid true"
-        "pl-teamcolor-absent true"
+        # TeamColor is PRESENT now, as a computed BrickColor view -- see the probe
+        "pl-teamcolor true"
         "pl-user-absent true"
         "fmt-vector3 true"
         "fmt-vector3-big true"

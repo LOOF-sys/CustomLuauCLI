@@ -14,7 +14,7 @@ and the `--debugger` callback script alike.
 
 | Option | Values | Default | `CompileOptions` field |
 | --- | --- | --- | --- |
-| `-O0`, `-O1`, `-O2` | 0-2 | 1 | `optimizationLevel` |
+| `-O0`, `-O1`, `-O2` | 0-2 | **2** | `optimizationLevel` |
 | `-g0`, `-g1`, `-g2` | 0-2 | 1 | `debugLevel` |
 | `--coverage <n>` | 0-2 | 0 | `coverageLevel` |
 | `--type-info <n>` | 0-1 | 1 | `typeInfoLevel` |
@@ -25,6 +25,12 @@ and the `--debugger` callback script alike.
 | `--mutable-globals <a,b>` | name list | empty | `mutableGlobals` |
 | `--userdata-types <a,b>` | name list | empty | `userdataTypes` |
 | `--disable-builtins <a,b>` | name list | empty | `disabledBuiltins` |
+
+*** THE `-O` DEFAULT IS 2, NOT LUAU'S 1. *** `CompileSettings` sets
+`optimizationLevel = 2` because Roblox compiles at that level and matching it
+takes priority -- see "Modes that change the defaults" below. This row read `1`
+and contradicted that prose; a reader trusting the table would expect locals and
+call sites the default run has already folded away.
 
 Every option also accepts the `--name=value` spelling. The three list options
 take a comma-separated list and may be repeated, so a long list can be split

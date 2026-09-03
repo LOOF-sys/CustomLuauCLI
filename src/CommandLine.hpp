@@ -45,6 +45,17 @@ struct CommandLineOptions
     // --slow-wait: give wait() and task.wait() their real Roblox durations
     // instead of resuming on the next scheduler pass.
     bool slowWait = false;
+    // --placeid: what game.PlaceId and game.GameId report. Zero means the flag
+    // was not given, and the Roblox environment substitutes its own default
+    // rather than letting a zero reach the DataModel -- a sample treats an id
+    // of zero as "not a real place" and kills the run with an empty message.
+    std::int64_t placeId = 0;
+    // --placename: what game.Name, tostring(game) and game:GetFullName() report,
+    // and the name quoted when a member miss on `game` is refused. Empty means
+    // the flag was not given and the DataModel keeps its default. A client
+    // answers the PLACE's name here -- never the word "Game" -- so this is the
+    // one string that cannot be derived and has to be told to the host.
+    std::string placeName;
     std::vector<DatamodelMount> datamodelMounts;
 
     CompileSettings compile;

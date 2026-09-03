@@ -510,6 +510,215 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
     set_target_properties(custom-luau-assembly-formatter-tests PROPERTIES FOLDER "Tests")
     add_test(NAME custom-luau-assembly-formatter COMMAND custom-luau-assembly-formatter-tests)
 
+    # The outgoing identity headers are not reachable from Lua -- the synthetic
+    # request returns only the user agent -- so this is the only instrument that
+    # can see them. See tests/executor_identity.cpp.
+    add_executable(custom-luau-executor-identity-tests
+        tests/executor_identity.cpp
+        src/HttpClient.cpp
+        src/HttpClient.hpp
+        # HttpClient::perform forwards to the raw transport, so the object file
+        # does not link without it -- and it is also where the Roblox-Game-Id
+        # header is actually assembled.
+        src/RawHttpTransport.cpp
+        src/RawHttpTransport.hpp
+    )
+    target_include_directories(custom-luau-executor-identity-tests PRIVATE
+        src ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR} ${zstd_SOURCE_DIR}/lib)
+    target_compile_options(custom-luau-executor-identity-tests PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
+    )
+    target_link_libraries(custom-luau-executor-identity-tests PRIVATE
+        zlibstatic libzstd_static)
+    if(WIN32)
+        target_link_libraries(custom-luau-executor-identity-tests PRIVATE
+            winhttp ws2_32 bcrypt crypt32 secur32)
+    endif()
+    set_target_properties(custom-luau-executor-identity-tests PROPERTIES FOLDER "Tests")
+    add_test(NAME custom-luau-executor-identity
+             COMMAND custom-luau-executor-identity-tests)
+
+    # The per-run half: only a second process can prove the id is not constant.
+    add_test(
+        NAME custom-luau-executor-identity-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DIDENTITY_TEST=$<TARGET_FILE:custom-luau-executor-identity-tests>"
+            "-DHTTP_SOURCES=${CMAKE_CURRENT_SOURCE_DIR}/src/HttpClient.cpp@${CMAKE_CURRENT_SOURCE_DIR}/src/HttpClient.hpp@${CMAKE_CURRENT_SOURCE_DIR}/src/RawHttpTransport.cpp"
+            "-DRAW_TRANSPORT=${CMAKE_CURRENT_SOURCE_DIR}/src/RawHttpTransport.cpp"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/executor_identity_runtime.cmake"
+    )
+
+    # The last flags of the 53: the sandbox pair, the REPL, chunk substitution.
+    add_test(
+        NAME custom-luau-flag-remainder-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/flag-remainder-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/flag_remainder_runtime.cmake"
+    )
+
+    # scripts/ invoke the binary too, and six of them use flags it dropped.
+    add_test(
+        NAME custom-luau-scripts-flags-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/src/CommandLine.cpp"
+            "-DSCRIPT_DIR=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts_flags_runtime.cmake"
+    )
+
+    # Which capture flags are visible to the guest, and are their globals documented.
+    add_test(
+        NAME custom-luau-capture-globals-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/capture_globals_probe.luau"
+            "-DDOC=${CMAKE_CURRENT_SOURCE_DIR}/docs/SAMPLING.md"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/capture-globals-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/capture_globals_runtime.cmake"
+    )
+
+    # Enabling --envdump must change nothing the guest can observe.
+    add_test(
+        NAME custom-luau-envlog-stealth-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/envlog_stealth.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/envlog-stealth-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/envlog_stealth_runtime.cmake"
+    )
+
+    # A watch handler that re-triggers itself through the guest must be capped.
+    add_test(
+        NAME custom-luau-nested-stop-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DCALLBACK=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/nested_stop_callback.luau"
+            "-DTARGET_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/nested_stop_target.luau"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/nested_stop_runtime.cmake"
+    )
+
+    # Hand-written notes inside GENERATED files, which regeneration deletes.
+    add_test(
+        NAME custom-luau-generated-notes-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCLASS_TABLE=${CMAKE_CURRENT_SOURCE_DIR}/src/RobloxClassTable.hpp"
+            "-DENUM_TABLE=${CMAKE_CURRENT_SOURCE_DIR}/src/RobloxEnumTable.hpp"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/generated_notes_runtime.cmake"
+    )
+
+    # Every xdebug.connect kind must work AND appear in the reference table.
+    add_test(
+        NAME custom-luau-connect-kinds-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/src/RobloxDebugger.cpp"
+            "-DDOC=${CMAKE_CURRENT_SOURCE_DIR}/docs/DEBUGGER.md"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/connect-kinds-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/connect_kinds_runtime.cmake"
+    )
+
+    # --spoof-source did nothing unless --spoof-lines was also given.
+    add_test(
+        NAME custom-luau-spoof-source-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/spoof_source.luau"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/spoof_source_runtime.cmake"
+    )
+
+    # A second batch of never-passed flags: -e, --slow-wait, and the artefact
+    # writers. Its header lists what is still uncovered and why.
+    add_test(
+        NAME custom-luau-flag-artefacts-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/flag-artefacts-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/flag_artefacts_runtime.cmake"
+    )
+
+    # The --capture-* family, which nothing passed either. This is the workflow
+    # the sample-analysis side drives: prelude, __cap_dump, input, epilogue.
+    add_test(
+        NAME custom-luau-capture-flags-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/capture-flags-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/capture_flags_runtime.cmake"
+    )
+
+    # Flags that no test ever passed. --stop-on-chunk was inert on its own.
+    add_test(
+        NAME custom-luau-flag-behaviour-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/flag-behaviour-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/flag_behaviour_runtime.cmake"
+    )
+
+    # Real Zstd in EncodingService. A round-trip test cannot catch the defect
+    # this guards; the fixture carries a frame this host did not produce.
+    add_test(
+        NAME custom-luau-encoding-zstd-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/encoding_zstd.luau"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/encoding_zstd_runtime.cmake"
+    )
+
+    # Stealth boundary: none of the executor surface may be reachable in the
+    # mode that pretends to be a real client.
+    add_test(
+        NAME custom-luau-executor-surface-gated-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DAPI_DOC=${CMAKE_CURRENT_SOURCE_DIR}/docs/EXECUTOR_API.md"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/executor-surface-gated-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/executor_surface_gated_runtime.cmake"
+    )
+
+    # The mirror of help-covers-parser, for the Lua surface: a global that
+    # exists but is written down nowhere.
+    add_test(
+        NAME custom-luau-globals-documented-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/global_surface_dump.luau"
+            "-DDOC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/docs"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/globals_documented_runtime.cmake"
+    )
+
+    # Four documented executor functions that no fixture ever called.
+    add_test(
+        NAME custom-luau-executor-coverage-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/executor_coverage.luau"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/executor_coverage_runtime.cmake"
+    )
+
+    # islocked/unlock/secure_call had no test, and lock had only a comment in
+    # debugger_hook_runtime.cmake claiming coverage it did not provide.
+    add_test(
+        NAME custom-luau-debugger-lock-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DCALLBACK=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_lock_callback.luau"
+            "-DTARGET_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_lock_target.luau"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_lock_runtime.cmake"
+    )
+
+    # The request-shape switches live on the debugger table, which no guest can
+    # see, so only a --debugger setup script can reach them.
+    add_test(
+        NAME custom-luau-request-form-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DCALLBACK=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/request_form_callback.luau"
+            "-DTARGET_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/request_form_target.luau"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/request_form_runtime.cmake"
+    )
+
     add_test(
         NAME custom-luau-executor-unc-runtime
         COMMAND "${CMAKE_COMMAND}"
@@ -610,6 +819,36 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_fexit_target.luau"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-fexit-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_fexit_runtime.cmake"
+    )
+
+    # *** THIS TEST AND ITS FIXTURES WERE ALL PRESENT AND NEVER RAN. ***
+    # tests/debugger_env_runtime.cmake is tracked, its two fixtures are
+    # tracked, and nothing referenced it -- so 81 lines of assertions,
+    # including "a callback file escaped the workspace folder", had never
+    # been executed once. A test that is not registered does not fail; it
+    # is simply absent, and the suite looks just as green without it.
+    add_test(
+        NAME custom-luau-debugger-env-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DCALLBACK=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_env_callback.luau"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_env_target.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-env-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_env_runtime.cmake"
+    )
+
+    # A write through context.env must take effect. It needed BOTH the
+    # full-access proxy (so the write reaches the table that owns the name)
+    # and retiring Luau's import cache (so an already-compiled call site
+    # sees the removal). Either alone leaves it silently broken.
+    add_test(
+        NAME custom-luau-debugger-ctxenv-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DCALLBACK=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_ctxenv_callback.luau"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_ctxenv_target.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-ctxenv-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_ctxenv_runtime.cmake"
     )
 
     add_test(
@@ -791,6 +1030,686 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/surface_probe.luau"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/surface-probe-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/surface_probe_runtime.cmake"
+    )
+
+    # clonefunction. The C half used to return the SAME object, so
+    # `clonefunction(print) == print` was true -- failing the distinctness property
+    # and leaving NO hook isolation for C functions. The clone shares the underlying
+    # lua_CFunction pointer on purpose, which is also what keeps a cloned call
+    # attributable in the env log; the test pins both halves.
+    add_test(
+        NAME custom-luau-clonefunction-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/clonefunction.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/clonefunction-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/clonefunction_runtime.cmake"
+    )
+
+    # newcclosure(f) must not ERASE f from the env log. The forwarding wrapper is
+    # excluded on purpose -- the guest made it -- but the exclusion used to be
+    # applied without looking at what it forwards to, so newcclosure(print) printed
+    # and logged nothing at all. That is how obfuscators wrap their library set, so
+    # whole libraries went missing from a dump. Wrapping a LUA function must STAY
+    # excluded (its calls already log at their own sites), so the test counts.
+    add_test(
+        NAME custom-luau-newcclosure-envlog-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/newcclosure-envlog-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/newcclosure_envlog_runtime.cmake"
+    )
+
+    # How a client answers a BAD ENUM ARGUMENT is a property of the DATATYPE.
+    # TweenInfo refuses with its own ordinal-naming sentence but COERCES a number
+    # by value; PathWaypoint silently DISCARDS a non-EnumItem and keeps its default.
+    # Both captured from a real client via the Studio harness, 2026-08-30, after
+    # the docs turned out to be right and this host wrong on both counts.
+    add_test(
+        NAME custom-luau-enum-argument-fidelity-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/enum-argument-fidelity-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/enum_argument_fidelity_runtime.cmake"
+    )
+
+    # A collision-group pair key joined its halves with a RAW NUL byte, which
+    # strlen measured as empty, so pairKey("ab","c") == pairKey("a","bc") and one
+    # pair's collidability silently changed the other's.
+    add_test(
+        NAME custom-luau-collision-group-pairs-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/collision-group-pairs-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/collision_group_pairs_runtime.cmake"
+    )
+
+    # Region3int16 takes Vector3int16 and this host had it exactly backwards --
+    # the correct call raised and the incorrect one was accepted, with members
+    # coming back as Vector3. Captured from a real client 2026-08-30.
+    add_test(
+        NAME custom-luau-region3int16-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/region3int16-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/region3int16_runtime.cmake"
+    )
+
+    # The whole captured constructor-argument matrix: which types each datatype
+    # accepts, what it refuses and with WHICH wording, and the types its members
+    # come back as. Seventeen rows captured from a real client 2026-08-30; two
+    # diverged (Rect named the numeric overload, ColorSequenceKeypoint uses a
+    # fourth error wording) and the rest are pinned so they stay matching.
+    add_test(
+        NAME custom-luau-constructor-argument-types-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/constructor-argument-types-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/constructor_argument_types_runtime.cmake"
+    )
+
+    # An EXPLICIT nil argument is not an ABSENT one, and which of the two it
+    # means is decided PER CONSTRUCTOR. Captured 2026-09-01 (FINGER2B, NILVAL1,
+    # NILVAL2): every argc==0 row already matched, and all eight divergences
+    # were on a call passing nil. NumberSequence/ColorSequence treat it as
+    # absent, TweenInfo/DockWidgetPluginGuiInfo refuse it where an absent
+    # argument succeeds, and PhysicalProperties/FloatCurveKey/RotationCurveKey
+    # accept it as 0. Font is pinned as the control that must NOT change.
+    # The Luraph v14.7 sample's OWN Path2D curve (253x283 frame, three control
+    # points, GetLength plus fourteen queries), pinned to a real client captured
+    # 2026-09-01 (probe P2DSAMPLE1). The sample DIGESTS these answers, so one
+    # wrong bit stops a stage decrypting far from any visible geometry symptom.
+    # Every row matched on capture; this exists so they cannot stop matching.
+    add_test(
+        NAME custom-luau-path2d-luraph-sample-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/path2d-luraph-sample-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/path2d_luraph_sample_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-explicit-nil-arguments-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/explicit-nil-arguments-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/explicit_nil_arguments_runtime.cmake"
+    )
+
+    # A bailed FASTCALL was reported twice to monitor "calls": once at the
+    # guarded fast path and again at the real CALL it fell through to.
+    add_test(
+        NAME custom-luau-fastcall-call-monitor-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/fastcall-call-monitor-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/fastcall_call_monitor_runtime.cmake"
+    )
+
+    # Enum.KeyCode.Unknown resolves to None on a client but is not an item.
+    add_test(
+        NAME custom-luau-enum-hidden-alias-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/enum-hidden-alias-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/enum_hidden_alias_runtime.cmake"
+    )
+
+    # utf8.nfc/nfdnormalize deviate from Unicode in three measured ways.
+    add_test(
+        NAME custom-luau-unicode-normalize-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/unicode-normalize-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/unicode_normalize_runtime.cmake"
+    )
+
+    # The cached API dump is stale: six enums missing, one renamed, two with
+    # pre-change item lists. Corrected from a live client.
+    add_test(
+        NAME custom-luau-enum-inventory-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/enum-inventory-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/enum_inventory_runtime.cmake"
+    )
+
+    # The missing-member message is quoted for some datatypes and bare for others,
+    # and the split is not structural (Ray and Region3 are bare, TweenInfo beside
+    # them quotes; UDim quotes, UDim2 does not). Eighteen of twenty-eight were
+    # wrong here. Every row is the client's literal answer, captured 2026-08-30.
+    add_test(
+        NAME custom-luau-missing-member-wording-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/missing-member-wording-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/missing_member_wording_runtime.cmake"
+    )
+
+    # Assigning to a datatype member: three different sentences, and Vector3 is
+    # the odd one out because it is a native vector rather than a boxed value.
+    # Fourteen of fifteen were wrong here. Captured from a real client 2026-08-30.
+    add_test(
+        NAME custom-luau-assignment-wording-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/assignment-wording-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/assignment_wording_runtime.cmake"
+    )
+
+    # tostring for the datatypes: FOUR formatters, none derivable from the others,
+    # plus the rule that an EMBEDDED Vector3 prints narrower than a bare one.
+    # Twelve of twenty-six rows were wrong. Captured from a real client 2026-08-30.
+    add_test(
+        NAME custom-luau-tostring-formatting-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/tostring-formatting-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/tostring_formatting_runtime.cmake"
+    )
+
+    # A MISSING instance-method argument uses Roblox's own wording, counted
+    # WITHOUT self and unprefixed -- five of seven methods used Luau's instead,
+    # while IsA and GetService already had it right. Instance.new() is a static
+    # and must KEEP the Luau form. Captured from a real client 2026-08-30.
+    add_test(
+        NAME custom-luau-instance-method-arguments-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/instance-method-arguments-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/instance_method_arguments_runtime.cmake"
+    )
+
+    # RBXScriptSignal / RBXScriptConnection. Twenty-one of twenty-two rows already
+    # matched; the connection metatable had no __newindex, so writing c.Connected
+    # gave Luau's raw "attempt to index" instead of the client's "is not a valid
+    # member". Captured from a real client 2026-08-30.
+    add_test(
+        NAME custom-luau-signal-surface-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/signal-surface-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/signal_surface_runtime.cmake"
+    )
+
+    # The Enum surface. A READ quotes the full path, a WRITE names the type, and
+    # the three levels (Enums/Enum/EnumItem) name themselves. Two of the three had
+    # no __newindex and fell through to Luau's raw "attempt to index"; EnumItem
+    # was already right, so a "make them consistent" change breaks it.
+    add_test(
+        NAME custom-luau-enum-surface-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/enum-surface-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/enum_surface_runtime.cmake"
+    )
+
+    # Class-wide guard: no Roblox userdata may leak Luau's raw "attempt to index"
+    # on a WRITE. A metatable with __index and no __newindex looks complete until
+    # something writes to it. Found on five types in one session, and a static
+    # scan missed two of them -- only executing the write finds them.
+    add_test(
+        NAME custom-luau-no-raw-luau-write-errors-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/no-raw-luau-write-errors-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/no_raw_luau_write_errors_runtime.cmake"
+    )
+
+    # PhysicalProperties.new(Enum.Material.X) answered PLASTIC for every material.
+    # The source said so outright, which made it a documented gap that survived
+    # because no test ever asked for a second material. All 45 captured from a
+    # real client 2026-08-30.
+    # game.Name / tostring(game) / GetFullName / the name quoted in a member
+    # miss on game all came from ONE literal, "Game", which no client produces.
+    # A client answers the PLACE's name. Nothing pinned any of the four.
+    # Members an anti-tamper sample reads and this host did not have: the
+    # CoreGui.RobloxGui ScreenGui, MarketplaceService.PromptPremiumPurchase and
+    # Players:GetCharacterAppearanceInfoAsync. Also asserts the two service
+    # methods do NOT leak onto an ordinary Instance.
+    add_test(
+        NAME custom-luau-sample-facing-members-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/sample-facing-members-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sample_facing_members_runtime.cmake"
+    )
+
+    # Indexing a datatype or Instance with a non-string key answered Luau's own
+    # "invalid argument #2 to '__index'", naming a metamethod a client never
+    # mentions. Three types also answered nil where a client raises.
+    add_test(
+        NAME custom-luau-member-key-type-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/member-key-type-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/member_key_type_runtime.cmake"
+    )
+
+    # Service methods used to read as functions on EVERY instance
+    # (part.GetService, part.Kick, part.JSONEncode). A client refuses them.
+    # Asserts both directions: refused off-class, still present on-class.
+    add_test(
+        NAME custom-luau-method-class-scope-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/method-class-scope-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/method_class_scope_runtime.cmake"
+    )
+
+    # IsA followed a hand-written, partial inheritance map: 259 of 724
+    # relationships answered false where a client answers true
+    # (BodyVelocity:IsA("BodyMover"), TextLabel:IsA("GuiLabel")).
+    add_test(
+        NAME custom-luau-class-hierarchy-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/class-hierarchy-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/class_hierarchy_runtime.cmake"
+    )
+
+    # Color3.toHSV was missing entirely, and a chromatic colour whose hue is
+    # exactly 0 reports 1 on a client, not 0 -- pure red included.
+    add_test(
+        NAME custom-luau-color3-tohsv-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/color3-tohsv-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/color3_tohsv_runtime.cmake"
+    )
+
+    # InstanceHandle was a missing global; its two constructor refusals use
+    # different verbs ("requires" absent, "expects" wrong type) and its __eq
+    # compares the wrapped instance. Plus Random's bare argument wording.
+    add_test(
+        NAME custom-luau-instance-handle-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/instance-handle-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/instance_handle_runtime.cmake"
+    )
+
+    # DataStoreService:GetDataStore was absent entirely. Both refusals are
+    # measured; the async behaviour is a game server's, and the call must be
+    # REFUSED from a client (a working client DataStore is self-detecting).
+    add_test(
+        NAME custom-luau-datastore-service-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/datastore-service-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/datastore_service_runtime.cmake"
+    )
+
+    # Font constructed but exposed NOTHING, and fromEnum/fromName/fromId did
+    # not exist. All 52 family paths are asserted because they cannot be
+    # derived from the enum names (Gotham -> GothamSSm.json).
+    add_test(
+        NAME custom-luau-font-datatype-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/font-datatype-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/font_datatype_runtime.cmake"
+    )
+
+    # A missing pair of braces made twelve ScreenGui properties unconditional,
+    # so part.ScreenInsets answered a value where a client raises. Asserts all
+    # three of Part / ScreenGui / Frame, since Frame legitimately has nine.
+    add_test(
+        NAME custom-luau-screengui-property-scope-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/screengui-property-scope-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/screengui_property_scope_runtime.cmake"
+    )
+
+    # Every event name answered a signal on every instance: 1,655 of 4,747
+    # (class, event) reads. Scoped to the declaring class, plus 46 events a
+    # client has that this host did not know at all.
+    add_test(
+        NAME custom-luau-event-class-scope-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/event-class-scope-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/event_class_scope_runtime.cmake"
+    )
+
+    # The global table enumerates only _G/script/shared while everything else
+    # is readable through it. That matches a real client and is pinned so it
+    # does not get "fixed" into a tell.
+    add_test(
+        NAME custom-luau-global-env-shape-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/global-env-shape-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/global_env_shape_runtime.cmake"
+    )
+
+    # Humanoid was the largest single forward gap (59 members). 26 properties
+    # and 7 methods added, every default captured from a real client.
+    add_test(
+        NAME custom-luau-humanoid-defaults-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/humanoid-defaults-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/humanoid_defaults_runtime.cmake"
+    )
+
+    # 40 members were absent on Part, Seat and VehicleSeat alike. Fixing them
+    # at BasePart level closed 319 of the canary's absent members at once.
+    add_test(
+        NAME custom-luau-basepart-surface-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/basepart-surface-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/basepart_surface_runtime.cmake"
+    )
+
+    # 324 member defaults captured from a live client in one probe, closing
+    # the forward canary from 1,652 absent to 1,328. Every value measured.
+    add_test(
+        NAME custom-luau-captured-defaults-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/captured-defaults-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/captured_defaults_runtime.cmake"
+    )
+
+    # A service's Name is not always its ClassName: three under `game` differ,
+    # and the whole settings tree is display-named. All measured.
+    add_test(
+        NAME custom-luau-service-names-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/service-names-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/service_names_runtime.cmake"
+    )
+
+    # A write through getgenv()/getrenv() has to take effect, not just read
+    # back. Luau's import cache made the patch invisible to call sites that
+    # were already compiled -- a write that succeeds and does nothing.
+    add_test(
+        NAME custom-luau-global-patch-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/global-patch-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/global_patch_runtime.cmake"
+    )
+
+    # A shared block is not a shared property set: the UI layout and
+    # constraint families, BrickColor and Disabled were each served to a
+    # GROUP that only shares a base. Both halves asserted.
+    add_test(
+        NAME custom-luau-property-class-scope-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/property-class-scope-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/property_class_scope_runtime.cmake"
+    )
+
+    # The REVERSE audit across 684 classes: members the host wrongly
+    # ANSWERS and ancestors it wrongly CLAIMS, both halves of each. Its
+    # narrower predecessors reported clean while 46 defects stood.
+    # Slower than the rest of the suite (~24s) because it is ~2.2M reads.
+    add_test(
+        NAME custom-luau-reverse-audit-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/reverse_audit.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/reverse-audit-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/reverse_audit_runtime.cmake"
+    )
+
+    # Constructor and tostring semantics measured against a live client:
+    # the three-way split in how INF/NAN are spelled, Rect sorting its
+    # corners and its 0/2/4 arity, the zero vector dividing rather than
+    # being guarded, and fromHSV neither wrapping nor clamping.
+    add_test(
+        NAME custom-luau-ctor-format-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/ctor-format-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/ctor_format_runtime.cmake"
+    )
+
+    # --capture-heap must close the capture on a SCHEDULER deadline stop,
+    # not only on the interrupt one. Three scheduler exits used to return
+    # without running VmCapture::finish at all.
+    add_test(
+        NAME custom-luau-capture-deadline-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/capture-deadline-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/capture_deadline_runtime.cmake"
+    )
+
+    # The VALUES of the CAPT1-CAPT5 defaults, which the reverse audit does
+    # not check -- it only proves presence. Without this a captured default
+    # could drift and the whole suite would still pass.
+    add_test(
+        NAME custom-luau-captured-values-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/captured-values-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/captured_values_runtime.cmake"
+    )
+
+    # firesignal really invokes connected handlers and forwards its
+    # arguments. The API reference described it as a no-op stub and nothing
+    # asserted it either way, so the working feature could have been lost
+    # silently -- and the docs would have looked right afterwards.
+    add_test(
+        NAME custom-luau-firesignal-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/firesignal-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/firesignal_runtime.cmake"
+    )
+
+    # The compile defaults docs/COMPILATION.md publishes. Nothing checked
+    # them and the -O row drifted to 1 while the code used 2 -- contradicting
+    # the prose in the same file. Observed behaviourally, so a mode default
+    # quietly overriding one also fails.
+    add_test(
+        NAME custom-luau-documented-defaults-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/documented-defaults-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/documented_defaults_runtime.cmake"
+    )
+
+    # The documentation, run as a test. An audit found FIVE false claims
+    # across the docs, none of which changed behaviour -- the binary was
+    # right every time and only the description was wrong. A sample corpus
+    # never runs the docs and a reverse audit cannot see them.
+    add_test(
+        NAME custom-luau-documentation-claims-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/documentation_claims.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/documentation-claims-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/documentation_claims_runtime.cmake"
+    )
+
+    # Every flag the parser accepts must appear in --help.
+    # --capture-buffer-sweep worked, had a documented section, and was
+    # missing from the help text -- invisible to whoever needed it.
+    add_test(
+        NAME custom-luau-help-covers-parser
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/src/CommandLine.cpp"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/help_covers_parser_runtime.cmake"
+    )
+
+    # The examples must actually run. Nothing referenced examples/ at all,
+    # so three of six were broken and nothing could say so -- including the
+    # one that documented its own invocation, for a flag since removed.
+    add_test(
+        NAME custom-luau-examples-run
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DEXAMPLES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/examples"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/examples_run_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-place-identity-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/place-identity-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/place_identity_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-physical-properties-materials-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/physical-properties-materials-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/physical_properties_materials_runtime.cmake"
+    )
+
+    # Which datatypes clamp and which do not. Mostly NEGATIVE assertions: almost
+    # nothing clamps, and this host was clamping Color3.fromRGB where a client
+    # does not -- which made fromRGB disagree with Color3.new about the same
+    # channel. An inverted NumberRange, by contrast, IS refused.
+    add_test(
+        NAME custom-luau-numeric-range-rules-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/numeric-range-rules-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/numeric_range_rules_runtime.cmake"
+    )
+
+    # Scheduler semantics. All ten rows already matched a real client -- this
+    # pins them. task.spawn is SYNCHRONOUS and task.defer is not, which is an
+    # easy thing to "simplify" into one behaviour without any other test noticing.
+    add_test(
+        NAME custom-luau-task-scheduler-semantics-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/task-scheduler-semantics-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/task_scheduler_semantics_runtime.cmake"
+    )
+
+    # Attributes and CollectionService. Attribute NAMES are validated (legal set
+    # found by walking every printable ASCII character; the "RBX" prefix is
+    # reserved and CASE SENSITIVE) and this host accepted anything. Tag methods
+    # accept an OMITTED argument but refuse an explicit nil, and their argument
+    # NUMBERING differs between methods. Captured from a real client 2026-08-30.
+    add_test(
+        NAME custom-luau-attributes-and-tags-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/attributes-and-tags-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/attributes_and_tags_runtime.cmake"
+    )
+
+    # Property assignment: nil is accepted for an OPTIONAL datatype property and
+    # refused for a REQUIRED one -- this host refused both, so
+    # CustomPhysicalProperties could never be cleared once set. CFrame is named
+    # "CoordinateFrame" in that message. CurrentPhysicalProperties was missing
+    # entirely, and Mass now follows a custom density. Captured 2026-08-30.
+    add_test(
+        NAME custom-luau-property-assignment-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/property-assignment-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/property_assignment_runtime.cmake"
+    )
+
+    # The debugger must be INVISIBLE to the program it debugs. `xdebug` used to be
+    # a guest GLOBAL, so a sample could see the debugger API and call it -- and no
+    # real client has that global, making it a tamper tell as well. It now lives in
+    # the registry. Pins both directions: the guest must not find it by any route,
+    # and the debugger must still have it and still see un-tampered host functions.
+    add_test(
+        NAME custom-luau-debugger-hidden-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-hidden-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_hidden_runtime.cmake"
+    )
+
+    # --envdump-canonical: an env log two DIFFERENT BUILDS can be diffed with.
+    # Drops script:line pc=N and replaces pointers with first-seen ordinals, so a
+    # rewrite that moves every line still produces a byte-identical log when it did
+    # not change behaviour. The test checks both directions: identical when only
+    # the layout moved, DIFFERENT when a value changes and when only an object
+    # identity changes -- a mode that just blanked the file would pass the first.
+    add_test(
+        NAME custom-luau-envdump-canonical-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/envdump-canonical-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/envdump_canonical_runtime.cmake"
+    )
+
+    # DockWidgetPluginGuiInfo stores seven values and exposes NONE of them, so
+    # tostring is the only observable it has and its format is load-bearing.
+    # Also pins that an out-of-range size saturates to INT32_MIN rather than
+    # wrapping -- the two rules give visibly different numbers.
+    add_test(
+        NAME custom-luau-dock-widget-info-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/dock_widget_info.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/dock-widget-info-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/dock_widget_info_runtime.cmake"
+    )
+
+    # CatalogSearchParams: fourteen writable members with FOUR different coercion
+    # rules (numbers truncate, strings take a number, booleans take anything truthy,
+    # enums refuse all but an enum item). None of them existed here and every write
+    # was refused. Also pins the tostring rule where three members are omitted
+    # while they hold their default.
+    add_test(
+        NAME custom-luau-catalog-search-params-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/catalog_search_params.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/catalog-search-params-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/catalog_search_params_runtime.cmake"
+    )
+
+    # Content. The host had a generic `new` a client does NOT have and none of
+    # the four statics it does -- a tamper tell in both directions, so the fixture
+    # asserts Content.new is ABSENT as well as that the four work.
+    add_test(
+        NAME custom-luau-content-datatype-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/content_datatype.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/content-datatype-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/content_datatype_runtime.cmake"
+    )
+
+    # SecurityCapabilities, and Instance.Capabilities on every instance.
+    # Capabilities answered `number 0` where a client answers a
+    # SecurityCapabilities value with an empty tostring, so typeof() disagreed on a
+    # member EVERY Instance has. Measured at real LocalScript level, which is the
+    # only level allowed to settle fromCurrent().
+    add_test(
+        NAME custom-luau-security-capabilities-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/security_capabilities.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/security-capabilities-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/security_capabilities_runtime.cmake"
+    )
+
+    # FloatCurveKey and RotationCurveKey, measured against a real client.
+    # RotationCurveKey constructed an object with NO members at all -- all five a
+    # client exposes answered "not a valid member" -- and FloatCurveKey had the
+    # wrong arity, the wrong error sentence, and 0 where a client gives nil for an
+    # unset tangent. None of it raised, so nothing stopped and nothing logged; the
+    # answers were simply different. The fixture pins values AND error sentences.
+    add_test(
+        NAME custom-luau-curve-keys-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/curve_keys.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/curve-keys-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/curve_keys_runtime.cmake"
     )
 
     # Members a sample hit that this host lacked: Camera:WorldToViewportPoint,

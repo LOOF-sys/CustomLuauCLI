@@ -48,6 +48,13 @@ def collect():
     decompositions = []
     combining = []
     compositions = []
+    # Codepoints whose PRIMARY canonical decomposition is a single codepoint.
+    # Roblox's nfdnormalize emits a NUL byte after each one it expands, so the
+    # host needs to know which they are -- and the decomposition table above
+    # cannot say, because it stores the FULLY EXPANDED form: U+212B is a
+    # singleton (-> U+00C5) but expands to two codepoints, indistinguishable
+    # there from U+00E9, which is not a singleton and gets no NUL.
+    singletons = []
 
     for cp in range(MAX_CP):
         if 0xD800 <= cp <= 0xDFFF:      # surrogates are not characters
@@ -64,6 +71,11 @@ def collect():
         nfd = unicodedata.normalize("NFD", ch)
         if nfd != ch:
             decompositions.append((cp, [ord(c) for c in nfd]))
+
+        raw_primary = unicodedata.decomposition(ch)
+        if (raw_primary and not raw_primary.startswith("<")
+                and len(raw_primary.split()) == 1):
+            singletons.append(cp)
 
     # Composition pairs come from the PRIMARY (single-step) decomposition, not
     # the full recursive one. U+01DE decomposes primarily to U+00C4 U+0304 but
@@ -87,7 +99,7 @@ def collect():
         if unicodedata.normalize("NFC", chr(starter) + chr(second)) == chr(cp):
             compositions.append((starter, second, cp))
 
-    return decompositions, combining, compositions
+    return decompositions, combining, compositions, singletons
 
 
 def write_rows(out, rows):
@@ -102,7 +114,7 @@ def write_rows(out, rows):
         out.write(line + "\n")
 
 
-def render(decompositions, combining, compositions):
+def render(decompositions, combining, compositions, singletons):
     flat = []
     entries = []
     for cp, seq in decompositions:
@@ -114,14 +126,24 @@ def render(decompositions, combining, compositions):
     out.write("// tools/gen_unicode_norm_table.py. Do not edit by hand.\n")
     out.write("//\n")
     out.write("// UCD %s. %d canonical decompositions (%d codepoints of sequence data),\n"
-              "// %d non-zero combining classes, %d composition pairs. Hangul is absent\n"
-              "// on purpose: it composes and decomposes arithmetically, no table needed.\n"
+              "// %d non-zero combining classes, %d composition pairs, %d singletons.\n"
+              "// Hangul is absent on purpose: it composes and decomposes\n"
+              "// arithmetically, no table needed.\n"
               % (unicodedata.unidata_version, len(entries), len(flat),
-                 len(combining), len(compositions)))
+                 len(combining), len(compositions), len(singletons)))
     out.write("#pragma once\n\n")
     out.write("#include <algorithm>\n#include <array>\n#include <cstddef>\n")
     out.write("#include <cstdint>\n#include <utility>\n\n")
     out.write("namespace customluau::unicodenorm {\n\n")
+
+    out.write("// Codepoints whose PRIMARY canonical decomposition is ONE codepoint.\n")
+    out.write("// Roblox's nfdnormalize writes a NUL byte after expanding each of these\n")
+    out.write("// and its nfcnormalize refuses to expand them at all, so the set has to be\n")
+    out.write("// known separately: kDecompositions stores the FULLY EXPANDED form, in\n")
+    out.write("// which U+212B (a singleton) is indistinguishable from U+00E9 (not one).\n")
+    out.write("inline constexpr std::array<char32_t, %d> kSingletons = {{\n" % len(singletons))
+    write_rows(out, ["0x%04X" % cp for cp in singletons])
+    out.write("}};\n\n")
 
     out.write("// Decomposition sequences, indexed by kDecompositions.\n")
     out.write("inline constexpr std::array<char32_t, %d> kDecompositionData = {{\n" % len(flat))
@@ -168,6 +190,14 @@ inline bool decomposition(char32_t codepoint, const char32_t*& data, std::size_t
     return true;
 }
 
+// Whether this codepoint's PRIMARY canonical decomposition is a single
+// codepoint. Roblox treats these specially in BOTH directions -- see the
+// nfd/nfc implementations and tests/unicode_normalize_runtime.cmake.
+inline bool isSingleton(char32_t codepoint)
+{
+    return std::binary_search(kSingletons.begin(), kSingletons.end(), codepoint);
+}
+
 // Composed form of a starter/combining pair, or 0 when the pair does not
 // compose. Composition exclusions and singletons are absent from the table, so
 // they correctly answer 0.
@@ -195,16 +225,17 @@ def main():
     parser.add_argument("--out", default=DEFAULT_OUT)
     args = parser.parse_args()
 
-    decompositions, combining, compositions = collect()
+    decompositions, combining, compositions, singletons = collect()
     if len(decompositions) < 1000 or len(compositions) < 500:
         sys.exit("refusing to write suspiciously small tables: %d / %d"
                  % (len(decompositions), len(compositions)))
     decompositions.sort(key=lambda row: row[0])
     combining.sort(key=lambda row: row[0])
     compositions.sort(key=lambda row: (row[0], row[1]))
+    singletons.sort()
 
     with io.open(args.out, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(render(decompositions, combining, compositions))
+        handle.write(render(decompositions, combining, compositions, singletons))
     print("wrote %s (UCD %s: %d decompositions, %d combining, %d compositions)"
           % (args.out, unicodedata.unidata_version,
              len(decompositions), len(combining), len(compositions)))

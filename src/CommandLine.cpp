@@ -294,6 +294,54 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         {
             result.options.slowWait = true;
         }
+        else if (argument == "--placeid")
+        {
+            if (i + 1 >= argc)
+            {
+                result.ok = false;
+                result.error = "--placeid expects a place id";
+                return result;
+            }
+            std::uint64_t placeId = 0;
+            if (!parseUnsigned(argument, std::string(argv[++i]), placeId, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            // Refused rather than quietly falling back to the default: a script
+            // that reads PlaceId treats zero as "not a real place" and dies with
+            // an empty message, so `--placeid 0` almost certainly means the
+            // caller's own id variable was empty. Saying so beats emulating a
+            // place that cannot exist.
+            if (placeId == 0)
+            {
+                result.ok = false;
+                result.error = "--placeid expects a non-zero place id";
+                return result;
+            }
+            result.options.placeId = static_cast<std::int64_t>(placeId);
+        }
+        else if (argument == "--placename")
+        {
+            if (i + 1 >= argc)
+            {
+                result.ok = false;
+                result.error = "--placename expects a place name";
+                return result;
+            }
+            std::string placeName(argv[++i]);
+            // Refused rather than accepted, for the same reason `--placeid 0`
+            // is: no real place is nameless, so an empty string here is far
+            // more likely to be an unset variable in the caller's script than
+            // a deliberate choice, and it would surface as `DataModel ""`.
+            if (placeName.empty())
+            {
+                result.ok = false;
+                result.error = "--placename expects a non-empty place name";
+                return result;
+            }
+            result.options.placeName = std::move(placeName);
+        }
         else if (argument == "--unsafe")
         {
             result.options.unsafe = true;
@@ -385,6 +433,14 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         {
             result.options.capture.envLog = true;
             result.options.capture.envLogGuestCalls = true;
+        }
+        else if (argument == "--envdump-canonical")
+        {
+            // Implies --envdump for the same reason --envdump-guest does: asking
+            // for a diffable log with no log turned on is never what was meant.
+            result.options.capture.envLog = true;
+            result.options.capture.envLogErrors = true;
+            result.options.capture.envLogCanonical = true;
         }
         else if (argument == "--capture-values")
         {
@@ -994,6 +1050,11 @@ void printUsage(const char* executableName)
         << "  --capture-strings            Write every string the interpreter interns to strings.txt.\n"
         << "  --capture-heap               Write every live table and buffer to heap.jsonl when the run ends.\n"
         << "  --envdump-guest              Also log the guest calling its own Lua closures (implies --envdump).\n"
+        << "  --envdump-canonical          Write the env log so two RUNS OF DIFFERENT BUILDS can be diffed\n"
+        << "                               directly (implies --envdump). Drops script:line pc=N, replaces every\n"
+        << "                               pointer with a first-seen ordinal (table#1, function#2, ...) so identity\n"
+        << "                               relationships still compare, and blanks line numbers inside error text.\n"
+        << "                               For proving a rewrite did not change behaviour: diff the two logs.\n"
         << "  --capture-frames             On a stop, serialise every live frame (registers, upvalues) to frames-N.json.\n"
         << "                               A \"stop\" is the capture halting a RUNNING script: --run-seconds deadline,\n"
         << "                               --run-instructions budget, a watch, or a debugger stop. A script that simply\n"
@@ -1014,7 +1075,10 @@ void printUsage(const char* executableName)
         << "  --capture-sample <n>         Every n interrupts, append pc/depth/registers/upvalues/locals to samples.jsonl.\n"
         << "  --capture-sample-frames <n>  Frames recorded per sample, innermost first (default 1).\n"
         << "  --capture-trace <n>          Ring-buffer the innermost Lua closure's nth upvalue at every interrupt, to trace.txt.\n"
-        << "  --capture-values             Expose __cap_dump/__cap_note/__cap_strings to the script; records go to dump.jsonl.\n"
+        << "  --capture-values             Expose __cap_dump/__cap_note/__cap_strings/__cap_gc/__cap_mem\n"
+        << "                               to the script; records go to dump.jsonl. These are GLOBALS a\n"
+        << "                               guest can see -- no real client has them, so a sample can branch\n"
+        << "                               on them. __cap_strings also needs --capture-strings.\n"
         << "  --capture-substitute <map>   JSON of sha256 -> replacement file; a matching chunk compiles from the replacement.\n"
         << "  --path2d-substitute <map>    Text map of Path2D query -> captured return value; a matching query answers it verbatim.\n"
         << "  --capture-prelude <file>     Run this Luau file in the script environment before the script.\n"
@@ -1024,6 +1088,11 @@ void printUsage(const char* executableName)
         << "  --capture-profile <ms>       Sample the Lua call stack this often and write profile.txt.\n"
         << "  --capture-string-limit <n>   Stop the string sweep after n distinct strings (default 4000000).\n"
         << "  --capture-buffer-limit <n>   Write at most n bytes of each buffer to heap.jsonl (default unlimited).\n"
+        // *** ACCEPTED BY THE PARSER, MISSING FROM --help. *** It works, and
+        // ENV_LOG.md gives it a section with tuning guidance, so the one place
+        // it was invisible is the first place a user looks. Found by diffing
+        // the parser's flag list against this text: the only one of 53 adrift.
+        << "  --capture-buffer-sweep <n>   Sweep live buffers every n interrupts, catching ones freed before the end.\n"
         << "  --run-seconds <n>            Stop the run after n seconds with __deadline__.\n"
         << "  --run-instructions <n>       Stop the run after n interrupts with __budget__.\n"
         << "  --stop-on-chunk <bytes>      Stop as soon as a chunk this large is compiled, with __chunk_captured__.\n"
@@ -1043,6 +1112,11 @@ void printUsage(const char* executableName)
         << "  --unsafe                     Enable executor debug routines that can corrupt the VM (debug.setproto).\n"
         << "  --slow-wait                  Give wait() and task.wait() their measured Roblox durations\n"
            "                               (34.2ms and 17.1ms) instead of resuming as soon as possible.\n"
+        << "  --placename <name>           What game.Name, tostring(game) and game:GetFullName() report,\n"
+           "                               and the name quoted in a member miss on game. Default Place1.\n"
+        << "  --placeid <id>               What game.PlaceId and game.GameId report. Defaults to a real-looking\n"
+           "                               place id; must be non-zero, because a script that reads PlaceId\n"
+           "                               treats zero as \"not a real place\" and stops with an empty message.\n"
 
         << "  --debugger [file]            Single-step from the first instruction; [file] is the stop callback script.\n"
         << "  --sandbox                    Enable the Luau sandbox.\n"

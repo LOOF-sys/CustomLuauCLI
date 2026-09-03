@@ -569,14 +569,27 @@ do
     ok("ChildAdded fires", upper == kid)
     ok("childAdded is the SAME signal, and fires", lower == kid)
 
-    -- The StyleSheet accessors. This host models no StyleSheets, so nothing is
-    -- styled: nil and a signal that never fires is what a client gives for an
-    -- instance no rule applies to. Signatures from the dump, returns UNVERIFIED.
-    ok("GetStyled answers nil when nothing is styled",
-        parent:GetStyled("BackgroundColor3") == nil)
+    -- The StyleSheet accessors. These returns are now MEASURED (2026-08-30,
+    -- probes STYLED1/RESIM1) rather than taken from the API dump. The previous
+    -- expectations here were a documented guess and all three were wrong:
+    --
+    --   GetStyled answers the property's REAL VALUE, not nil -- a Frame answers
+    --   its BackgroundColor3 and a Part answers Transparency 0.
+    --   A property the class does NOT have RAISES, with backticks round the name.
+    --   The changed-signal is named "<Property>Changed", not
+    --   "StyledPropertyChanged:<Property>", and an unknown name raises with a
+    --   trailing full stop.
+    --
+    -- `parent` is a Folder, which has no BackgroundColor3 -- hence the raise.
+    ok("GetStyled answers the real value for a property the class has",
+        parent:GetStyled("Archivable") == parent.Archivable)
+    ok("GetStyled RAISES for a property the class lacks",
+        not pcall(function() return parent:GetStyled("BackgroundColor3") end))
     ok("GetStyled requires its name", not pcall(function() return parent:GetStyled() end))
     ok("GetStyledPropertyChangedSignal is a signal",
-        typeof(parent:GetStyledPropertyChangedSignal("BackgroundColor3")) == "RBXScriptSignal")
+        typeof(parent:GetStyledPropertyChangedSignal("Archivable")) == "RBXScriptSignal")
+    ok("GetStyledPropertyChangedSignal RAISES for an unknown name",
+        not pcall(function() return parent:GetStyledPropertyChangedSignal("BackgroundColor3") end))
     ok("StyledPropertiesChanged is a signal",
         typeof(parent.StyledPropertiesChanged) == "RBXScriptSignal")
 end

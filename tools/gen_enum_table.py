@@ -35,13 +35,78 @@ def load(offline=None):
         return json.loads(response.read().decode("utf-8"))
 
 
+# *** THE DUMP IS STALE, AND MEASURABLY SO. ***
+#
+# The docstring above says a live client returned 622 names on 2026-08-21 and
+# the dump held exactly those. That stopped being true. Re-measured 2026-09-03
+# through the Studio harness (probes ENUMCOUNT1 and ENUMFIX1): a client returns
+# 629, and the dump disagrees three different ways. Corrected here rather than
+# by hand-editing the generated header, so regenerating REPRODUCES the
+# measurement instead of silently reverting it.
+#
+# Re-measure before assuming any of this is still right: Roblox changed
+# SlimTranscoderStatus's items outright, so these will drift again.
+
+# Present on a client, absent from the dump entirely.
+MISSING_ENUMS = {
+    "AudioSampleFormat": [("Int16", 0), ("Float32", 1)],
+    "BranchStatus": [("Draft", 0), ("ReadyToMerge", 1), ("Merged", 2),
+                     ("Archived", 3)],
+    "MergeResolution": [("None", 0), ("UseSource", 1), ("UseTarget", 2),
+                        ("Manual", 3)],
+    "MergeStatus": [("None", 0), ("Loading", 1), ("Merging", 2)],
+    "PromptCreatePlatformContentResult": [
+        ("Success", 1), ("PermissionDenied", 2), ("Timeout", 3),
+        ("UploadFailed", 4), ("NoUserInput", 5), ("UnknownFailure", 6),
+        ("UGCValidationFailed", 7), ("ModeratedName", 8),
+        ("PurchaseFailure", 9), ("TokenInvalid", 10)],
+    "ScrollState": [("Idle", 0), ("Scrolling", 1)],
+}
+
+# Item lists the dump still gives in a pre-change form. SlimTranscoderStatus was
+# not merely extended -- the names AND values changed, so this replaces rather
+# than merges.
+REPLACED_ITEMS = {
+    "SlimTranscoderStatus": [("Unknown", 0), ("Transcoding", 1),
+                             ("Succeeded", 2), ("Failed", 3)],
+    "TeleportMethod": [("TeleportToSpawnByName", 0),
+                       ("TeleportToPlaceInstance", 1),
+                       ("TeleportToPrivateServer", 2),
+                       ("TeleportPartyAsync", 3), ("TeleportToVIPServer", 4),
+                       ("TeleportToInstanceBack", 5), ("TeleportUnknown", 6),
+                       ("Teleport", 7)],
+}
+
+# Renamed upstream, same items. A client has no Enum.SolidPrimitiveType at all
+# -- indexing it RAISES -- so the old name must not survive as an alias, the
+# same call the CollisionFidelity note in the header records.
+RENAMED_ENUMS = {"SolidPrimitiveType": "BasicMeshPartShape"}
+
+
+def apply_measured_overlay(enums):
+    """Reconcile the dump against what a live client actually reports."""
+    by_name = {name: items for name, items in enums}
+
+    for old, new in RENAMED_ENUMS.items():
+        if old in by_name:
+            by_name[new] = by_name.pop(old)
+
+    for name, items in REPLACED_ITEMS.items():
+        by_name[name] = list(items)
+
+    for name, items in MISSING_ENUMS.items():
+        by_name.setdefault(name, list(items))
+
+    return sorted(by_name.items(), key=lambda row: row[0])
+
+
 def collect(dump):
     enums = []
     for entry in dump.get("Enums", []):
         items = [(item["Name"], item["Value"]) for item in entry.get("Items", [])]
         enums.append((entry["Name"], items))
     enums.sort(key=lambda row: row[0])
-    return enums
+    return apply_measured_overlay(enums)
 
 
 def render(enums):

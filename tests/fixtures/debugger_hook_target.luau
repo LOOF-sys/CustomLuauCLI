@@ -1,4 +1,4 @@
--- Target for the xdebug hook/lock regression. The debugger callback hooks
+-- Target for the xdebug hook regression. The debugger callback hooks
 -- `probe` from debugger level while this script is stopped; everything after
 -- the stop observes what that hook did.
 local function original()

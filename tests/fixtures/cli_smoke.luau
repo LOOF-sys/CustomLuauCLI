@@ -474,6 +474,14 @@ if getgenv ~= nil then
 
     check("identity", function()
         expectType(identifyexecutor(), "string", "identifyexecutor")
+        -- *** TWO RETURNS: the NAME and the VERSION separately. *** The type
+        -- check above passes with either arity, so it never pinned this. The
+        -- API reference described it as one string reading "Potassium 2.0",
+        -- which a protector comparing against that literal would never match.
+        expect(select("#", identifyexecutor()), 2, "identifyexecutor returns name AND version")
+        expect((identifyexecutor()), "Potassium", "executor name")
+        expect((select(2, identifyexecutor())), "2.0", "executor version")
+        expect((getexecutorname()), (identifyexecutor()), "getexecutorname agrees")
         expectType(getgenv(), "table", "getgenv")
         getgenv().__smoke_marker = 7
         expect(__smoke_marker, 7, "getgenv writes reach the global scope")

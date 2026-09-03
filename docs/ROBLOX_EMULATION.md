@@ -14,6 +14,138 @@ The environment exposes that exact Instance-metatable identity to its debug-hook
 
 The compatibility layer includes common methods such as child/ancestor searches, `IsA`, clone/destroy, attribute APIs, pivot/bounds helpers, player queries, humanoid/tween/sound operations, and common service-specific calls. Unsupported members fail locally rather than falling through to a Roblox client.
 
+### Known gap: `TextService:GetTextSize`
+
+Not implemented, and **not for want of trying** -- it was measured against a
+real client (Studio harness, probe `TEXT2`) specifically to find out whether a
+captured table could stand in for it. It cannot, for three independent reasons:
+
+**Character widths do not add.** At size 16 in SourceSans:
+
+```
+t = 4.66666698   e = 6.66666698   s = 5.33333349   t = 4.66666698
+sum of the four = 21.3333344
+GetTextSize("test") = 20.6666679
+```
+
+The 0.667 difference is kerning, so a per-character table is not enough -- it
+would need per-PAIR data.
+
+**Width does not scale with the size.** The same string, same font:
+
+```
+size    8   ->  10.666667    ratio to size 16 = 0.516   (not 0.5)
+size   32   ->  40.6666679   ratio to size 16 = 1.968   (not 2)
+size   64   ->  80           ratio to size 16 = 3.871   (not 4)
+size  100   -> 125.333336    ratio to size 16 = 6.065   (not 6.25)
+```
+
+So a table would be needed per size as well as per character pair.
+
+**Every font differs, and not only in width.** `"test"` at size 16:
+
+```
+SourceSans  20.6666679 x 16      Code         32          x 16
+Arial       23.333334  x 16      Arcade       37.3333359  x 16
+Gotham      25.333334  x 16      LuckiestGuy  36          x 16
+RobotoMono  29.333334  x 16      Legacy       35.3333359  x 24
+```
+
+Note `Legacy`: a requested size of 16 answers a HEIGHT of 24.
+
+Together those need a font rasterizer with the real font files, not a lookup
+table. Two things about it **are** captured, and are recorded here so the next
+person does not have to re-measure:
+
+```lua
+-- the refusal an anti-tamper sample compares, verbatim
+GetTextSize('test', 16, Enum.Font.Unknown, ...)
+  --> Enum.Font.Unknown can't be passed to TextService:GetTextSize()
+
+GetTextSize("", 16, SourceSans, big)      --> 0, 16      (height, no width)
+GetTextSize("a
+b", 16, SourceSans, big)  --> 7.33333349, 32   (two lines)
+```
+
+**Leaving it absent is a deliberate choice, not an oversight.** An absent
+member raises `GetTextSize is not a valid member of TextService`, which any
+call detects; an implementation returning invented numbers is detectable too,
+by anything that compares a known value, and is harder to notice because it
+looks right. Given both are detectable, the absent one at least does not put a
+fabricated measurement into the emulator.
+
+### The place name and `--placename`
+
+`game.Name` reports `Place1` by default, and `--placename <name>` changes it:
+
+```powershell
+.\custom-luau.exe --roblox server ServerScriptService --placename "My Game" .\s.luau
+```
+
+One literal drives **four** surfaces, so they always agree:
+
+```lua
+game.Name                 --> Place1
+tostring(game)            --> Place1
+game:GetFullName()        --> Place1
+game.NoSuchProp           --> NoSuchProp is not a valid member of DataModel "Place1"
+```
+
+This used to answer the literal `Game`, on the stated grounds that a client does.
+It does not: a real client answers the **place's name**. Measured against a real
+client (Studio harness, probes `DMNAME1` and `INST1`), which answered `Place4`
+and then `Place5` as the place changed. `Game` is a string no client produces,
+which made it a fingerprint on its own.
+
+Because the name varies with the place there is no single right literal, so it
+is a flag. The default `Place1` is Studio's name for a fresh unsaved place --
+a string a client really does produce. **Set it if a sample checks the name.**
+An empty `--placename ""` is refused, for the same reason `--placeid 0` is: it
+would surface as `DataModel ""`, which no place produces either.
+
+A descendant's path still leaves the DataModel out, which a client also does:
+
+```lua
+part:GetFullName()        --> Workspace.Part123     (not Place1.Workspace.Part123)
+```
+
+### Place identity and `--placeid`
+
+`game.PlaceId` and `game.GameId` both report `2521313714` by default, and
+`--placeid <id>` changes them:
+
+```powershell
+.\custom-luau.exe --roblox server ServerScriptService --placeid 123456789 .\s.luau
+```
+
+Two things about this are deliberate.
+
+**It must be non-zero.** A protected build reads the id and treats a
+non-positive one as "not a real place":
+
+```lua
+local id = game.GameId
+if type(id) ~= "number" then ... end
+if not (id <= 0) then return end
+error("", 0)
+```
+
+That `error("", 0)` stops the run with an **empty message**, which is close to
+the worst diagnostic there is — nothing prints, nothing names a cause. So the
+default is never zero, and `--placeid 0` is refused at the command line rather
+than silently replaced: an explicit zero almost always means the caller's own id
+variable was empty, and saying so beats emulating a place that cannot exist.
+
+**The default is a real-looking id, not a small one.** A five-digit place id is
+a tell in its own right — nothing published sits down there — so a build reading
+`PlaceId` to decide whether it is running somewhere real gets a suspicious
+answer even though the value is technically valid.
+
+`PlaceId` and `GameId` are given the **same** value. On Roblox they are
+different things, a place versus the universe containing it; this host has
+always reported them equal, and separating them would mean a second flag and a
+second invented number.
+
 ## Datatypes and globals
 
 Implemented value userdata includes `Vector2`, `Vector3`, `Color3`, `UDim`, `UDim2`, `CFrame`, `Rect`, `NumberRange`, and interned `EnumItem` values. Common constructors, arithmetic, indexing, string conversion, and selected methods are provided.
@@ -65,12 +197,32 @@ their real members: `Ray` has `Origin`/`Direction`/`Unit` plus `ClosestPoint` an
 `Distance`, `Region3` has `CFrame`/`Size` plus `ExpandToGrid`, `TweenInfo` has
 all six members with Roblox's defaults (`1`, `Quad`, `Out`, `0`, `false`, `0`),
 and `Path2DControlPoint` has `Position`/`LeftTangent`/`RightTangent` across all
-three documented constructor overloads. `NumberSequence`, `ColorSequence`,
-`PhysicalProperties`, `Region3int16`, `Axes`, `Faces`, `DateTime`, `Font`,
-`PathWaypoint` and the two keypoint types are still placeholders that keep their
-constructor arguments readable by index -- but they are userdata carrying a
-`__type`, so `typeof` and `type` answer as they do on Roblox rather than
-reporting `table`.
+three documented constructor overloads.
+
+*** ONLY `Font` IS STILL A PLACEHOLDER. *** This sentence used to list eleven
+types as placeholders; ten of them have since been given their real members and
+the list was never updated. Verified by reading each one 2026-08-30:
+
+| datatype | members |
+|---|---|
+| `NumberSequence`, `ColorSequence` | `Keypoints` |
+| `NumberSequenceKeypoint` | `Time`, `Value`, `Envelope` |
+| `ColorSequenceKeypoint` | `Time`, `Value` |
+| `PhysicalProperties` | `Density`, `Friction`, `Elasticity`, ... |
+| `Region3int16` | `Min`, `Max` |
+| `Axes`, `Faces` | `X`/`Y`/`Z` and the six face booleans |
+| `DateTime` | `UnixTimestamp`, `UnixTimestampMillis` |
+| `PathWaypoint` | `Position`, `Action`, `Label` |
+
+`Font` alone still raises on `Family`, `Weight` and `Style`, and keeps its
+constructor arguments readable by numeric index instead. It also ACCEPTS a bad
+weight where a client raises `Invalid value for enum 'FontWeight'` -- a silent
+divergence, unlike the raising members. It has not been implemented because its
+member set and tostring shape have never been captured, and inventing them is
+how DockWidgetPluginGuiInfo got its overflow rule wrong until a capture fixed it.
+
+All of them are userdata carrying a `__type`, so `typeof` and `type` answer as
+they do on Roblox rather than reporting `table`.
 
 `tostring` matches Roblox's formatting, which is `%g` per component rather than
 `%f`: `Vector3.new(1, 2, 3)` is `1, 2, 3`, not `1.000000, 2.000000, 3.000000`.
@@ -160,17 +312,155 @@ as building:
 Both passed an existence-and-type probe. The tests now assert the *firing* and the
 *following*.
 
-#### Do not bulk-fill
+#### Do not bulk-fill by INVENTION — bulk-CAPTURE is a different thing
 
-Across all 90 instantiable classes the host models, **1,355 reachable members are
-still absent** — none of them on any surface the samples touch. Closing them would
-mean inventing values or simulating physics, and that trades a loud failure for a
-quiet wrong one. Where a value is genuinely unmeasured, prefer
-present-with-a-documented-default over raising (raising aborts a script that runs
-on a client) but label it unverified in the source and the test, as
-`HttpService.HttpEnabled` is.
+The rule is about where the values come from, not how many you add at once.
 
-`repro/host_surface_gap.txt` lists the remaining rows.
+**Inventing** a default trades a loud failure for a quiet wrong one and is still
+forbidden. **Capturing** one is just measurement done efficiently, and the probe
+harness makes it cheap: a single probe can read several hundred absent members off
+a live client in one round trip. Done that way, the gap closes without a single
+value being guessed.
+
+**A canary count is meaningless without the SCOPE it was measured over.**
+Against 90 probed classes the canary went from 2,079 absent members to 881 —
+properties 706 → 6, events 117 → 0, all from captured values, leaving 875
+functions.
+
+Re-run today the same host reports **2,682 absent across 318 classes**, and
+nothing about its member surface changed. The cause is the canary's own
+definition of what it should probe: `modelled_classes()` infers the host's
+class list by regex over the `{"Child", "Parent"}` pairs in
+`RobloxModel.cpp`. Adding 433 inheritance edges — work aimed at `IsA`, which
+went from 259 wrong relationships to 0 — silently widened the probe by 228
+classes, each contributing a member surface the host has never modelled.
+
+Both numbers are correct. They measure different things, and only one of them
+was ever about the host getting worse.
+
+**The instrument moved, not the subject, and no test could have said so** —
+every generated table still agreed with the host and the whole suite passed
+either way. Two habits catch this:
+
+- **Read the provenance line before hunting a cause.** The fixture header
+  carries `sha256 <hash> (N enums, M classes)` for the dump it came from. When
+  the count jumped, the natural inference was that the API dump had been
+  swapped; the stamp was identical on both sides and said plainly that it had
+  not. An hour went into the wrong explanation because the refutation was in a
+  header nobody read.
+- **Quote a canary number with its class count, not alone.** "881" and "2,682"
+  describe the same host.
+
+Whether `modelled_classes()` *should* track the inheritance table is a real
+question and is deliberately left open: knowing a class's parent is not the
+same as modelling its members, so the wider scope reports genuine absences on
+classes this host only ever claimed an `IsA` edge for.
+
+What remains is the function side, which is not a
+capture problem: those need network calls, CSG, animation and data persistence
+this host has nothing to perform. **Do not stub them** — a method that exists and
+cannot do its job is a worse tell than a missing one, because the failure moves
+somewhere else.
+
+Where a value is genuinely unmeasured, prefer present-with-a-documented-default
+over raising (raising aborts a script that runs on a client) but label it
+unverified in the source and the test, as `HttpService.HttpEnabled` is.
+
+Four member types could not be seeded through the model's property map at all —
+`Content`, `BrickColor`, `NumberSequence`/`ColorSequence` and `Font` — and were
+held back on the grounds that "the model has no such type". That reasoning was
+wrong: `BasePart.BrickColor` has exactly the same problem and has always worked,
+because it is served as a **computed view** from the environment layer. All four
+now take that route.
+
+### The REVERSE audit: members this host wrongly ANSWERS
+
+The forward probe above finds members a client has and this host lacks. The
+reverse direction — members this host answers that a client refuses — is the one
+that actually gets an emulator caught, and nothing finds it by accident: no
+sample was failing, and no test covered it.
+
+Run it by asking the dump what a class should **not** have, then reading each one:
+
+```
+for every scriptable member of every class in the dump
+    that CLS does not have (directly or by inheritance)
+        read it off an instance of CLS
+        anything that answers is a leak
+```
+
+Four surfaces, all now at zero, and every one of them was leaking:
+
+| surface | was | now |
+|---|---|---|
+| methods on the wrong class | 128 of 183 names | 0 |
+
+**Every one of those four audits was under-powered, and each hid real
+defects.** They were rebuilt from the dump on 2026-08-31 to cover every
+creatable class plus every service the dump names — 684 targets instead of a
+hand-picked 18 to 23:
+
+| surface | old scope | new scope | found by widening |
+|---|---|---|---|
+| methods | 14 reads, 1 class | 859,313 pairs, 684 classes | the `game` blind spot |
+| events | 4,747 reads, 18 classes | 184,101 reads, 684 classes | `Path2D.SelectionChanged` |
+| properties | 37,237 reads, 23 classes | 1,114,911 reads, 684 classes | **42 leaks** |
+| `IsA` | 724, **positive only** | 1,426 + **317,633 negative** | **3 wrong edges** |
+
+All four now read zero. The residual rows are name lookup finding a *child*:
+`workspace.LocalPlayer`, and `game.Chat` once the audit has itself called
+`GetService("Chat")`. Reading `obj[name]` cannot tell a member from a child, and
+on a real client services genuinely are children of `game`.
+
+**The `IsA` audit is the one worth dwelling on**, because it reported "0 of 724
+wrong" while three edges were wrong the whole time. It only ever checked that
+relationships which *should* hold *do*. It never asked the opposite question —
+whether a class claims an ancestor it has no right to — and that is the
+direction that matters, because the class then answers an entire surface a
+client refuses. `Path2D` was claiming `GuiBase2d`, its own **sibling**, and so
+answered the three Absolutes, `AutoLocalize`, `Localize`,
+`RootLocalizationTable`, four `SelectionBehaviour` properties, `SelectionGroup`
+and `SelectionChanged`.
+
+**An audit that can only confirm is not an audit.** Whenever one of these
+reports zero, check which half it is measuring before believing it.
+
+The method row deserves a caveat, because for a while it was the weakest of the
+four. The audit behind it read **14 names on a single Part** — next to 4,747
+reads for events, that is not a measurement, it is a spot check. Rebuilt from
+the dump it now reads **465,763 (class, method) pairs across 372 classes**, and
+still reports zero leaks.
+
+Two bugs in the first version of that wider audit are worth keeping, because
+both made a correct host look broken:
+
+- **`Deprecated` is not absent.** A deprecated member with no security is still
+  present and callable — `BasePart.GetRenderCFrame`,
+  `Humanoid.GetPlayingAnimationTracks`, `InputAction.Fire`. Excluding them made
+  16 correct answers look like leaks.
+- **A name can be a method on one class and a property on another.**
+  `DataModel.IsLoaded` is a method; `ImageLabel.IsLoaded` is a property.
+  `Seat.Sit` is a method; `Humanoid.Sit` is a property. Reading `obj[name]`
+  cannot tell them apart, so a class must be excused for any name it holds in
+  *any* member kind.
+
+Both would have been reported as 22 host defects. Neither was.
+| properties on the wrong class | 19 across 24 classes | 0 |
+| events on the wrong class | **1,655 of 4,747 reads** | 0 |
+| `IsA` relationships | 259 of 724 wrong | 0 |
+
+The events case is the worst of the four and not because of the count: a script
+can *connect* to a signal that should not exist and then simply never fire, which
+reads as a bug in the script rather than as a missing member.
+
+**Both directions must be asserted on every fix.** Over-scoping is the obvious
+failure mode: scoping `Changed` to the class the dump names refused
+`part.Changed` everywhere, because `Changed` is declared on `Object`, the root
+above `Instance`. The positive half of the test caught it on the first run.
+
+One known false positive: `workspace.LocalPlayer` answers, but as a **child**
+named `LocalPlayer`, which is ordinary Roblox name lookup and not a leak. An
+audit that reads `obj[name]` finds children too.
 
 ### Values that look computed and are not
 
@@ -243,25 +533,151 @@ Two more renderings worth knowing:
 The general rule is the one above: **score a candidate rendering against every
 captured row, not the rows that motivated it.**
 
+#### ...and so is the spelling of INFINITY and NaN
+
+The same seam runs through the non-finite values, and it splits them THREE ways.
+Measured 2026-08-31 (probes INFFMT / NANFMT):
+
+```
+Vector2, UDim, UDim2, Rect, CFrame    INF   -INF   NAN
+Vector3, plain numbers                inf   -inf   nan
+Color3, NumberRange                   inf   -inf   -nan(ind)
+```
+
+NaN carries no sign anywhere: `tostring(-(0/0))` is `nan`, and
+`Vector2.new(0/0, -(0/0))` is `NAN, NAN`.
+
+*** THE THIRD ROW IS A TRAP AND IT WAS NEARLY "FIXED". *** `-nan(ind)` is an
+MSVC spelling. Seeing it come out of this host reads exactly like a platform
+artifact leaking through -- and it is not one. **A real client prints it too,
+because Roblox is built with MSVC as well.** The host already matched; changing
+it would have manufactured a divergence out of correct behaviour. Only the five
+uppercase datatypes were ever wrong.
+
+The same trap caught `debug.info(math.huge, "f")`, which raises
+
+```
+invalid argument #1 to 'info' (level can't be negative)
+```
+
+Infinity is not negative, so the message looks plainly wrong. A client answers
+exactly that, for `math.huge`, `-math.huge` and `nan` alike. **Both of these
+look like obvious bugs on inspection and neither is.** Measure before believing
+your reading of a message -- the emulator is allowed to be as odd as the thing
+it emulates, and usually has to be.
+
+#### Many numeric properties CLAMP on write, and a write can be REFUSED
+
+Assigning to a numeric property does not always store what you gave it. A sweep
+of 194 numeric members found **84 that transform the value**, and this host
+stored the raw number for all but two of them -- silently, because an
+out-of-range stored number raises nothing and reads back looking deliberate.
+
+The bounds are per property and measured, never derived from what a plausible
+range would be:
+
+```
+Camera.FieldOfView          [1, 120]        SurfaceGui.PixelsPerStud  [1, 10000]
+AudioFader.Volume           [0, 3]          AudioFilter.Frequency     [20, 22000]
+AudioEqualizer.HighGain     [-80, 10]       AudioPitchShifter.Pitch   [0.5, 2]
+```
+
+**The non-finite cases cannot be derived from the bounds** and are stored per
+property, because the client is not consistent about them. All three of these
+occur:
+
+```
+AlignOrientation.MaxAngularVelocity   nan -> 0     clamped to the low bound
+Atmosphere.Density                    nan -> nan   stored as-is
+AirController.MoveSpeedFactor         nan -> 1     REFUSED; the value stands
+```
+
+*** THE THIRD KIND IS A TRAP, AND IT COST TWO WRONG ANSWERS. *** A refused write
+leaves the property at whatever it already held. Probe it with a REUSED object
+and you cannot tell that from a clamp -- the reading is just whatever the
+previous assignment left behind. A first probe assigned a sequence to one
+camera, `-inf` left it at 1, the `NaN` that followed was refused, and the
+leftover 1 was recorded as "NaN clamps to 1". It does not: on a fresh camera
+NaN leaves the default 70 untouched.
+
+**Measure one fresh instance per assignment.** It is the only way to separate
+"clamped to a value that happens to equal the default" from "refused". Where the
+two coincide they are indistinguishable, and then it does not matter which you
+implement.
+
+A second lesson from the same work: the first sweep took **one property per
+class** and so covered 194 of 934 numeric members. Replacing a hand-written
+`SurfaceGui.PixelsPerStud` rule with the generated table therefore un-clamped
+it, because the sweep had never measured it. **A generated table silently drops
+whatever the generator did not look at**; check its coverage against the full
+set before deleting the code it replaces.
+
+#### Constructors do not share a convention either
+
+Each one had to be measured on its own, and they disagree:
+
+```
+Rect.new         SORTS its corners, componentwise
+NumberRange.new  RAISES "NumberRange: invalid range"
+Color3.new       neither -- Color3.new(2, -1, 0.5) keeps all three
+BrickColor.new   falls back to Medium stone grey (both -1 and 99999)
+```
+
+`Rect.new(-3, 4, -9, 1)` answers `-9, 1, -3, 4`, whose corners are **neither of
+the points passed in** -- that is what rules out a whole-point swap in favour of
+a componentwise min/max. It also accepts only 0, 2 or 4 arguments, and two
+arguments is the *Vector2* overload, so two numbers is a type error rather than
+an arity one.
+
+`Color3.fromHSV` neither wraps the hue nor clamps saturation and value, and its
+two edges are asymmetric: the sector index is **clamped above at 5** rather than
+taken modulo 6, while a **negative** index matches no case at all and the result
+stays black. That model was fitted to nine measured points and then checked
+against five it had not been fitted to -- all five exact, including
+`fromHSV(3, 1, 1)` giving `1, 0, -12`. **A model tested only on the data that
+produced it proves nothing.**
+
+`custom-luau-ctor-format-runtime` pins all 46 rows.
+
 ### Roblox's library additions
 
 Roblox adds members to two stock Luau libraries, and this host adds the same
 ones.
 
-`utf8` gains `nfcnormalize`, `nfdnormalize` and `graphemes`. The normalisers are
-real canonical normalisation, not stubs: full decomposition, canonical ordering
-of combining marks by combining class, and canonical composition for NFC.
-Hangul composes and decomposes arithmetically; everything else uses the tables
-generated into `src/UnicodeNormTable.hpp` by `tools/gen_unicode_norm_table.py`
-from the Unicode Character Database. So `utf8.nfcnormalize("é")` is
-`"é"`, `utf8.nfdnormalize("é")` is `"é"`, and the singleton
-`U+212B` normalises to `U+00C5`.
+`utf8` gains `nfcnormalize`, `nfdnormalize` and `graphemes`. These are real
+decomposition and composition, not stubs -- but they are **not** standard
+Unicode normalisation, because a real client's are not either. Hangul composes
+and decomposes arithmetically; everything else uses the tables generated into
+`src/UnicodeNormTable.hpp` by `tools/gen_unicode_norm_table.py`.
+
+**Three measured deviations from the standard, all reproduced deliberately**
+(captured 2026-09-03 through the Studio harness, probes NORM1/NORM2/NORM3, and
+pinned by `tests/unicode_normalize_runtime.cmake`):
+
+- `nfdnormalize` writes a **NUL codepoint** after expanding a *singleton* -- a
+  codepoint whose primary canonical decomposition is one codepoint. It is
+  positional and one per singleton, not a terminator: `"a" U+2126 "b"` gives
+  `61 CE A9 00 62`, and `U+2126 U+212B` gives `CE A9 00 41 CC 8A 00`. A
+  non-singleton gets none: `U+00E9` gives `65 CC 81`. `utf8.len` counts the NUL
+  and `nfd(nfd(x))` keeps it, so it is a real codepoint, not a stray byte.
+- `nfcnormalize` never expands a singleton at all, so `U+212B` comes back as
+  `U+212B` where the Unicode answer is `U+00C5`.
+- **Neither direction does canonical ordering.** `"q" U+0307 U+0331` comes back
+  unchanged, though `U+0331` has the lower combining class.
 
 This matters more than it looks. A pass-through implementation returns its input
 unchanged, which is correct only for already-normalised text -- and obfuscators
 specifically feed decomposed text through these functions because a host that
-passes it through is caught by a single length check. Verified against Python's
-`unicodedata` over 14,426 strings in both directions.
+passes it through is caught by a single length check. A Luraph v14.8 sample
+calls both and DIGESTS the answers, so a "more correct" answer is a wrong digest
+rather than a harmless improvement.
+
+*** THE ORIGINAL WAS VERIFIED AGAINST THE WRONG ORACLE. *** It was checked
+against Python's `unicodedata` over 14,426 strings in both directions -- that is
+the STANDARD, not the thing being emulated. It agreed with the standard on all
+14,426 and still differed from a real client on ten of the seventeen rows that
+were eventually measured. An oracle that is not the emulated system confirms
+only that the code is self-consistent.
 
 `graphemes` iterates grapheme clusters, yielding each cluster's start and end
 byte offsets. Full UAX #29 segmentation needs data this host does not carry, so
@@ -295,10 +711,20 @@ detectable:
   `NumberRange` raise. `NumberRange.new()` with no argument raises.
 - **Unknown members throw on every Roblox object**, not just Instances and
   datatypes: `RBXScriptSignal` and `RBXScriptConnection` included.
-- **Argument errors omit the function name.** Roblox reports
-  `invalid argument #2 (Vector3 expected, got string)` with no `to '<fn>'`
-  clause, so the emulator does too -- naming the closure would leak internal
-  names that do not exist on Roblox.
+- **Whether an argument error names the function DEPENDS ON THE PATH, and this
+  used to be written as a blanket rule.** Both forms are measured against a real
+  client, and the emulator reproduces both:
+
+  ```
+  part[{}]        invalid argument #2 (string expected, got table)
+  Rect.new(1, 2)  invalid argument #1 to 'new' (Vector2 expected, got number)
+  ```
+
+  The MEMBER-KEY path omits the clause -- naming it would leak `__index`, which
+  does not appear on Roblox. CONSTRUCTORS keep it: `to 'new'` is what a client
+  prints (captured 2026-08-31, probe RECTHSV). Reading the old blanket rule and
+  "fixing" the constructor messages to match it would manufacture a divergence
+  out of correct behaviour.
 
 The environment registers `game`, `workspace`, `script`, services, `Instance`, Roblox datatype constructors, `Enum`, signals/connections, `require` for local ModuleScripts, `task`, `wait`, `warn`, and JSON/GUID helpers. `--executor` additionally registers the function and alias surface exercised by the upstream [UNC environment check](https://raw.githubusercontent.com/unified-naming-convention/NamingStandard/refs/heads/main/UNCCheckEnv.lua), including closure/debug helpers, virtual files, crypt/base64 names, request aliases, Drawing, and WebSocket.
 
@@ -348,6 +774,140 @@ cancel what it scheduled -- the game is still there to fire the timer. The cost
 is that a script scheduling a long delay holds the process for that long, so a
 harness timing how long a script takes to "finish" is timing the timer rather
 than the script. `task.cancel` on the handle releases it immediately.
+
+### The record datatypes
+
+Beyond the value userdata above, a set of datatypes is modelled as *records*:
+`Ray`, `TweenInfo`, `NumberSequence`, `ColorSequence`, `PhysicalProperties`,
+`Region3`, `Axes`, `Faces`, `DateTime`, `Font`, `PathWaypoint`,
+`Path2DControlPoint`, `BrickColor`, `RaycastResult`, `Vector2int16`,
+`Vector3int16`, `OverlapParams`, `RaycastParams`, and the six below. Each gets
+its own metatable, so `typeof` reports the datatype name and two records of
+different types never compare equal. Equality is **componentwise**, never a
+comparison of formatted strings — see *Formatting and equality* above.
+
+Six of these were registered by NAME ONLY until 2026-08-30: `typeof` was right
+and everything reachable *through* them was a guess. They were captured from a
+real client and implemented. The details matter because none of these defects
+*raised* — a guest got a plausible wrong answer instead of an error.
+
+| datatype | what a client has | what this host had |
+| --- | --- | --- |
+| `Content` | `none`, `fromUri`, `fromAssetId`, `fromObject` | a `new` a client does **not** have, and none of the four |
+| `RotationCurveKey` | five members | constructed, then refused every read |
+| `FloatCurveKey` | 2 **or** 3 arguments; unset tangents are `nil` | demanded 3; tangents were `0` |
+| `SecurityCapabilities` | a real set type; `Instance.Capabilities` is one | `Instance.Capabilities` was `number 0` |
+| `CatalogSearchParams` | fourteen writable members | none; every write refused |
+| `DockWidgetPluginGuiInfo` | tostring is the only observable | tostring was the type name |
+
+`SharedTable` is the one still outstanding. It constructs and then raises on
+every index — a **loud** failure rather than a wrong answer, which is why it is
+safe to leave. Doing it properly means a new object type: its keys are arbitrary
+(including numbers, so a string-keyed store would collide `s[1]` with `s["1"]`),
+it is opaque to `pairs`/`next`/`ipairs`/`rawget`, `#` raises rather than
+answering, and it carries eight statics plus a frozen state.
+
+#### Three things worth knowing about the record datatypes
+
+**The missing-member message is not uniform.** Reading a member that does not
+exist gives a quoted name on some types and a bare one on others, on the same
+client in the same run:
+
+```
+'RotationValue' is not a valid member of RotationCurveKey      quoted
+'NOT_A_REAL_MEMBER' is not a valid member of CatalogSearchParams
+'InitialDockState' is not a valid member of DockWidgetPluginGuiInfo
+Value is not a valid member of Content                          bare
+Capabilities is not a valid member of SecurityCapabilities      bare
+```
+
+Two reflection paths inside a client produce the two forms. Do not unify them.
+
+**Neither is the enum-argument message.** A bad enum argument produces at least
+three different sentences, and which one appears is a property of the
+*datatype*, not of the enum:
+
+```lua
+FloatCurveKey.new(0, 5, "Cubic")   --> Invalid value for enum 'KeyInterpolationMode'
+SecurityCapabilities.new("Run...") --> Invalid value for enum 'SecurityCapability'
+TweenInfo.new(1, "Quad")           --> TweenInfo.new second argument expects Enum.EasingStyle input
+PathWaypoint.new(Vector3.new(), "Walk")  --> accepted, DISCARDED, no error at all
+```
+
+Note the last one: two datatypes do not refuse a string in the first place, so
+the strict wording cannot simply be applied everywhere.
+
+*** "DISCARDED", NOT "COERCED" -- the distinction is measurable. ***
+`PathWaypoint.new(v, "Jump")` answers `Walk`, not `Jump`: the argument is
+thrown away and the DEFAULT is kept. A probe that only tries `"Walk"` cannot
+tell discard from coercion, because `Walk` is also the default -- which is
+exactly how this line came to say "coerced". A number and a boolean are
+discarded the same way, and `Axes` behaves identically.
+
+TweenInfo is the opposite and is not uniform either: a bad STRING raises its
+sentence, but a NUMBER is coerced BY VALUE, truncating toward zero
+(`TweenInfo.new(1, 2.9)` is `Back`, value 2), and only an out-of-range number
+is refused. An OMITTED argument takes the default; an EXPLICIT `nil` is
+REFUSED. The sentence names the ordinal, so argument 3 says "third argument
+expects Enum.EasingDirection input". All measured 2026-08-30 and pinned in
+`tests/enum_argument_fidelity_runtime.cmake`.
+
+**A member can exist and still read `nil`.** `FloatCurveKey.new(0, 5).LeftTangent`
+is `nil` on a client, but the member is *present* — it can be written, and
+writing it makes it read back. That is different from an absent member, which
+raises. `Content.none.Uri` is the same shape. A model that only distinguishes
+"has a value" from "raises" gets this class wrong.
+
+#### The int32 conversion is shared
+
+`DockWidgetPluginGuiInfo`'s sizes follow exactly the rule documented for
+`UDim.Offset` above: truncate toward zero, and answer `-2147483648` for anything
+out of range. Measured independently on both, which is good evidence it is one
+conversion inside a client rather than two coincidences:
+
+```lua
+DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, true, true, 1e10, 0, 0, 0)
+--> FloatingXSize:-2147483648        NOT 1410065408, which a modular wrap gives
+```
+
+The two candidate rules produce visibly different numbers, so this is pinned in
+the test suite rather than left to reasoning.
+
+### `InstanceHandle`
+
+A global this host did not have at all until 2026-08-30. An anti-tamper sample
+reads it, and with the global absent the call failed as `attempt to index nil
+with 'new'` rather than the sentence a client gives -- so its ABSENCE was the
+tell, not its presence.
+
+Captured against a real client (probe `IHANDLE1`):
+
+```lua
+local h = InstanceHandle.new(part)
+typeof(h)                       --> InstanceHandle
+tostring(h)                     --> the wrapped instance's NAME
+h:Get()                         --> the instance itself (rawequal to it)
+h == part                       --> false   -- a handle is not its instance
+h == InstanceHandle.new(part)   --> true    -- but two handles on ONE instance
+                                --            compare equal, so __eq is by the
+                                --            wrapped instance, not by identity
+InstanceHandle.new(part, 2)     --> accepted; the extra argument is ignored
+```
+
+`h:Get()` still answers after `part:Destroy()`: the handle keeps the instance
+alive rather than holding a weak reference.
+
+Member access is refused in both directions, and a **write to a member that
+reads fine** is refused the same way rather than as a read-only error:
+
+```lua
+h.NoSuchMember   --> NoSuchMember is not a valid member of InstanceHandle
+h.Get = 1        --> Get is not a valid member of InstanceHandle
+```
+
+The two constructor refusals use **different verbs** -- `requires` when the
+argument is absent, `expects` when it is the wrong type. That distinction is the
+detail a guess gets wrong.
 
 ## The script environment
 
@@ -430,25 +990,81 @@ Both are ordinary filled tables. `pairs` lists every entry -- nothing is hidden
 behind `__index` the way `getfenv()` hides the host -- so a script can walk
 either half and see exactly what it holds.
 
-Both are live. They are not snapshots of the environment; they *are* the
-environment, so editing one changes what running code sees:
+Writing to either half reaches running code, in both directions -- adding a name,
+rewriting one that already exists, and deleting one:
 
 ```lua
-getgenv().hookfunction = nil
-hookfunction(f, g)   --> attempt to call a nil value
+getgenv().myFlag = 42
+print(myFlag)             --> 42
+getgenv().myFlag = nil
+print(myFlag)             --> nil
+
+getgenv().isfolder = function() return "NEW" end
+isfolder("x")             --> "NEW"
 
 getrenv().print = function(...) warn("PATCHED:", ...) end
-print("hello")       --> [Roblox warning] PATCHED: hello
-
-getgenv().myFlag = 42
-print(myFlag)        --> 42
+print("hello")            --> PATCHED: hello
+getgenv().hookfunction = nil
+type(hookfunction)        --> "nil"
 ```
 
-The globals table itself is emptied and resolves through both halves in turn,
-which is what makes a removal a real removal rather than a table edit nothing
-reads. The links are plain tables rather than an `__index` function, so anything
-that walks an `__index` chain -- the debugger's environment snapshot, the
-`--envdump` collector -- still sees the whole environment.
+#### Why that needed fixing, and why the first diagnosis was wrong
+
+Rewriting an existing global used to do nothing, *silently*: the write landed,
+`getfenv().print` read back the new function, and every `print(...)` call site
+kept invoking the original. This documentation previously blamed the table
+structure and called the two halves "mirrors, not the environment itself".
+
+**That diagnosis was wrong, and it was wrong in the way that is easiest to miss:
+it explained the symptom.** The tables were never mirrors. `getfenv().print`
+already answered the patched value, which should have ruled the mirror theory
+out on the evidence that was already in the document.
+
+The real cause is one level down, in the VM. Luau resolves a global like `print`
+**once, at load time**, into a constant slot, and `LOP_GETIMPORT` then serves
+that constant for the life of the chunk:
+
+```
+lvmload.cpp    if (L->gt->safeenv)                        -- resolve imports eagerly
+lvmexecute.cpp if (!ttisnil(kv) && cl->env->safeenv)      -- and keep serving them
+```
+
+Nothing in Luau clears `safeenv` on an ordinary table write, so a script could
+change the environment while every already-compiled call site went on reading a
+cached constant. The tell was an ordering artifact: a call site placed *after*
+any `getfenv()` call did observe the patch, because Luau's own `luaB_getfenv`
+calls `lua_setsafeenv(L, -1, false)` for exactly this reason.
+
+`getgenv()` and `getrenv()` are the same kind of primitive -- they hand a script
+a live environment table -- so they now take the same precaution. Clearing the
+flag is retroactive: the runtime check fails, `GETIMPORT` falls back to the full
+metatable walk, and call sites compiled *before* the call see the patch too.
+
+**The cost is real and worth knowing if you are timing anything.** A script that
+touches either half gives up Luau's import and builtin fastcall paths for the
+rest of the run. Measured on a deliberately worst-case loop -- three million
+iterations of nothing but `math.floor` and a string length, which is close to
+pure fastcall:
+
+```
+without getgenv()   0.035s  0.036s
+after getgenv()     0.173s  0.169s      ~4.8x
+```
+
+Ordinary code is nowhere near that ratio, because the fast paths cover a small
+part of what a real sample does, and the absolute cost is 0.17s for three
+million iterations. But if you are comparing CPU time against wall time to tell
+"busy" from "asleep", note the baseline shifts the moment a sample calls
+`getgenv()` -- which obfuscated executor scripts do early and routinely.
+
+It is still the right trade. A write that succeeds, reads back correctly, and
+does not take effect is the worst failure this host can have, because there is
+nothing for a script to detect and nothing for it to report. Correct and slower
+beats fast and silently wrong.
+
+`custom-luau-global-patch-runtime` asserts all four behaviours, and its negative
+half asserts that *injecting* a new name -- which always worked, and is the
+commoner pattern -- was not traded away for the fix.
 
 #### Two `_G` tables
 
@@ -469,8 +1085,46 @@ getrenv()._G.mine, getrenv()._G.theirs   --> nil, roblox
 `shared` is not split: there is one table, on the Roblox side, listed in
 `getrenv()`. Neither `_G` nor `shared` has a metatable, matching Roblox.
 
-Without `--executor` there is no split, and both functions answer with the one
-global table.
+Without `--executor` there is no split because **`getgenv` and `getrenv` do not
+exist at all** -- they are part of the executor surface, so a plain run, a
+`--roblox local` run and a `--roblox server` run all read `nil` for both names.
+They do not fall back to answering with the one global table; calling either is
+`attempt to call a nil value`. Use `getfenv(0)` when you need the environment in
+a non-executor mode.
+
+### The local player
+
+`Players.LocalPlayer` exists in every mode and answers:
+
+```lua
+LocalPlayer.Name                   --> petduplicatordude
+LocalPlayer.DisplayName            --> petduplicatordude
+LocalPlayer.UserId                 --> 4484524399
+LocalPlayer.AccountAge             --> 913
+LocalPlayer.CharacterAppearanceId  --> 4484524399
+LocalPlayer.Character.Name         --> petduplicatordude
+LocalPlayer:GetFullName()          --> Players.petduplicatordude
+```
+
+The name and account age used to be `LocalPlayer` and `0`, which were both
+**impossible values**: no account is called `LocalPlayer`, and no account is zero
+days old. A sample reading either got something it could recognise as a stand-in,
+and protectors read both — `Name` for per-user gating, `AccountAge` for the
+"new account" heuristics that gate free trials.
+
+`LocaleId` stays **empty**, and that is measured rather than missing: a live
+client returns an empty string for it (`studio-harness/PLAYER1.txt`). It looks
+wrong beside `LocalizationService.RobloxLocaleId`, which is `en-us` — but those
+are different things, and `tests/fixtures/missing_members.luau` pins the empty
+value with 27 other captured `Player` defaults.
+
+`AccountAge` is set on the **local** player only, the same way `UserId` is. The
+class default for any other `Player` stays `0`, so `Instance.new("Player")` is
+unchanged.
+
+The character model is named after the player, as on Roblox, so it tracks the
+name rather than repeating a literal. `Players.localPlayer` resolves too, as the
+lowercase alias does on a client.
 
 ### Locked metatables
 
@@ -502,6 +1156,19 @@ are all present in both `--roblox` and `--executor`:
 | Values | `typeof`, `warn`, `ypcall`, `version`, `printidentity` |
 | Singletons | `settings()`, `stats()`, `UserSettings()`, `DebuggerManager()`, `PluginManager()` |
 | Properties | `Enum`, `game`, `script`, `shared`, `workspace` |
+
+The **capitalised legacy aliases** are present too, and were missing from the
+table above for a long time even though the binary has always had them:
+
+| | |
+|---|---|
+| Legacy aliases | `Delay`, `Spawn`, `Wait`, `ElapsedTime`, `Version` |
+
+They work exactly as their lowercase counterparts do — `Version()` returns the
+same version string, `Spawn(f)` schedules `f`, `ElapsedTime()` returns a number.
+Each is a **distinct function object** from its lowercase form here
+(`Wait ~= wait`), so a guest that compares the two sees two functions rather
+than one aliased name.
 
 Each singleton getter returns the **same object** on every call, as on Roblox:
 
@@ -1446,8 +2113,15 @@ loadstring("return 1")   --> script.lua:2: loadstring() is not available
 
 -- any mode: a binary chunk is compiled as source and fails there
 loadstring("LuaP")
---> nil, [string "LuaP"]:1: Expected identifier when parsing expression, got ''
+--> nil, [string "LuaP"]:1: Incomplete statement: expected assignment or a function call
 ```
+
+The part that is **this host's** behaviour is that a binary chunk is never
+recognised as bytecode: it goes to the compiler as source text and fails to
+parse, returning `nil` plus a message prefixed `[string "LuaP"]:1:`. The
+wording after that prefix is the **Luau parser's** and moves with the Luau
+version -- the line above was captured from an older one and read `Expected
+identifier when parsing expression`. Match the prefix, not the sentence.
 
 The chunk name defaults to the source, which Luau renders as `[string "..."]`,
 matching Roblox. Passing a second argument overrides it.

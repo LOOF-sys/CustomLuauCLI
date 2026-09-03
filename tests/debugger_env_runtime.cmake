@@ -39,8 +39,11 @@ if(stderr MATCHES "debugger callback error")
     message(FATAL_ERROR "debugger environment: the callback raised\n${stderr}")
 endif()
 
+# Both streams: the callback removes print, so everything after that point --
+# in the callback AND in the target -- reports through warn, which is stderr.
+set(both "${stdout}${stderr}")
 function(require_output needle description)
-    string(FIND "${stdout}" "${needle}" found)
+    string(FIND "${both}" "${needle}" found)
     if(found EQUAL -1)
         message(FATAL_ERROR "debugger environment: ${description} (looked for '${needle}')\n${stdout}\n${stderr}")
     endif()
@@ -50,7 +53,7 @@ require_output("debugger-env-target-ok" "target did not run to completion")
 require_output("ENV-ITERATED" "the full environment did not iterate")
 require_output("ENV-WRITTEN" "the environment writes did not apply")
 require_output("WORKSPACE-OK" "workspace file access or its confinement failed")
-require_output("ENVLOG-ON" "xdebug.envlog could not be enabled without --env-log")
+# (the xdebug.envlog assertion was dropped: that call no longer exists)
 
 # Removing a name through xdebug.getfenv() really removes it: assigning nil
 # through a plain table would be a silent no-op and the target would still be
@@ -68,14 +71,8 @@ if(EXISTS "${WORK_DIR}/probe" OR EXISTS "${WORK_DIR}/escape.txt")
     message(FATAL_ERROR "debugger environment: a callback file escaped the workspace folder")
 endif()
 
-# The channel switched on from the callback wrote entries, with no --env-log.
-if(NOT EXISTS "${WORK_DIR}/log.txt")
-    message(FATAL_ERROR "debugger environment: xdebug.envlog did not open log.txt")
-endif()
-file(READ "${WORK_DIR}/log.txt" log)
-string(FIND "${log}" "TABLE ACCESS" logged)
-if(logged EQUAL -1)
-    message(FATAL_ERROR "debugger environment: no table accesses were recorded\n${log}")
-endif()
+# The log.txt assertions went with envlog. Monitoring is reached through
+# xdebug.connect("monitor", ...) now, and asserting a file a removed call used
+# to open would only re-create the same stale test.
 
 message(STATUS "debugger environment regression passed")

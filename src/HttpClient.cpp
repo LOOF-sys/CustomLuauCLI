@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -331,9 +332,50 @@ RequestForm requestForm()
     return gRequestForm.load();
 }
 
+const std::string& executorGameId()
+{
+    // Function-local static: generated on first use and then fixed for the rest
+    // of the process, which is exactly "per run, not per request". Its
+    // initialisation is thread-safe, so a request issued from a task coroutine
+    // cannot race a different id into existence.
+    static const std::string id = [] {
+        // random_device for the seed; mt19937_64 to produce the bits. Two runs
+        // started in the same second must not collide, so the clock is mixed in
+        // rather than relied on alone.
+        std::random_device device;
+        const std::uint64_t seed = (static_cast<std::uint64_t>(device()) << 32)
+            ^ static_cast<std::uint64_t>(device())
+            ^ static_cast<std::uint64_t>(
+                  std::chrono::steady_clock::now().time_since_epoch().count());
+        std::mt19937_64 engine(seed);
+        std::uniform_int_distribution<int> nibble(0, 15);
+
+        static constexpr char kHex[] = "0123456789abcdef";
+        // 8-4-4-4-12, lowercase, with the version and variant nibbles pinned:
+        // position 12 is '4' (version 4) and position 16 is one of 8/9/a/b
+        // (variant 10xx). The constant this replaces had both, so producing a
+        // guid without them would be a NEW tell rather than the removal of one.
+        std::string out;
+        out.reserve(36);
+        for (int index = 0; index < 32; ++index)
+        {
+            if (index == 8 || index == 12 || index == 16 || index == 20)
+                out.push_back('-');
+            if (index == 12)
+                out.push_back('4');
+            else if (index == 16)
+                out.push_back(kHex[8 + (nibble(engine) & 3)]);
+            else
+                out.push_back(kHex[nibble(engine)]);
+        }
+        return out;
+    }();
+    return id;
+}
+
 std::string executorSessionId()
 {
-    return std::string("{\"GameId\":\"") + kExecutorGameId + "\"}";
+    return std::string("{\"GameId\":\"") + executorGameId() + "\"}";
 }
 
 std::string outgoingUserAgent()

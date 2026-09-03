@@ -150,3 +150,116 @@ Roblox has none of them, so each was a surface a script could fingerprint.
 call, as `{index, name, value, live}` records — rather than looping
 `debug.getlocal(level, 1..n)`. See
 [the debug library additions](DEBUGGER.md#the-debug-library-additions).
+
+## The `__cap_*` globals, and the fact that the guest can see them
+
+`--capture-values` installs **five** globals, and `--capture-input` a sixth.
+Until now none of them appeared in any document, and two were not even in
+`--help`, which promises only `__cap_dump/__cap_note/__cap_strings`.
+
+| global | flag | what it does |
+|---|---|---|
+| `__cap_dump(tag, value)` | `--capture-values` | serialises `value` into `dump.jsonl` as `{"seq":N,"tag":…,"v":…}` |
+| `__cap_note(text)` | `--capture-values` | writes a bare marker record, `{"seq":N,"tag":text,"note":""}` |
+| `__cap_strings()` | `--capture-values` **+ `--capture-strings`** | sweeps the interned strings into `strings.txt` at the moment you call it. **Inert without `--capture-strings`** — see below |
+| `__cap_gc([functions])` | `--capture-values` | an **array** of live GC objects — tables, plus functions when the argument is truthy |
+| `__cap_mem()` | `--capture-values` | current Lua heap in **kilobytes** (`GCCOUNT + GCCOUNTB/1024`) |
+| `__cap_input` | `--capture-input` | array of the **contents** of each file the flag named — strings, not paths, in flag order. The flag is repeatable |
+
+### Why `__cap_mem` and `__cap_gc` exist
+
+Luau's sandbox removes `collectgarbage`, so a script has no built-in way to ask
+how much it has allocated. These two put that back, deliberately, because the
+question matters when running a decryptor:
+
+**indexing a sparse stream at a key with no entry can allocate without bound.**
+A guest that watches `__cap_mem()` across a loop can notice that before it
+exhausts the host, which is the memory equivalent of `--run-instructions`.
+
+`__cap_gc()` walks the heap directly (`luaM_visitgco`) rather than going through
+Lua, so it sees objects a script cannot otherwise reach. Pass a truthy argument
+to include functions as well as tables. It reserves stack before pushing, which
+matters: the value serialiser behind `__cap_dump` did **not**, and segfaulted on
+a table nested about fifty deep until that was fixed.
+
+### `__cap_strings()` needs `--capture-strings` as well
+
+`--capture-values` installs it, but the sweep behind it returns immediately
+unless `--capture-strings` opened `strings.txt`. Called with only
+`--capture-values`, it does **nothing at all** — no file, no error, no warning.
+
+That is defensible: the output file belongs to `--capture-strings`, and a guest
+should not be able to conjure artefacts the operator did not ask for. But it is
+worth knowing, because `--help` says `--capture-values` "exposes
+`__cap_strings`", which reads as though calling it is enough.
+
+What the pair buys you over `--capture-strings` alone is **timing**. On its own,
+the flag sweeps once when the run ends. With both, the guest — or a
+`--capture-prelude` hook — can sweep at a chosen moment, which is how you catch
+strings that exist only briefly:
+
+```
+custom-luau --executor --capture-values --capture-strings script.luau
+```
+
+### *** THESE ARE VISIBLE TO THE GUEST, AND NO REAL CLIENT HAS THEM. ***
+
+This is the one thing to know before pointing `--capture-values` at an evasive
+sample. The global count under `--executor` goes from **218 to 223** the moment
+the flag is passed, and a sample needs only
+
+```lua
+if __cap_dump then -- I am being captured
+```
+
+to branch. That is not a defect — you cannot hand data out of the guest without
+giving the guest something to call — but it is a real trade, and it is the
+opposite of how the rest of this host behaves.
+
+**It is LOUDER under `--roblox` than under `--executor`.** All five names appear
+in `--roblox server` too, verified — and so does `__cap_input` when
+`--capture-input` is given, so the visible set is six across the two flags. That mode is the faithful one: the whole
+executor surface is deliberately gated out of it (asserted by
+`custom-luau-executor-surface-gated-runtime`), so a script there sees a world
+that looks like a client's — until `--capture-values` puts five globals into it
+that no client has. Under `--executor` a sample already knows it is not on a real
+client, because `getgenv` and a hundred others are sitting there; under
+`--roblox` these five are the *only* thing out of place, which makes them a
+cleaner signal, not a dirtier one.
+
+The rest of the host behaves the other way round:
+
+- `--envdump` adds **no observable state**: every value a guest can reach is
+  identical with it on and off, asserted by `custom-luau-envlog-stealth-runtime`.
+- `--capture-chunks`, `--capture-heap`, `--capture-errors`, `--capture-strings`
+  and `--run-instructions` add none either — the global count stays at 218 and
+  nothing else moves.
+- `xdebug` is kept out of the globals entirely, in the registry.
+
+### Timing is a separate question, and none of them are free there
+
+"Adds no observable state" is not "undetectable". Instrumentation costs time, and
+a guest can measure time. A 3,000,000-iteration arithmetic loop under
+`--executor`:
+
+| mode | elapsed | ratio |
+|---|---|---|
+| plain | 19 ms | — |
+| `--capture-heap` | 38 ms | 2.0x |
+| `--capture-chunks` | 42 ms | 2.2x |
+| `--envdump 0 true nested true` | 408 ms | **21x** |
+
+So `--envdump` carries a large timing signature even though it leaves no state
+behind, and the passive capture flags carry a small one — they still install the
+interrupt callback, which runs whether or not it records anything.
+
+This is inherent rather than a defect: you cannot observe without cost. It does
+mean a sample that times a known workload can notice, and that a run under
+`--envdump` is the easiest of these to spot. Where that matters, prefer a passive
+flag, and prefer wall-clock budgets (`--run-seconds`) over assumptions about how
+long the guest thinks it has been running.
+
+So if a sample gates on being observed, prefer the passive flags: they see the
+chunks, the heap, the errors and the strings without announcing themselves.
+Reach for `--capture-values` when you need the guest to hand you something
+specific and you have already established the sample does not look.

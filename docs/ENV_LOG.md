@@ -40,6 +40,93 @@ misses with no errors. Turning calls off with no global mode logs nothing and is
 rejected rather than silently producing an empty file. The cap counts entries;
 errors are recorded whether or not it has been reached.
 
+> **Turning calls off hides METHOD calls, and absence in that log proves
+> nothing.** The global modes record global reads and environment-table members.
+> They do NOT record `obj:Method(...)` on an instance, because that is an ordinary
+> call rather than an environment read. A sample that builds a `Path2D` and makes
+> fifteen `GetLength`/`GetPositionOnCurve` calls leaves **no trace at all** in a
+> `--envdump 0 false nested true` log -- grep it for "Path2D" and you get zero,
+> which reads exactly like "the sample never touches Path2D". This produced a
+> confident and wrong finding once. Whenever the question is *what surface does
+> this sample use*, pass `c=true` and grep the full call log, and confirm the log
+> is trustworthy by first grepping for something the sample is KNOWN to do.
+>
+> The mirror-image trap is on the call channel: Luau compiles some builtin calls
+> to **fastcalls**, which bypass the C-closure path and so never reach the log
+> even with `c=true`. This is per CALL SITE, not per library -- measured on one
+> sample's log, `bit32.band` appeared **0** times while `bit32.bxor` appeared 105
+> and `bit32.lshift` 21, and `math.floor`/`ceil`/`modf` all logged normally. So
+> you cannot reason about which functions are visible; check the count for the
+> exact one you care about. `tools/recover_rc4_keys.py` needs `bit32.band`, and
+> without `--disable-builtins bit32.band` it reports "0 schedules" for every
+> sample, including ones that have them.
+
+## Comparing two builds: `--envdump-canonical`
+
+To prove a transformation did not change behaviour, run the original and the
+rewritten program and `diff` their logs. The ordinary log cannot be diffed that
+way: a rewrite moves code, so every `script:line pc=N` shifts, and every table
+and function renders as a raw pointer that differs run to run. The result is a
+diff in which every line has changed for reasons that have nothing to do with
+behaviour.
+
+```powershell
+.\custom-luau.exe --envdump-canonical --capture-dir .\a .\before.lua
+.\custom-luau.exe --envdump-canonical --capture-dir .\b .\after.lua
+fc .\a\log.txt .\b\log.txt      # or: diff a/log.txt b/log.txt
+```
+
+It implies `--envdump` and changes three things, all of them the parts that move
+between builds without behaviour moving:
+
+| | ordinary | canonical |
+|---|---|---|
+| call site | `prog.lua:9839 pc=8` | omitted |
+| a table | `table: 000001BD315CFE00` | `table#1` |
+| a function | `function: 00000252ED17F020 [C:print]` | `function#1 [C:print]` |
+| a line number inside error text | `prog.lua:6: boom` | `prog.lua:?: boom` |
+
+Ordinals are allocated in FIRST-SEEN order and counted per kind (`table#1`,
+`function#1`, `thread#1`). This is the part a search-and-replace over addresses
+cannot reproduce: **identity relationships still compare.** The same table seen
+twice is the same ordinal twice, and two distinct tables stay distinct, so a
+change that only aliases one object to another still shows up. Rewriting every
+address to a single placeholder erases exactly that signal — a program where
+`local u = {}` becomes `local u = t` prints identical values and makes identical
+calls, and is invisible unless the identities are tracked.
+
+A C closure keeps its `[C:name]` tag, which is stable across builds and is what
+distinguishes a host C function from a guest Lua closure.
+
+Stack backtraces are covered too. A frame is written `<chunk>:<line>` with
+nothing after the number — a different shape from the `<chunk>:<line>:` prefix
+inside a message — and both become `<chunk>:?`. The frame COUNT is untouched, so
+the shape of the stack still compares.
+
+**Name the two files the same thing.** The chunk name survives canonicalisation
+on purpose: it identifies which script raised, and it is the same in both builds
+of one program. That means an A/B has to put the two builds under the SAME
+basename in different directories:
+
+```
+a\build.lua      and  b\build.lua        # right
+cn_0.lua         and  cn_1.lua           # every error line differs on the name
+```
+
+Two caveats, both deliberate:
+
+- A guest string that genuinely contains `:123:` is rewritten too. In this mode
+  a spurious match costs a line of noise while a missed one costs a wrong
+  conclusion, so the rewrite is deliberately eager. The default log is untouched.
+- Strings are normalised *before* they are truncated to 120 characters, so a
+  long path cannot push a differing tail past the limit and make two different
+  logs compare equal.
+
+The mode is checked in CI in three directions, because "the two logs match" is
+not on its own evidence of anything — a mode that emitted nothing would pass it.
+The test asserts that logs are identical when only the layout moved, and that
+they DIFFER both when a value changes and when only an object identity changes.
+
 This replaces `--env-log` and `--errlog`. Stopping the debugger on every error
 -- what `--errlog` did -- is now asked for from the setup script with
 `xdebug.connect("monitor", callback, "error")`; see
@@ -71,7 +158,7 @@ One line per call, appended to `log.txt`:
 
 ```text
 #1  t.luau:1 pc=5  print("hello", 42)  -> ()  [total 1]
-#2  t.luau:2 pc=11  Instance.new("Part")  -> userdata: 00000206D846F580  [total 1]
+#2  t.luau:2 pc=11  Instance.new("Part")  -> (userdata: 00000206D846F580, name: Part, class: Part, path: Part)  [total 1]
 #3  t.luau:3 pc=18  table.create(2, 0)  -> table: 00000206D6B1FC00  [total 1]
 #4  t.luau:4 pc=26  string.upper("abc")  -> (multret)  [total 1]
 #5  t.luau:4 pc=27  print("ABC")  -> ()  [total 2]
@@ -89,6 +176,35 @@ padding every one of them to the widest entry would cost more than it reads.
 | `print("hello", 42)` | The function as the environment names it, and its arguments |
 | `-> ()` | What it returned |
 | `[total 1]` | How many times that function has been called so far |
+
+### How a userdata is rendered
+
+`userdata: 0x1234` is true and useless: an Instance, a `Vector3` and a
+`RaycastParams` all look identical, so the log says only that something opaque
+went past. A userdata therefore names itself, and an Instance also gives its
+place in the tree:
+
+```text
+(userdata: 0x1234, name: Part123, class: Part, path: Workspace.Part123)
+(userdata: 0x1234, name: Place4, class: DataModel, path: Place4)
+(userdata: 0x1234, class: CFrame)
+```
+
+Only what applies is emitted. A datatype has no name and no position in the
+tree, so it gets its class alone; a userdata the environment does not recognise
+keeps the plain `userdata: 0x1234` rather than growing empty fields. `path` is
+the instance's `GetFullName()`, so it can be pasted back into a script.
+
+**`Vector3` is the exception, because it is not a userdata.** Luau has a native
+vector type and this environment uses it, so a `Vector3` has no address at all —
+it renders as its components, which for a value type are its identity:
+
+```text
+(Vector3: 1, 2, 3)
+```
+
+Under `--envdump-canonical` the address becomes an ordinal and everything else
+is unchanged: `(userdata#3, name: Part123, class: Part, path: Workspace.Part123)`.
 
 The run ends with a tally, so "how many times was this called" does not mean
 counting lines in a file that can run to millions of them:
@@ -121,7 +237,22 @@ the calls this exists to record.
 
 A C closure the script builds itself is its own code, not an environment
 interaction, and is not recorded. Calling `newcclosure` **is** recorded, because
-`newcclosure` is environment surface; calling the closure it returns is not.
+`newcclosure` is environment surface.
+
+Calling the closure it returns depends on what was wrapped, and the wrapper is
+unwrapped before that decision is made:
+
+* `newcclosure(<environment C function>)` -- the call **is** recorded, under the
+  wrapped function's own name. `newcclosure(print)` logs as `print`. The wrapper
+  itself is never named in the log.
+* `newcclosure(<Lua function>)` -- the call is **not** recorded, because that
+  function's body runs bytecode and the calls it makes are already logged at
+  their own sites. Recording the wrapper too would double-count them.
+
+Excluding the wrapper without looking through it used to drop the first case
+entirely: the wrapped environment function vanished from the log while still
+running, so an obfuscator that wraps its library set erased that set from the
+dump.
 
 Names come from where the function was found rather than from the closure's own
 debug name: `table.create`, not `create`. The executor registers most of its
@@ -200,10 +331,21 @@ up in practice, but the boundary is real: this is not a claim of total coverage.
 ## Missing globals
 
 `--envdump 0 true index true` additionally records every global a script reads
-that resolves to `nil`, with the site that read it:
+that resolves to `nil`, with the site that read it.
+
+*** THE MODE WORD IS `index`, `global` OR `nested` -- SINGULAR. *** This section
+is called "Missing globals" and the example below used to read `globals`, which
+is not a mode: it is parsed as a second script file and the run dies with
+
+```
+error: only one script file or -e expression may be supplied
+```
+
+`index` logs only the reads that resolved to nil; `global` logs those plus every
+resolved read; `nested` adds environment-table members.
 
 ```powershell
-.\custom-luau.exe --executor --envdump 0 globals true --capture-dir .\work .\sample.lua
+.\custom-luau.exe --executor --envdump 0 index true --capture-dir .\work .\sample.lua
 ```
 
 ```

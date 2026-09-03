@@ -27,8 +27,7 @@ only by exercising them rather than typechecking:
   * `BackgroundColor` stored as a default went STALE the moment a script assigned
     `BackgroundColor3`. It has to be computed from the live value.
 
-So treat a clean run as "nothing is missing", never as "everything is right".
-"""
+So treat a clean run as "nothing is missing", never as "everything is right".\n"""
 import argparse
 import io
 import json
@@ -42,6 +41,28 @@ DUMP_URL = ("https://raw.githubusercontent.com/MaximumADHD/"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
+
+
+# *** TWO ENUMS WHERE THE DUMP IS KNOWN-WRONG, NOT THE HOST. ***
+#
+# This audit treats the API dump as ground truth, which it usually is. For these
+# two it is not, measured 2026-09-03 against a live client through the Studio
+# harness (probes ENUMCOUNT1, ENUMFIX1):
+#
+#   SolidPrimitiveType   renamed upstream to BasicMeshPartShape, same three
+#                        items. A client has NO Enum.SolidPrimitiveType -- it
+#                        raises -- so the host must not keep the old name, and
+#                        the dump's entry cannot be asserted.
+#   SlimTranscoderStatus its items CHANGED, names and values both. The dump
+#                        still has the seven-item pre-change list; a client has
+#                        four (Unknown=0, Transcoding=1, Succeeded=2, Failed=3).
+#
+# They are skipped here rather than expected-to-fail, so this audit keeps its
+# meaning for everything else. The real expectations live in
+# tests/enum_inventory_runtime.cmake, which asserts the CLIENT's answers.
+# Delete an entry from this set when the dump catches up -- the inventory test
+# will then be the thing that fails if the host is wrong.
+STALE_DUMP_ENUMS = {"SolidPrimitiveType", "SlimTranscoderStatus"}
 
 
 def load_dump(offline):
@@ -64,25 +85,73 @@ def load_dump(offline):
     with urllib.request.urlopen(DUMP_URL) as response:
         raw = response.read().decode("utf-8")
     cache = os.path.join(HERE, "API-Dump.cached.json")
-    try:
-        io.open(cache, "w", encoding="utf-8").write(raw)
-        sys.stderr.write(
-            "fetched the live API dump; cached at %s\n"
-            "re-run with --offline that file to regenerate deterministically\n"
-            % cache)
-    except OSError as ex:
-        sys.stderr.write("could not cache the dump (%s)\n" % ex)
+
+    # *** NEVER CLOBBER AN EXISTING CACHE. *** This used to overwrite it on
+    # every no-argument run, which destroys the only copy of the dump the rest
+    # of the tooling was generated from -- kMethodOwners, kSignalOwners, the
+    # captured-defaults test and the service-name test all come from it, and it
+    # is gitignored, so the overwrite is UNRECOVERABLE.
+    #
+    # No loss has actually occurred: on 2026-08-31 a bare run of this script did
+    # overwrite the cache, but the bytes were identical (sha256 dbe780b2..., 909
+    # classes both sides), so nothing was lost. The guard is here because the
+    # hazard is real, not because it has bitten.
+    #
+    # For the record, since it cost an hour: the canary's absent count moving
+    # 881 -> 2,682 that day was NOT this. It was modelled_classes() below, which
+    # scrapes the class list out of RobloxModel.cpp, widening from 90 to 318
+    # classes when 433 inheritance edges were added for unrelated IsA work. The
+    # PROVENANCE line in the generated fixture said the dump was unchanged the
+    # whole time. Read it before blaming the dump.
+    #
+    # A fetched dump now lands beside the cache under its own name, and the
+    # cache is only written when it does not already exist.
+    if os.path.exists(cache):
+        import time
+        fresh = os.path.join(
+            HERE, "API-Dump.fetched-%s.json" % time.strftime("%Y%m%d-%H%M%S"))
+        try:
+            io.open(fresh, "w", encoding="utf-8").write(raw)
+            sys.stderr.write(
+                "fetched the live API dump -> %s\n"
+                "KEPT the existing cache untouched: it is the reference the\n"
+                "generated tables were built from. To adopt the new dump,\n"
+                "replace it deliberately and REGENERATE the tables that depend\n"
+                "on it, or diff the two to see exactly what Roblox changed.\n"
+                % fresh)
+        except OSError as ex:
+            sys.stderr.write("could not write the fetched dump (%s)\n" % ex)
+    else:
+        try:
+            io.open(cache, "w", encoding="utf-8").write(raw)
+            sys.stderr.write(
+                "fetched the live API dump; cached at %s\n"
+                "re-run with --offline that file to regenerate deterministically\n"
+                % cache)
+        except OSError as ex:
+            sys.stderr.write("could not cache the dump (%s)\n" % ex)
     return json.loads(raw)
 
 
 def reachable(member):
-    """True when a LocalScript can actually touch this member."""
+    """True when a LocalScript can actually READ this member.
+
+    Write security does NOT disqualify a member. It used to: the test was
+    `read gated OR write gated -> unreachable`, which excluded 69 properties
+    across 30 classes that a script can read perfectly well. Player.User is one
+    of them -- {Read: None, Write: RobloxSecurity} -- and a live client returns
+    a value for it while this host RAISES, a divergence neither audit reported
+    because neither was looking.
+
+    Reading is the direction that matters for fidelity: a guest reads
+    AudioPlayer.IsPlaying and gets a boolean on a client and an error here.
+    """
     security = member.get("Security")
     if isinstance(security, dict):
-        read, write = security.get("Read"), security.get("Write")
+        read = security.get("Read")
     else:
-        read = write = security
-    if read not in (None, "None") or write not in (None, "None"):
+        read = security
+    if read not in (None, "None"):
         return False
     return "NotScriptable" not in set(member.get("Tags", []))
 
@@ -181,7 +250,18 @@ def main():
     dump = load_dump(args.offline)
     by_name = {c["Name"]: c for c in dump["Classes"]}
     ours = {c for c in modelled_classes() if c in by_name}
-    skip = {"NotCreatable", "Service", "Deprecated"}
+    # Deprecated is NOT skipped, matching gen_reverse_audit's policy: a
+    # Deprecated class that is still creatable is still usable, and older
+    # exploit samples lean on exactly these -- BodyVelocity, BodyGyro,
+    # BodyPosition, Hat, RocketPropulsion. Skipping them left the FORWARD gap
+    # on 35 classes unmeasured; the reverse audit already covered them, so the
+    # two tools disagreed about whether they counted.
+    #
+    # NotCreatable and Service stay: the first cannot be Instance.new'd to probe
+    # at all, and the second is reached through GetService (though only its
+    # RESOLUTION is checked today, never its members -- see the note in
+    # tests/surface_probe_runtime.cmake).
+    skip = {"NotCreatable", "Service"}
     targets = sorted(c for c in ours if not (set(by_name[c].get("Tags", [])) & skip))
 
     # PRELUDE carries a Lua "{}" literal, so substitute by REPLACE rather than
@@ -204,6 +284,8 @@ def main():
     # --- enums: name AND numeric value -------------------------------------
     lines.append('-- enum items: the dump gives the value too, so both are checked')
     for enum in dump["Enums"]:
+        if enum["Name"] in STALE_DUMP_ENUMS:
+            continue
         for item in enum["Items"]:
             if "Deprecated" in set(item.get("Tags", [])):
                 continue
@@ -228,14 +310,43 @@ def main():
         if "Service" in set(cls.get("Tags", [])):
             lines.append('service("%s")' % cls["Name"])
     lines.append('-- and their members, which used to go unprobed entirely')
+    # Deprecated services are included too, matching the class walk above and
+    # gen_reverse_audit's policy. There are four -- Hopper, JointsService,
+    # OpenCloudService, PointsService -- and three of them RESOLVE normally.
+    # Hopper answers nil (measured, DEPSVC2; see the note in RobloxClassTable.hpp)
+    # and the `if ok and obj` guard below skips it without reporting phantom
+    # gaps, which is why including it costs nothing.
     service_targets = sorted(
-        c for c in ours
-        if "Service" in set(by_name[c].get("Tags", []))
-        and "Deprecated" not in set(by_name[c].get("Tags", [])))
+        c for c in ours if "Service" in set(by_name[c].get("Tags", [])))
     for cls in service_targets:
         found = members(by_name, cls)
         lines.append('do local ok, obj = pcall(function() return game:GetService("%s") end)'
                      % cls)
+        lines.append("  if ok and obj then")
+        for kind in ("Property", "Function", "Event"):
+            names = sorted(found[kind])
+            if names:
+                items = ", ".join('"%s"' % n for n in names)
+                lines.append('    probe("%s", obj, "%s", {%s})' % (cls, kind, items))
+        lines.append("  end end")
+
+    # *** THE SINGLETONS ARE REACHED NEITHER WAY. *** `game` is a DataModel:
+    # NotCreatable, and NOT tagged Service, so Instance.new skipped it and the
+    # GetService sweep skipped it too. Its whole surface -- and everything it
+    # inherits from ServiceProvider -- went unprobed for the life of this
+    # canary. That hid 18 real members, among them BindToClose and the legacy
+    # lowercase `game:service()` / `game:getService()`, which older and
+    # obfuscated code still uses and which died here as a nil index.
+    #
+    # Found by a REVERSE audit that probed `game` directly and reported
+    # absences the forward canary had never listed. A gap in the instrument
+    # reads exactly like an absence of defects.
+    lines.append("-- singletons: reachable by neither Instance.new nor GetService")
+    for cls, expr in (("DataModel", "game"), ("Workspace", "workspace")):
+        if cls not in by_name:
+            continue
+        found = members(by_name, cls)
+        lines.append('do local ok, obj = pcall(function() return %s end)' % expr)
         lines.append("  if ok and obj then")
         for kind in ("Property", "Function", "Event"):
             names = sorted(found[kind])

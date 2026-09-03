@@ -254,6 +254,8 @@ int main(int argc, char** argv)
         // turns error catching on when such a registration exists.
         runtimeConfig.roblox.catchErrors = false;
         runtimeConfig.roblox.slowWait = options.slowWait;
+        runtimeConfig.roblox.placeId = options.placeId;
+        runtimeConfig.roblox.placeName = options.placeName;
         runtimeConfig.roblox.sandbox = runtimeConfig.sandbox;
         runtimeConfig.roblox.debugger = options.debugger;
         runtimeConfig.roblox.debuggerScript = options.debuggerScript;

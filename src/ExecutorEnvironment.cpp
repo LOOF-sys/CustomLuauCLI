@@ -43,6 +43,12 @@ namespace roblox
 // Defined in RobloxDebugger.cpp.
 bool debuggerInCallback() noexcept;
 bool debuggerEnvIsCalling(lua_State* state) noexcept;
+// Pushes the xdebug table. It lives in the registry rather than in the guest's
+// globals, so this is the only way to reach it from outside the debugger.
+void debuggerPushApiTable(lua_State* state) noexcept;
+// Whether this native belongs to the debugger environment; secure_call refuses
+// to environment-switch one, having nowhere to switch it to.
+bool debuggerOwnsNativeFunction(const void* function) noexcept;
 
 namespace
 {
@@ -457,6 +463,10 @@ struct ExecutorEnvironment::Impl
         // Installed with xdebug.hookfunc: debug queries answer for the original,
         // so the hook cannot be found by asking about the function.
         bool concealed = false;
+        // False for a record a CLONE inherited. The clone borrows the hooking
+        // record's originalRef rather than minting its own, so only the owner
+        // may unref it -- see inheritHookEntry.
+        bool ownsOriginal = true;
     };
     std::unordered_map<const void*, HookRecord> hookRecords;
 
@@ -521,6 +531,14 @@ struct ExecutorEnvironment::Impl
         if (!record || !record->concealed || record->originalRef == LUA_NOREF)
             return lua_absindex(state, index);
         lua_getref(state, record->originalRef);
+        // A borrowed ref outlives its owner if the original was restored while
+        // a clone of it is still alive. Concealment then simply stops, rather
+        // than handing a non-function to luaProto.
+        if (!lua_isfunction(state, -1))
+        {
+            lua_pop(state, 1);
+            return lua_absindex(state, index);
+        }
         return lua_gettop(state);
     }
     // Start stepping before the script runs; see --debugger.
@@ -787,7 +805,19 @@ struct ExecutorEnvironment::Impl
         // an upvalue. When a C target is hooked its `c.f` is swapped but its
         // upvalues stay the target's own, so a trampoline that reached for
         // `lua_upvalueindex(1)` read a foreign value and dereferenced it.
+        // *** WEAK KEYS. *** This table maps a hooked closure to its hook, and it
+        // was the only thing referencing a CLONE of a hooked function, so every
+        // such clone was immortal -- a guest that re-clones a hooked library set
+        // grew the registry without bound (measured: 10 MB over 50k clones, against
+        // 0.3 MB for the same churn on an unhooked function). A closure nothing
+        // else holds can never be called again, so its entry is dead weight; weak
+        // keys let the pair go together. An entry whose closure the guest still
+        // holds is unaffected, which is every hook that matters.
         lua_newtable(state);
+        lua_newtable(state);
+        lua_pushstring(state, "k");
+        lua_setfield(state, -2, "__mode");
+        lua_setmetatable(state, -2);
         lua_setfield(state, LUA_REGISTRYINDEX, kHookTableKey);
 
         pushClosure(state, &lHookDispatch, "__hook_dispatch");
@@ -1243,9 +1273,42 @@ struct ExecutorEnvironment::Impl
         lua_settop(state, 0);
     }
 
+    // *** HANDING OUT AN ENVIRONMENT TABLE RETIRES THE IMPORT CACHE. ***
+    // Luau resolves a global like `print` ONCE, at load time, into a constant
+    // slot (lvmload.cpp: `if (L->gt->safeenv)`), and LOP_GETIMPORT then serves
+    // that constant forever (lvmexecute.cpp: `if (!ttisnil(kv) && cl->env->safeenv)`).
+    // NOTHING in Luau clears safeenv on an ordinary table write, so a script
+    // that patched a global through these tables changed the environment and
+    // every already-compiled call site kept calling the original:
+    //
+    //     getrenv().print = f
+    //     print("x")        --> the ORIGINAL print, silently
+    //     getfenv().print   --> f          (the write DID land)
+    //
+    // A write that succeeds, reads back correctly, and does not take effect is
+    // the worst failure this host can have -- there is nothing for a script to
+    // detect and nothing for it to report.
+    //
+    // luaB_getfenv and luaB_setfenv have exactly this problem and solve it the
+    // same way: hand back the table, then `lua_setsafeenv(L, -1, false)`. These
+    // two are the same kind of primitive, so they take the same precaution.
+    // Clearing it is retroactive -- the runtime check fails and GETIMPORT falls
+    // back to the full metatable walk -- so call sites compiled BEFORE the call
+    // observe the patch too.
+    //
+    // The flag that matters is the one on the table imports resolved against
+    // (L->gt), not on the half being returned, so the globals table is cleared
+    // as well as the returned table.
+    static void retireImportCache(lua_State* state)
+    {
+        lua_setsafeenv(state, LUA_GLOBALSINDEX, false);
+        lua_setsafeenv(state, -1, false);
+    }
+
     static int lGetGenvTable(lua_State* state)
     {
         lua_getref(state, owner(state)->genvRef);
+        retireImportCache(state);
         return 1;
     }
 
@@ -1337,7 +1400,12 @@ struct ExecutorEnvironment::Impl
             // The executor-side half of the debugger surface. It lives on the
             // same `xdebug` table the debugger just created, because from a
             // script's point of view there is one debugger API, not two.
-            lua_getglobal(globalState, "xdebug");
+            //
+            // Fetched from the REGISTRY, not from a global: the table is
+            // deliberately absent from the guest's environment, so a
+            // lua_getglobal here would find nothing and silently install this
+            // half of the API onto a fresh nil.
+            roblox::debuggerPushApiTable(globalState);
             if (lua_istable(globalState, -1))
             {
                 const int table = lua_gettop(globalState);
@@ -1500,16 +1568,119 @@ struct ExecutorEnvironment::Impl
         return 1;
     }
 
+    // *** A CLONE OF A HOOKED FUNCTION MUST STILL DISPATCH TO THAT HOOK. ***
+    //
+    // clonefunction copies a closure's innards, and for a hooked function those
+    // innards ARE the trampoline: `c.f` for a C target, the swapped proto for a
+    // Lua one. But the hook is found by looking the RUNNING CLOSURE up in the
+    // hook table, and the clone is a new object that was never a key there, so
+    // calling it raised
+    //     hook dispatch found no hook
+    // for both kinds of target. Obfuscators clone their whole library set, and
+    // routinely do it after something has been hooked, so this fired on real
+    // samples -- where it surfaced as loadstring itself appearing to be broken,
+    // pointing the blame at the host rather than at the clone.
+    //
+    // The clone gets its OWN ref to the same original, not a copy of the ref
+    // index: restorefunction on either one would otherwise unref the other's
+    // original and leave it dangling.
+    static void inheritHookEntry(lua_State* state, int sourceIndex)
+    {
+        Impl* self = owner(state);
+        const int source = lua_absindex(state, sourceIndex);
+        // The clone is on top of the stack, and is left there.
+        lua_getfield(state, LUA_REGISTRYINDEX, kHookTableKey);
+        if (!lua_istable(state, -1))
+        {
+            lua_pop(state, 1);
+            return;
+        }
+        lua_pushvalue(state, source);
+        lua_gettable(state, -2);
+        if (lua_isfunction(state, -1))
+        {
+            lua_pushvalue(state, -3);   // the clone
+            lua_pushvalue(state, -2);   // the hook it inherits
+            lua_settable(state, -4);    // hookTable[clone] = hook
+        }
+        lua_pop(state, 2);              // the hook (or nil) and the table
+
+        if (!self)
+            return;
+        const auto found = self->hookRecords.find(lua_topointer(state, source));
+        if (found == self->hookRecords.end())
+            return;
+        // *** SHARE the owner's ref; do not mint one per clone. *** Minting
+        // cost a registry slot and a map entry on EVERY clone of a hooked
+        // function, and nothing ever released them: measured at ~200 bytes a
+        // clone, 10 MB over 50k clones, against 0.3 MB for the same churn on an
+        // unhooked function. Obfuscators re-clone their library set, so this is
+        // a live path, not a hypothetical one.
+        // Only a CONCEALED hook needs the record carried across. Its whole job
+        // is to make debug queries answer for the original, and a clone that
+        // skipped it would report "hooktrampoline" and hand the guest a tell.
+        //
+        // A plain guest hookfunction needs nothing here: the hook TABLE entry
+        // above is what dispatches, and the guest installed that hook itself, so
+        // there is nothing to hide from it -- restorefunction(clone) found no
+        // record before this fix either. Skipping it keeps the map from growing
+        // on the common path, where a clone-heavy guest would otherwise add an
+        // entry per clone that nothing ever removes.
+        if (!found->second.concealed)
+            return;
+        HookRecord record = found->second;
+        record.ownsOriginal = false;
+        self->hookRecords[lua_topointer(state, -1)] = record;
+    }
+
     static int lCloneFunction(lua_State* state)
     {
         if (!lua_isfunction(state, 1))
             return raiseLuaError(state, "clonefunction expects a function");
         if (lua_iscfunction(state, 1))
         {
-            lua_pushvalue(state, 1);
+            // *** A C FUNCTION GETS A REAL CLONE TOO. ***
+            //
+            // This used to be `lua_pushvalue`, handing back the SAME object, so
+            // `clonefunction(print) == print` was true. Three things wrong with
+            // that: it fails the distinctness property every executor is tested
+            // on (`clone ~= original`), it means hooking the "clone" also hooks
+            // the original -- no isolation at all, because there is only one
+            // object -- and the identity itself is a one-line tell.
+            //
+            // lua_clonefunction cannot be used: it api_check's isLfunction and
+            // a C closure would be an API violation. So the C half is built the
+            // same way it builds the Lua half -- a new closure carrying the
+            // same innards.
+            //
+            // *** THE lua_CFunction POINTER IS DELIBERATELY SHARED. *** `c.f`
+            // is what --envdump's naming falls back to when a closure is not in
+            // envClosures by identity, so a clone that kept its own `c.f` would
+            // start logging as "?" instead of "print". Copying the pointer is
+            // what keeps a cloned call attributable, and it is also what makes
+            // the clone actually behave like the original. `cont` and
+            // `debugname` come along for the same reason.
+            Closure* source = luaClosure(state, 1);
+            if (!source || !source->isC)
+                return raiseLuaError(state, "clonefunction expects a function");
+            // Same preamble the Lua-closure path above uses: the allocation can
+            // trigger a collection, and the new object has to survive it.
+            luaC_checkGC(state);
+            luaC_threadbarrier(state);
+            lua_checkstack(state, 1);
+            Closure* clone = luaF_newCclosure(state, source->nupvalues, source->env);
+            clone->c.f = source->c.f;
+            clone->c.cont = source->c.cont;
+            clone->c.debugname = source->c.debugname;
+            for (int index = 0; index < source->nupvalues; ++index)
+                setobj2n(state, &clone->c.upvals[index], &source->c.upvals[index]);
+            setclvalue(state, state->top, clone);
+            ++state->top;
+            inheritHookEntry(state, 1);
             return 1;
         }
         lua_clonefunction(state, 1);
+        inheritHookEntry(state, 1);
         return 1;
     }
 
@@ -1750,7 +1921,9 @@ struct ExecutorEnvironment::Impl
         }
         lua_pop(state, 1);
 
-        lua_unref(state, found->second.originalRef);
+        // Only the record that MINTED the ref may release it; a clone borrowed it.
+        if (found->second.ownsOriginal)
+            lua_unref(state, found->second.originalRef);
         self->hookRecords.erase(found);
 
         // Forget it as a hook closure too, so a stack walk stops hiding it.
@@ -1868,11 +2041,26 @@ struct ExecutorEnvironment::Impl
     // same spoof hookfunction uses (the frames are never removed, only skipped by
     // the stealth walkers), so it composes with hooks and cannot corrupt the VM.
     // secure_call's own [C] frame is machinery, hence invisible too.
+    // xdebug.secure_call(level_spoof, func, ...)
+    //
+    // *** THE LEVEL COMES FIRST. *** It used to be (func, levels, ...), which
+    // read backwards against every other spoofing call and put the optional
+    // argument in the middle of the required ones. The call now reads the way
+    // it is described: spoof this many frames, then call this, with these.
+    //
+    //     xdebug.secure_call(1, xdebug.getfenv().print, "hi")
+    //
+    // It applies a hook's frame concealment to any call, so code that is not
+    // itself a hook -- a debug.sethook callback, say -- can reach a guest
+    // function with the same stealth a hook body gets. It does NOT change the
+    // callee's environment: a Lua closure already carries its own, so a guest
+    // function invoked from here resolves its globals against the guest's
+    // environment without anything being switched.
     static int lSecureCall(lua_State* state)
     {
         Impl* self = owner(state);
-        luaL_checktype(state, 1, LUA_TFUNCTION);
-        const int levels = lua_isnoneornil(state, 2) ? 1 : static_cast<int>(luaL_checkinteger(state, 2));
+        const int levels = static_cast<int>(luaL_checkinteger(state, 1));
+        luaL_checktype(state, 2, LUA_TFUNCTION);
         if (levels < 0)
             return raiseLuaError(state, "secure_call: level must be >= 0");
         const int extraArgs = lua_gettop(state) - 2; // forwarded to func
@@ -1889,7 +2077,7 @@ struct ExecutorEnvironment::Impl
             self->hiddenFrameRanges.emplace_back(secureOffset - hide, secureOffset - 1);
 
         luaL_checkstack(state, extraArgs + 1, "secure_call");
-        lua_pushvalue(state, 1);
+        lua_pushvalue(state, 2);
         for (int index = 0; index < extraArgs; ++index)
             lua_pushvalue(state, 3 + index);
         const int status = lua_pcall(state, extraArgs, LUA_MULTRET, 0);
@@ -1950,6 +2138,7 @@ struct ExecutorEnvironment::Impl
     static int lGetRenv(lua_State* state)
     {
         lua_getref(state, owner(state)->renvRef);
+        retireImportCache(state);
         return 1;
     }
 

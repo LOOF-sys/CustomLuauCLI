@@ -1,3 +1,9 @@
+-- Run with:
+-- custom-luau.exe --roblox server ServerScriptService examples/roblox_scene.luau
+--
+-- It calls Instance.new on the first line, so it needs a Roblox environment.
+-- Run plain it fails with "attempt to index nil with 'new'", which reads as a
+-- broken example rather than a missing flag.
 local part = Instance.new("Part")
 part.Name = "DemoPart"
 part.Anchored = true

@@ -48,7 +48,12 @@ endfunction()
 
 require_output("hook-target-ok" "target did not run to completion")
 
-# xdebug.lock/unlock/islocked, including that a holder never sees its own lock.
+# The GUEST's own debug.getconstants is answered for the original proto too, not
+# just the debugger's -- concealment is not a debugger-side-only courtesy.
+#
+# (This comment used to describe xdebug.lock/unlock/islocked, which it does not
+# check and which nothing else checked either. Those three now have real
+# coverage in custom-luau-debugger-lock-runtime.)
 require_output("GUEST-CONCEAL-OK" "the guest's getconstants was not concealed to the original")
 
 # xdebug.hookfunc installs, and ishooked/isdbghooked both report it.

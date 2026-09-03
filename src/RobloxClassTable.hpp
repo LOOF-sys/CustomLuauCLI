@@ -1,6 +1,15 @@
 // Generated from the Roblox API dump by tools/gen_class_table.py.
 // Do not edit by hand.
 //
+// *** THIS FILE HAS HAND-ADDED NOTES THAT THE GENERATOR DOES NOT REPRODUCE. ***
+// Running `python tools/gen_class_table.py --offline tools/API-Dump.cached.json`
+// rewrites this file from the dump and DELETES them. Before regenerating, copy
+// the comment blocks out and put them back afterwards. custom-luau-generated-notes-runtime
+// fails if one goes missing, so a silent loss is caught -- but it cannot restore
+// the text. The Hopper note records a MEASURED disagreement between the dump and
+// a live client (probe DEPSVC2) and the two fixes that were tried and reverted;
+// that knowledge exists nowhere else.
+//
 // 359 classes Instance.new accepts (everything the dump does not tag
 // NotCreatable) and 329 classes tagged Service, which are the names
 // game:GetService resolves. Services are absent from the creatable set by
@@ -141,6 +150,19 @@ inline const std::unordered_set<std::string_view>& services()
         "GuidRegistryService", "HSRDataContentProvider", "HapticService", "HarmonyService",
         "HeapProfilerService", "HeatmapQueryService", "HeatmapService",
         "HeightmapImporterService", "Hopper", "HttpRbxApiService", "HttpService",
+        // Hopper: the DUMP and a live CLIENT disagree, so it stays as the dump
+        // has it. The dump tags Hopper Service (plus NotCreatable, Deprecated)
+        // and the generated surface probe asserts it is fetchable; a live client
+        // answers game:GetService("Hopper") with NIL -- neither resolving it nor
+        // raising "not a valid Service name". Measured 2026-08-30 (DEPSVC2).
+        //
+        // Deprecation is NOT the discriminator: JointsService, OpenCloudService
+        // and PointsService are all tagged Deprecated and all RESOLVE. Hopper is
+        // alone, and "returns nil" is a third outcome this host does not model
+        // anywhere. Left as-is deliberately -- making it raise (tried, reverted)
+        // is a THIRD wrong answer, and modelling nil for one legacy class would
+        // put the host at odds with the dump-derived canary for no sample that
+        // has ever reached it.
         "ILegacyStudioBridge", "IXPService", "ImageScreenCaptureService",
         "IncrementalPatchBuilder", "InsertService", "InstanceExtensionsService",
         "InstanceFileSyncService", "IntentService", "InternalMessagingService",

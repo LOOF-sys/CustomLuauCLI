@@ -11,3 +11,19 @@
 /tools/API-Dump.cached.json
 # python bytecode from the tools/ scripts
 __pycache__/
+
+# The surface probe REFUSES to overwrite the cached dump above, so a bare run
+# drops the freshly fetched one beside it under its own timestamped name.
+# Same 7 MB of generated data; useful for diffing two dumps, not for tracking.
+/tools/API-Dump.fetched-*.json
+
+# The executor's virtual filesystem root: writefile() and the debugger's own
+# file writes land here, so running the tests leaves artifacts behind.
+# Nothing in it is tracked.
+/workspace/
+
+# CTest drops this in whatever directory ctest is invoked from. Running it
+# from the SOURCE tree rather than the build tree leaves CTestCostData.txt
+# and LastTest.log here, which are pure run artefacts and would otherwise
+# be picked up as untracked files at commit time.
+/Testing/

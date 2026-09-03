@@ -89,7 +89,13 @@ struct CaptureConfig
             !epiloguePath.empty() || !inputs.empty() || watch || spoofLine > 0 || spoofSource ||
             sampleInterval > 0 || envLog || envLogGlobals || envLogAllGlobals || envLogTables ||
             traceUpvalue >= 0 ||
-            !statusPath.empty() || runSeconds > 0.0 || runInstructions > 0;
+            !statusPath.empty() || runSeconds > 0.0 || runInstructions > 0 ||
+            // stopOnChunk belongs with the other two STOP CONDITIONS above it.
+            // It was missing, so --stop-on-chunk alone built no capture object,
+            // the compile hook never ran, and the flag did nothing at all --
+            // silently, and only when no other capture flag happened to be
+            // passed alongside it.
+            stopOnChunk > 0;
     }
 
     std::filesystem::path directory{"."};
@@ -217,6 +223,17 @@ struct CaptureConfig
     // table -- string.rep, debug.info, table.concat. xdebug is excluded: it is
     // the debugger's own surface.
     bool envLogTables = false;
+    // Make the env log DIFFABLE ACROSS BUILDS. Two runs of a program and a
+    // rewritten version of that program produce logs that differ on every line
+    // for reasons unrelated to behaviour: the rewrite moves code, so every
+    // `script:line pc=N` shifts, and every table and function renders as a raw
+    // pointer that changes run to run. Canonical mode drops the site entirely
+    // and replaces each pointer with a per-run ordinal allocated in first-seen
+    // order -- `table#1`, `function#2` -- so identity RELATIONSHIPS still
+    // compare (the same table twice is the same ordinal twice) while the
+    // addresses do not. Comparing two canonical logs with plain `diff` then
+    // answers "did this transformation change behaviour" directly.
+    bool envLogCanonical = false;
     // Ring-buffer the innermost Lua closure's Nth upvalue at every
     // interrupt. Negative disables it.
     int traceUpvalue = -1;
