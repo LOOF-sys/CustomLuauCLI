@@ -3548,6 +3548,39 @@ inline Vector3 unitFloat32(Vector3 value)
     const double inverse = asFloat32(1.0 / magnitudeFloat32(x, y, z));
     return {asFloat32(x * inverse), asFloat32(y * inverse), asFloat32(z * inverse)};
 }
+
+// KeyCode -> the legend on the UNSHIFTED US key, which is what a client
+// answers -- NOT the ASCII character of the KeyCode's value. The two differ
+// wherever the code names a shifted symbol:
+//
+//     Hash (35) -> "3"      At (64) -> "2"      Caret (94) -> "6"
+//     Plus (43) -> "="      Question (63) -> "/"  Underscore (95) -> "-"
+//
+// Letters answer UPPERCASE though their values are the lowercase ASCII codes,
+// gamepad codes answer their own enum NAME, and everything else -- every
+// function, arrow, modifier and mouse code, and all but three keypad keys --
+// answers the EMPTY string. Captured 2026-09-03 (probe KEYSTR2): 89 of the
+// 283 KeyCodes are non-empty, and these are they.
+const std::unordered_map<std::int64_t, std::string_view>& keyCodeLegends()
+{
+    static const std::unordered_map<std::int64_t, std::string_view> data = {
+        {32, " "}, {34, "'"}, {35, "3"}, {36, "4"}, {37, "5"}, {38, "7"}, {39, "'"}, {40, "9"},
+        {41, "0"}, {42, "8"}, {43, "="}, {44, ","}, {45, "-"}, {46, "."}, {47, "/"}, {48, "0"},
+        {49, "1"}, {50, "2"}, {51, "3"}, {52, "4"}, {53, "5"}, {54, "6"}, {55, "7"}, {56, "8"},
+        {57, "9"}, {58, ";"}, {59, ";"}, {60, ","}, {61, "="}, {62, "."}, {63, "/"}, {64, "2"},
+        {91, "["}, {92, "\\"}, {93, "]"}, {94, "6"}, {95, "-"}, {96, "`"}, {97, "A"}, {98, "B"},
+        {99, "C"}, {100, "D"}, {101, "E"}, {102, "F"}, {103, "G"}, {104, "H"}, {105, "I"},
+        {106, "J"}, {107, "K"}, {108, "L"}, {109, "M"}, {110, "N"}, {111, "O"}, {112, "P"},
+        {113, "Q"}, {114, "R"}, {115, "S"}, {116, "T"}, {117, "U"}, {118, "V"}, {119, "W"},
+        {120, "X"}, {121, "Y"}, {122, "Z"}, {123, "["}, {124, "\\"}, {125, "]"}, {126, "`"},
+        {269, "-"}, {270, "+"}, {316, "*"}, {1000, "ButtonX"}, {1001, "ButtonY"},
+        {1002, "ButtonA"}, {1003, "ButtonB"}, {1004, "ButtonR1"}, {1005, "ButtonL1"},
+        {1006, "ButtonR2"}, {1007, "ButtonL2"}, {1008, "ButtonR3"}, {1009, "ButtonL3"},
+        {1010, "ButtonStart"}, {1011, "ButtonSelect"}, {1012, "DPadLeft"}, {1013, "DPadRight"},
+        {1014, "DPadUp"}, {1015, "DPadDown"}, {1016, "Thumbstick1"}, {1017, "Thumbstick2"},
+    };
+    return data;
+}
 // The alternatives pushValue has to narrow to float32. Taken from the variant
 // itself rather than written out, so reordering Value cannot silently break it.
 constexpr std::size_t kValueUDim = Value(std::in_place_type<UDim>).index();
@@ -4656,6 +4689,20 @@ constexpr std::pair<std::string_view, std::string_view> kMethodOwners[] = {
     {"IsFriendsWith", "Player"},
     {"IsGrounded", "BasePart"},
     {"IsInGroup", "Player"},
+    {"GetKeysPressed", "UserInputService"},
+    {"GetMouseButtonsPressed", "UserInputService"},
+    {"GetMouseLocation", "UserInputService"},
+    {"GetMouseDelta", "UserInputService"},
+    {"GetConnectedGamepads", "UserInputService"},
+    {"GetGamepadConnected", "UserInputService"},
+    {"GetSupportedGamepadKeyCodes", "UserInputService"},
+    {"GetFocusedTextBox", "UserInputService"},
+    {"GetStringForKeyCode", "UserInputService"},
+    {"IsGamepadButtonDown", "UserInputService"},
+    {"GamepadSupports", "UserInputService"},
+    {"GetDeviceAcceleration", "UserInputService"},
+    {"GetDeviceGravity", "UserInputService"},
+    {"GetDeviceRotation", "UserInputService"},
     {"IsKeyDown", "UserInputService"},
     {"IsLoaded", "DataModel"},
     {"IsMouseButtonPressed", "UserInputService"},
@@ -4791,6 +4838,15 @@ bool Environment::Impl::isKnownMethod(std::string_view name) const
         "IsEdit", "IsRunMode", "Run", "Reset", "SetCore",
         "GetCore", "SetCoreGuiEnabled", "GetCoreGuiEnabled", "BindAction", "UnbindAction",
         "GetLastInputType", "IsKeyDown", "IsMouseButtonPressed", "CaptureFocus", "ReleaseFocus",
+        // UserInputService input queries, every one class-scoped in
+        // kMethodOwners above so they read as functions only on that service.
+        // A corpus sample stopped on "GetKeysPressed is not a valid member of
+        // UserInputService", which no client answers.
+        "GetKeysPressed", "GetMouseButtonsPressed", "GetMouseLocation",
+        "GetMouseDelta", "GetConnectedGamepads", "GetGamepadConnected",
+        "GetSupportedGamepadKeyCodes", "GetFocusedTextBox", "GetStringForKeyCode",
+        "IsGamepadButtonDown", "GamepadSupports",
+        "GetDeviceAcceleration", "GetDeviceGravity", "GetDeviceRotation",
         "TweenPosition", "TweenSize", "TweenSizeAndPosition", "IsLoaded",
         // WorldRoot spatial queries. Their absence was itself detectable: a
         // probe calling workspace:GetPartBoundsInBox got "not a valid member of
@@ -11360,6 +11416,99 @@ int Environment::Impl::dispatchServiceMethod(
 
     if (className == "UserInputService")
     {
+        // *** NOTHING IS PRESSED, AND THAT IS THE HONEST ANSWER. *** There is no
+        // keyboard, mouse, gamepad or accelerometer here, so each query answers
+        // what a client answers when the user is touching nothing -- which is
+        // exactly what the harness captured (probe UIS1). These are not stubs
+        // standing in for a device; they are the real answer for a session that
+        // has none.
+        if (method == "GetKeysPressed" || method == "GetMouseButtonsPressed"
+            || method == "GetConnectedGamepads"
+            || method == "GetSupportedGamepadKeyCodes")
+        {
+            lua_createtable(state, 0, 0);
+            return 1;
+        }
+        if (method == "GetGamepadConnected" || method == "IsGamepadButtonDown"
+            || method == "GamepadSupports")
+        {
+            lua_pushboolean(state, 0);
+            return 1;
+        }
+        // No TextBox holds focus, which is also true of every TextBox a client
+        // has not been clicked into -- the reasoning IsFocused already uses.
+        if (method == "GetFocusedTextBox")
+        {
+            lua_pushnil(state);
+            return 1;
+        }
+        // GetMouseDelta is (0, 0) on a client whenever the pointer has not moved
+        // since the last frame, which offline is always.
+        //
+        // *** GetMouseLocation IS A CHOICE, NOT A CAPTURE. *** A client answers
+        // the pointer's real position; the harness saw (886, 431), which is one
+        // machine's cursor and would differ on any other. There is no pointer
+        // here, so (0, 0) is reported -- a position a client can genuinely
+        // return. Inventing a plausible centre-of-screen value would be the
+        // worse lie, the same call the WorldToViewportPoint note makes.
+        if (method == "GetMouseLocation" || method == "GetMouseDelta")
+        {
+            pushValue(state, Vector2{0.0, 0.0});
+            return 1;
+        }
+        // The three device queries all answer an InputObject, even on a machine
+        // with no accelerometer -- which every desktop is, and which is what the
+        // harness captured (probe INPUTOBJ1). Two details here would have been
+        // wrong if guessed:
+        //
+        //   * GetDeviceGravity reports UserInputType **Accelerometer**, not
+        //     Gravity. Only GetDeviceRotation differs, reporting Gyro.
+        //   * GetDeviceRotation returns TWO values, the InputObject and an
+        //     identity CFrame. The other two return one.
+        //
+        // The SAME object comes back on every call (`a() == a()` is true on a
+        // client), so they are cached rather than rebuilt; Parent stays nil, so
+        // they are not parented anywhere the way GetMouse's Mouse is.
+        if (method == "GetDeviceAcceleration" || method == "GetDeviceGravity"
+            || method == "GetDeviceRotation")
+        {
+            const bool rotation = method == "GetDeviceRotation";
+            const std::string key = std::string("__InputObject:") + std::string(method);
+            auto found = singletons.find(key);
+            if (found == singletons.end())
+            {
+                std::shared_ptr<Instance> input = model.createInstance("InputObject");
+                input->setName("InputObject");
+                input->setProperty("Position", Vector3{});
+                input->setProperty("Delta", Vector3{});
+                input->setProperty("KeyCode", EnumValue{"KeyCode", "None", 0});
+                input->setProperty("UserInputType",
+                    rotation ? EnumValue{"UserInputType", "Gyro", 11}
+                             : EnumValue{"UserInputType", "Accelerometer", 10});
+                input->setProperty("UserInputState",
+                    EnumValue{"UserInputState", "Change", 1});
+                found = singletons.emplace(key, std::move(input)).first;
+            }
+            pushInstance(state, found->second);
+            if (!rotation)
+                return 1;
+            pushValue(state, CFrame{});
+            return 2;
+        }
+        if (method == "GetStringForKeyCode")
+        {
+            std::int64_t code = -1;
+            if (ValueBox* box = testValueBox(state, 2))
+                if (const EnumValue* item = std::get_if<EnumValue>(&box->value))
+                    if (item->enumName == "KeyCode")
+                        code = item->value;
+            const auto& legends = keyCodeLegends();
+            const auto found = legends.find(code);
+            const std::string_view text =
+                found == legends.end() ? std::string_view{} : found->second;
+            lua_pushlstring(state, text.data(), text.size());
+            return 1;
+        }
         if (method == "GetLastInputType")
         {
             pushValue(state, EnumValue{"UserInputType", "MouseMovement", 4});
