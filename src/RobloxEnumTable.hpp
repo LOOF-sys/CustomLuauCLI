@@ -742,6 +742,13 @@ inline const std::unordered_map<std::string,
         // is counted. That is exactly how this was first got wrong.
         {"KeyCode",
          {{"Unknown", "None"}}},
+        // Enum.Font.GothamSemibold -> GothamMedium (value 18). Renamed upstream
+        // when the Gotham family was reworked; a client still RESOLVES the old
+        // name, by index and through FromName, and still omits it from
+        // GetEnumItems (53 items on both sides). Measured 2026-09-03, probe
+        // FONTALIAS1. A corpus sample assigns it to TextLabel.Font.
+        {"Font",
+         {{"GothamSemibold", "GothamMedium"}}},
     };
     return data;
 }

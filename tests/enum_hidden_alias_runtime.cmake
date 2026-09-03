@@ -47,6 +47,16 @@ try(\"FromValue 0\", function() return Enum.KeyCode:FromValue(0) end)
 -- the two negatives
 try(\"KeyCode.Nonsense\", function() return Enum.KeyCode.Nonsense end)
 try(\"UserInputType.Unknown\", function() return Enum.UserInputType.Unknown end)
+-- a SECOND alias, same shape, different enum: the Gotham family was renamed
+try(\"Font.GothamSemibold\", function() return Enum.Font.GothamSemibold end)
+say(\"Font.GothamSemibold.Value \" .. tostring(Enum.Font.GothamSemibold.Value))
+say(\"Font items \" .. #Enum.Font:GetEnumItems())
+local fontListed = false
+for _, i in ipairs(Enum.Font:GetEnumItems()) do
+    if i.Name == \"GothamSemibold\" then fontListed = true end
+end
+say(\"Font.GothamSemibold listed \" .. tostring(fontListed))
+try(\"Font FromName GothamSemibold\", function() return Enum.Font:FromName(\"GothamSemibold\") end)
 print(table.concat(out, string.char(10)))
 ")
 
@@ -62,9 +72,9 @@ set(all "${out}${err}")
 
 string(REGEX MATCHALL "EA\| " rows "${all}")
 list(LENGTH rows row_count)
-if(NOT row_count EQUAL 12)
+if(NOT row_count EQUAL 17)
     message(FATAL_ERROR
-        "expected exactly 12 probe rows, got ${row_count} -- the script died "
+        "expected exactly 17 probe rows, got ${row_count} -- the script died "
         "early and the assertions below prove nothing:\n${all}")
 endif()
 
@@ -83,7 +93,13 @@ foreach(expected
         # and an unknown name must still raise, with the client's wording
         "EA| KeyCode.Nonsense = RAISED Nonsense is not a valid member of \"Enum.KeyCode\""
         # this one is NOT an alias on a client -- do not generalise
-        "EA| UserInputType.Unknown = RAISED Unknown is not a valid member of \"Enum.UserInputType\"")
+        "EA| UserInputType.Unknown = RAISED Unknown is not a valid member of \"Enum.UserInputType\""
+        # the Font alias, measured in the same way (probe FONTALIAS1)
+        "EA| Font.GothamSemibold = Enum.Font.GothamMedium"
+        "EA| Font.GothamSemibold.Value 18"
+        "EA| Font items 53"
+        "EA| Font.GothamSemibold listed false"
+        "EA| Font FromName GothamSemibold = Enum.Font.GothamMedium")
     string(FIND "${all}" "${expected}" found)
     if(found EQUAL -1)
         message(FATAL_ERROR

@@ -3517,6 +3517,37 @@ inline double magnitudeFloat32(double x, double y, double z)
     return asFloat32(std::sqrt(asFloat32(
         asFloat32(asFloat32(x * x) + asFloat32(y * y)) + asFloat32(z * z))));
 }
+
+// Vector3.Unit, at the width a client computes it. Measured 2026-09-03 (probe
+// VECUNIT1): the BOXED property, the NATIVE vector's property and
+// vector.normalize all agree on a client, and all three are float32 --
+//
+//     Vector3.new(1, 2, 3).Unit  ->  ... 0.80178368091583252
+//
+// where dividing by a DOUBLE magnitude and narrowing afterwards gives
+// 0.80178374052047729. Only the third component differs, and only for vectors
+// whose magnitude is not exact, so every Pythagorean-triple test agrees either
+// way -- the same one-ULP trap magnitudeFloat32 above documents.
+//
+// No zero guard: a client answers -nan(ind) for the unit of a zero vector, and
+// dividing by the zero magnitude reproduces that. `unit()` further up DOES
+// guard and is left alone -- it serves CFrame construction and Ray.Unit, whose
+// behaviour has not been measured.
+inline Vector3 unitFloat32(Vector3 value)
+{
+    // *** TWO THINGS ARE LOAD-BEARING HERE, and each was verified to matter on
+    // its own against the captured rows: the components are narrowed BEFORE any
+    // arithmetic, and the division is a RECIPROCAL MULTIPLY. Dividing by the
+    // magnitude, even with narrowed inputs, gives 0.26726120710372925 for
+    // (0.1, 0.2, 0.3) where a client gives 0.26726123690605164 -- and a
+    // reciprocal WITHOUT narrowing gets the third component wrong instead. Only
+    // both together reproduce all five measured vectors.
+    const double x = asFloat32(value.x);
+    const double y = asFloat32(value.y);
+    const double z = asFloat32(value.z);
+    const double inverse = asFloat32(1.0 / magnitudeFloat32(x, y, z));
+    return {asFloat32(x * inverse), asFloat32(y * inverse), asFloat32(z * inverse)};
+}
 // The alternatives pushValue has to narrow to float32. Taken from the variant
 // itself rather than written out, so reordering Value cannot silently break it.
 constexpr std::size_t kValueUDim = Value(std::in_place_type<UDim>).index();
@@ -5610,6 +5641,36 @@ void Environment::Impl::fireFrame(double deltaSeconds)
     });
 }
 
+// The sequence-valued properties whose defaults are COMPUTED rather than seeded
+// -- the model's property map cannot build a NumberSequence or ColorSequence
+// record. Captured 2026-08-31 (BULKPROP1/3/4); every one is a two-keypoint
+// constant, one at time 0 and one at time 1.
+//
+// *** SHARED WITH THE WRITE PATH ON PURPOSE. *** It used to live inside
+// lInstanceIndex, so __newindex knew nothing about these ten members and
+// refused every write with "X is not a valid member of CLASS" -- a message that
+// is both wrong (the member exists, and reads fine) and misleading. A sample in
+// the corpus died on exactly that, assigning UIGradient.Color.
+struct SequenceDefault
+{
+    std::string_view className;
+    std::string_view member;
+    bool colour;
+    double value;   // ignored for colour, which is always white
+};
+inline constexpr SequenceDefault kSequenceDefaults[] = {
+    {"Beam", "Color", true, 0.0},
+    {"Beam", "Transparency", false, 0.5},
+    {"ParticleEmitter", "Color", true, 0.0},
+    {"ParticleEmitter", "Size", false, 1.0},
+    {"ParticleEmitter", "Squash", false, 0.0},
+    {"ParticleEmitter", "Transparency", false, 0.0},
+    {"Trail", "Color", true, 0.0},
+    {"Trail", "Transparency", false, 0.5},
+    {"UIGradient", "Color", true, 0.0},
+    {"UIGradient", "Transparency", false, 0.0},
+};
+
 int Environment::Impl::lInstanceIndex(lua_State* state)
 {
     Impl* owner = instanceOwner(state);
@@ -5914,29 +5975,16 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
     // a 0.5 transparency, ParticleEmitter.Size is 1, and its Squash and
     // Transparency are 0. A single blanket default would be wrong for most.
     {
-        struct SequenceDefault
-        {
-            std::string_view className;
-            std::string_view member;
-            bool colour;
-            double value;   // ignored for colour, which is always white
-        };
-        static constexpr SequenceDefault kSequenceDefaults[] = {
-            {"Beam", "Color", true, 0.0},
-            {"Beam", "Transparency", false, 0.5},
-            {"ParticleEmitter", "Color", true, 0.0},
-            {"ParticleEmitter", "Size", false, 1.0},
-            {"ParticleEmitter", "Squash", false, 0.0},
-            {"ParticleEmitter", "Transparency", false, 0.0},
-            {"Trail", "Color", true, 0.0},
-            {"Trail", "Transparency", false, 0.5},
-            {"UIGradient", "Color", true, 0.0},
-            {"UIGradient", "Transparency", false, 0.0},
-        };
         for (const SequenceDefault& row : kSequenceDefaults)
         {
             if (key != row.member || !box->value->isA(std::string(row.className)))
                 continue;
+            // A value the guest ASSIGNED wins over the captured default. Without
+            // this the computed default would keep being served and a write
+            // would silently not stick, which is the failure the write fix below
+            // would otherwise have produced.
+            if (box->value->property(key) != nullptr)
+                break;
             std::vector<std::vector<RecordField>> keypoints;
             for (double time : {0.0, 1.0})
             {
@@ -6620,6 +6668,40 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
     // `pcall(function() game.<garbage> = 1 end)` and expects a failure. Only
     // properties the instance already carries (pre-populated per class) may be
     // written; an unknown key is rejected exactly as Roblox rejects it.
+    // The ten sequence-valued members are READABLE (served from
+    // kSequenceDefaults) but were never seeded, so the existence test below
+    // rejected every write to them as "not a valid member" -- of a member that
+    // demonstrably exists. Measured against a client (probe SEQWRITE1):
+    //
+    //     g.Color = ColorSequence.new(...)   OK, and reads back
+    //     g.Color = Color3.new(1,0,0)        Unable to assign property Color.
+    //                                        ColorSequence expected, got Color3
+    //     g.Color = 5 / nil / NumberSequence ... got number / nil / NumberSequence
+    //
+    // so a wrong type is a TYPE error, never a membership error.
+    for (const SequenceDefault& row : kSequenceDefaults)
+    {
+        if (key != row.member || !box->value->isA(std::string(row.className)))
+            continue;
+        const char* wanted = row.colour ? "ColorSequence" : "NumberSequence";
+        RecordBox* record = testRecordBox(state, 3);
+        if (!record || record->typeName != wanted)
+        {
+            // A Roblox datatype names ITS type rather than "userdata", the same
+            // rule the Capabilities check above follows.
+            const std::string given = record ? record->typeName
+                                             : std::string(luaL_typename(state, 3));
+            return raiseBareLuaError(state,
+                "Unable to assign property " + key + ". " + std::string(wanted)
+                + " expected, got " + given);
+        }
+        Value stored;
+        std::string error;
+        if (owner->readValue(state, 3, stored, error))
+            box->value->setProperty(key, stored);
+        return 0;
+    }
+
     if (box->value->property(key) == nullptr)
     {
         // Same shape as the read path above. The READ side is measured; this
@@ -11438,7 +11520,7 @@ int Environment::Impl::lValueIndex(lua_State* state)
         if (key == "Y" || key == "y") { lua_pushnumber(state, vector3Value->y); return 1; }
         if (key == "Z" || key == "z") { lua_pushnumber(state, vector3Value->z); return 1; }
         if (key == "Magnitude" || key == "magnitude") { lua_pushnumber(state, magnitudeFloat32(vector3Value->x, vector3Value->y, vector3Value->z)); return 1; }
-        if (key == "Unit" || key == "unit") { owner->pushValue(state, unit(*vector3Value)); return 1; }
+        if (key == "Unit" || key == "unit") { owner->pushValue(state, unitFloat32(*vector3Value)); return 1; }
     }
     else if (const auto* colorValue = std::get_if<Color3>(&box->value))
     {
@@ -13636,6 +13718,19 @@ int Environment::Impl::lVectorIndex(lua_State* state)
     const char* key = keyStorage.c_str();
     const std::string name = key ? key : "";
 
+    // *** THE COMPONENTS. *** The note beside this metatable said "X/Y/Z are
+    // answered by the VM itself" -- they are not, once an __index is installed:
+    // it takes the lookup and this handler raised "X is not a valid member of
+    // Vector3" for the one member every Vector3 certainly has. Only vectors
+    // from the `vector` library reach here (Vector3.new builds a boxed record
+    // on another path), so `vector.create(1,2,3).X` raised while
+    // `Vector3.new(1,2,3).X` answered 1, for two values that compare EQUAL and
+    // both report typeof "Vector3". Measured 2026-09-03 (probe VECLIB1): a
+    // client answers 1/2/3 for both spellings. A corpus sample died here.
+    if (name == "X" || name == "x") { lua_pushnumber(state, self.x); return 1; }
+    if (name == "Y" || name == "y") { lua_pushnumber(state, self.y); return 1; }
+    if (name == "Z" || name == "z") { lua_pushnumber(state, self.z); return 1; }
+
     if (name == "Magnitude")
     {
         // Float32, to agree with vector.magnitude on the SAME vector. Before
@@ -13648,10 +13743,11 @@ int Environment::Impl::lVectorIndex(lua_State* state)
     }
     if (name == "Unit")
     {
-        const double length = std::sqrt(self.x * self.x + self.y * self.y + self.z * self.z);
-        // Roblox answers a vector of NaNs for the unit of a zero vector rather
-        // than raising; dividing by zero here reproduces that.
-        owner->pushValue(state, Vector3{self.x / length, self.y / length, self.z / length});
+        // Same float32 normalize the boxed property uses, which is what makes
+        // this agree with vector.normalize on the SAME vector -- a client has
+        // all three identical (VECUNIT1). The zero vector still answers
+        // -nan(ind), because unitFloat32 divides rather than guarding.
+        owner->pushValue(state, unitFloat32(self));
         return 1;
     }
 
