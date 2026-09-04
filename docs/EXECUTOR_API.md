@@ -155,9 +155,20 @@ nothing and disconnecting it disconnects nothing.
 
 ### `getcallbackvalue(instance, property)` — **MODELLED**
 
-A plain field read of `instance[property]`. Real Roblox returns the callback
-bound to a `BindableFunction`-style property; there is no callback registry
-here.
+Returns the callback bound to a callback member -- `BindableFunction.OnInvoke`,
+`RemoteFunction.OnServerInvoke` / `.OnClientInvoke`,
+`MarketplaceService.ProcessReceipt` -- or `nil` when nothing is bound. The
+function that comes back is the one that was assigned, not a copy, and calling
+it runs the callback.
+
+This is the only way to read those members: a normal read RAISES (`you can only
+set the callback value, get is not available`), which is what a client does to a
+script. Until 2026-09-03 this was a plain field read of `instance[property]`, so
+it raised for exactly the members it exists for and answered only ordinary
+properties, where it is redundant with a normal read.
+
+An ordinary property still answers its value, so the function is safe to point
+at anything.
 
 ---
 

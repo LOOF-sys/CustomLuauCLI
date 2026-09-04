@@ -1769,6 +1769,12 @@ constexpr const char* kInstanceCacheKey = "customluau.instances";
 constexpr const char* kEnumItemCacheKey = "customluau.enumitems";
 // Registry slot for the shared per-name method closures; see pushMethodClosure.
 constexpr const char* kMethodCacheKey = "customluau.methods";
+// Lets the EXECUTOR side read a callback member. Reading one through the normal
+// path raises ("you can only set the callback value"), which is right for a
+// script but wrong for getcallbackvalue, whose whole job is to return the bound
+// callback. The lookup lives here because only this translation unit knows the
+// instance box; the executor fetches it from the registry and calls it.
+constexpr const char* kCallbackLookupKey = "customluau.callbacklookup";
 // Table-valued fields on a params object -- the Instance filter lists -- which
 // no datatype value can hold. Weak keys, so a collected record drops its entry.
 constexpr const char* kRecordTableFieldsKey = "customluau.recordtables";
@@ -2384,6 +2390,7 @@ struct Environment::Impl
     static int lInstanceNewIndex(lua_State* state);
     static int lInstanceNamecall(lua_State* state);
     static int lInstanceMethod(lua_State* state);
+    static int lCallbackLookup(lua_State* state);
     static int lInstanceToString(lua_State* state);
     static int lInstanceEqual(lua_State* state);
     static int lSignalEqual(lua_State* state);
@@ -2929,6 +2936,10 @@ void Environment::Impl::registerGlobals()
     pushOwnerClosure(state, &lInstanceNew, "new");
     lua_setfield(state, -2, "new");
     lua_setglobal(state, "Instance");
+
+    // Registry, not a global: the guest must not see it. See kCallbackLookupKey.
+    pushOwnerClosure(state, &lCallbackLookup, "callbacklookup");
+    lua_setfield(state, LUA_REGISTRYINDEX, kCallbackLookupKey);
 
     registerConstructor("Vector2", &lVector2New);
     lua_getglobal(state, "Vector2");
@@ -7071,6 +7082,42 @@ int Environment::Impl::lInstanceNamecall(lua_State* state)
     if (!method)
         return raiseLuaError(state, "unable to resolve Instance method name");
     return owner->dispatchInstanceMethod(state, method);
+}
+
+// (instance, memberName) -> boundCallback, isCallbackMember
+//
+// Two results, because nil alone is ambiguous: a callback member with nothing
+// bound and a member that is not a callback at all both have no value, and only
+// the first should answer nil rather than fall back to a field read that RAISES.
+// Never raises itself -- an executor query about an unbound member is a
+// question, not an error.
+int Environment::Impl::lCallbackLookup(lua_State* state)
+{
+    Impl* owner = upvalueOwner(state, 1);
+    if (!owner)
+    {
+        lua_pushnil(state);
+        lua_pushboolean(state, 0);
+        return 2;
+    }
+    ActiveStateScope scope(owner, state);
+    InstanceBox* self = testBox<InstanceBox>(state, 1, kInstanceMeta);
+    const char* member = lua_tostring(state, 2);
+    if (!self || !self->value || !member
+        || !isCallbackMember(self->value->className(), member))
+    {
+        lua_pushnil(state);
+        lua_pushboolean(state, 0);
+        return 2;
+    }
+    if (const auto found =
+            owner->callbackRefs.find(std::to_string(self->value->id()) + ":" + member);
+        found != owner->callbackRefs.end())
+        lua_getref(state, found->second);
+    else
+        lua_pushnil(state);
+    lua_pushboolean(state, 1);
+    return 2;
 }
 
 int Environment::Impl::lInstanceMethod(lua_State* state)

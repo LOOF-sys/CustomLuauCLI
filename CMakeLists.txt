@@ -1210,6 +1210,16 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/service_surface_runtime.cmake"
     )
 
+    # getcallbackvalue read the field, so it raised on the write-only members it
+    # exists to read. Now it asks the callback registry first.
+    add_test(
+        NAME custom-luau-getcallbackvalue-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/getcallbackvalue-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/getcallbackvalue_runtime.cmake"
+    )
+
     # The missing-member message is quoted for some datatypes and bare for others,
     # and the split is not structural (Ray and Region3 are bare, TweenInfo beside
     # them quotes; UDim quotes, UDim2 does not). Eighteen of twenty-eight were

@@ -3221,6 +3221,42 @@ struct ExecutorEnvironment::Impl
     static int lGetCallbackValue(lua_State* state)
     {
         const char* property = luaL_checkstring(state, 2);
+
+        // A callback member cannot be read through the normal path: it RAISES
+        // ("OnInvoke is a callback member of BindableFunction; you can only set
+        // the callback value, get is not available"), which is exactly what a
+        // client does to a script -- and exactly what getcallbackvalue exists
+        // to get around. Reading the field here made the one case this function
+        // is for the one case it could not answer. The Roblox side publishes a
+        // lookup in the registry; ask it first.
+        lua_getfield(state, LUA_REGISTRYINDEX, "customluau.callbacklookup");
+        if (lua_isfunction(state, -1))
+        {
+            lua_pushvalue(state, 1);
+            lua_pushvalue(state, 2);
+            if (lua_pcall(state, 2, 2, 0) == 0)
+            {
+                // The second result says the member IS a callback one, in which
+                // case nil is the answer rather than a reason to read the field
+                // -- reading it would raise on the very members this is for.
+                const bool isCallback = lua_toboolean(state, -1) != 0;
+                lua_pop(state, 1);
+                if (isCallback)
+                    return 1;
+                lua_pop(state, 1);
+            }
+            else
+            {
+                lua_pop(state, 1);
+            }
+        }
+        else
+        {
+            lua_pop(state, 1);
+        }
+
+        // Not a bound callback. Ordinary properties still answer their value,
+        // which is what this returned before and what a plain read gives.
         lua_getfield(state, 1, property);
         return 1;
     }
