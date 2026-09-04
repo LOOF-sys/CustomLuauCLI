@@ -11833,6 +11833,26 @@ int Environment::Impl::dispatchServiceMethod(
         // Measured 2026-09-03 (probe GAPS2).
         if (method == "GetPlatform")
         {
+            // ...but the refusal is CONTEXT-dependent, and --executor is not
+            // that context. Measured twice in Studio (probes GAPS2 and PLAT2),
+            // both at plugin/edit level, where it is refused. An executor runs
+            // its script with RobloxScript-equivalent access, and THIS HOST
+            // ALREADY GRANTS THAT under --executor: game:GetService("CoreGui")
+            // answers and a ScreenGui parents into it, which a real client gates
+            // behind exactly the capability named in the message below. Refusing
+            // here while allowing that was internally inconsistent, and it is
+            // what stopped ironbrew-prometheus-forks/unknown-obf-13, which calls
+            // GetPlatform unprotected -- its author expected an executor to
+            // answer.
+            //
+            // NOT captured from a real executor, because there is none here to
+            // capture from. The refusal is kept for every other mode, where it
+            // IS what a client does.
+            if (config.executor)
+            {
+                pushValue(state, EnumValue{"Platform", "Windows", 0});
+                return 1;
+            }
             return raiseBareLuaError(state,
                 "The current thread cannot call 'GetPlatform' "
                 "(lacking capability RobloxScript)");

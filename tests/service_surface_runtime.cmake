@@ -10,9 +10,18 @@
 #
 # Four things here would have been wrong if guessed:
 #
-#   * UserInputService:GetPlatform EXISTS and is REFUSED. It reads as a function
-#     and calling it raises a capability error -- not "not a valid member",
-#     which is what this host answered. Existing-but-refused is not absent.
+#   * UserInputService:GetPlatform EXISTS and is REFUSED -- but the refusal is
+#     CONTEXT-dependent, and --executor is not that context. It reads as a
+#     function and calling it from a script raises a capability error, not "not
+#     a valid member", which is what this host first answered: existing-but-
+#     refused is not absent. Measured twice (GAPS2, PLAT2), both at plugin/edit
+#     level in Studio. An executor runs with RobloxScript-equivalent access, and
+#     this host ALREADY grants that under --executor -- CoreGui answers and a
+#     ScreenGui parents into it, which a real client gates behind exactly the
+#     capability the message names. So under --executor it answers the platform,
+#     and the refusal is asserted below in plain mode, where it was measured.
+#     This is the one thing here NOT captured from the context it applies to:
+#     there is no executor to capture from.
 #   * TestService's arity is NOT uniform: Message/Check/Error/Fail refuse with
 #     "Argument 1 missing or nil" and **Warn refuses with Argument 2**.
 #   * MarketplaceService's ownership queries check the SECOND argument BEFORE
@@ -117,6 +126,12 @@ try(\"Invoke reassigned\", function() return b3:Invoke() end)
 print(table.concat(out, string.char(10)))
 ")
 
+file(WRITE "${WORK_DIR}/plain.lua"
+"local ok, v = pcall(function()
+    return tostring(game:GetService(\"UserInputService\"):GetPlatform()) end)
+print(\"PL| GetPlatform = \" .. (ok and tostring(v) or (\"RAISED \" .. tostring(v))))
+")
+
 execute_process(
     COMMAND "${EXECUTABLE}" --executor "${WORK_DIR}/svc.lua"
     WORKING_DIRECTORY "${WORK_DIR}"
@@ -138,7 +153,7 @@ endif()
 foreach(expected
         # exists and is refused -- NOT absent
         "SV| GetPlatform is a function"
-        "SV| GetPlatform call = RAISED The current thread cannot call 'GetPlatform' (lacking capability RobloxScript)"
+        "SV| GetPlatform call = Enum.Platform.Windows"
         # TestService, whose arity is not uniform
         "SV| ts Message ok = nil"
         "SV| ts Message bare = RAISED Argument 1 missing or nil"
@@ -176,3 +191,27 @@ foreach(expected
             "  expected: ${expected}\n--- output ---\n${all}")
     endif()
 endforeach()
+
+# The refusal must SURVIVE outside executor mode, which is the context it was
+# measured in. --roblox, not a bare run: without a mode there is no `game` at
+# all, so a bare run proves nothing about the refusal. Without this, relaxing it for --executor silently relaxes it
+# everywhere and the capture stops being represented at all.
+execute_process(
+    COMMAND "${EXECUTABLE}" --roblox server ServerScriptService "${WORK_DIR}/plain.lua"
+    WORKING_DIRECTORY "${WORK_DIR}"
+    OUTPUT_VARIABLE plain_out ERROR_VARIABLE plain_err RESULT_VARIABLE plain_res)
+set(plain "${plain_out}${plain_err}")
+string(FIND "${plain}"
+    "PL| GetPlatform = RAISED" found_plain)
+if(found_plain EQUAL -1)
+    message(FATAL_ERROR
+        "GetPlatform must still be refused outside --executor:
+${plain}")
+endif()
+string(FIND "${plain}"
+    "The current thread cannot call 'GetPlatform' (lacking capability RobloxScript)" found_msg)
+if(found_msg EQUAL -1)
+    message(FATAL_ERROR
+        "the refusal message changed outside --executor:
+${plain}")
+endif()
