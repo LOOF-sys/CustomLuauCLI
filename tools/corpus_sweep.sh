@@ -61,6 +61,18 @@ SAMPLES="$(cd "$SAMPLES" && pwd)"
 mkdir -p "$OUTDIR"
 OUTDIR="$(cd "$OUTDIR" && pwd)"
 
+# Build the command as an ARRAY, and append the extra flags ONLY when there are
+# some. "${EXTRA[@]:-}" looks like the safe form under `set -u`, but for an
+# EMPTY array it expands to a single EMPTY argument, which the CLI reads as a
+# second script file -- "only one script file or -e expression may be supplied"
+# -- so every sample scores ERR. Caught by sweeping a baseline build with no
+# extra flags: the flagged path had been tested and the unflagged one had not,
+# and the unflagged one is what the DEFAULT invocation uses. Test both.
+CMD=("$EXE" --executor)
+if [ "${#EXTRA[@]}" -gt 0 ]; then
+    CMD+=("${EXTRA[@]}")
+fi
+
 mkdir -p "$OUTDIR/logs"
 TSV="$OUTDIR/status.tsv"
 : > "$TSV"
@@ -68,7 +80,7 @@ TSV="$OUTDIR/status.tsv"
 # Record what produced the numbers, in the file that holds them.
 {
     printf '# exe\t%s\n' "$EXE"
-    printf '# flags\t--executor %s --run-seconds %s\n' "${EXTRA[*]:-}" "$SECONDS_LIMIT"
+    printf '# flags\t%s --run-seconds %s\n' "${CMD[*]:1}" "$SECONDS_LIMIT"
     printf '# date\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
 } >> "$TSV"
 
@@ -77,7 +89,7 @@ find "$SAMPLES" -type f \( -name '*.lua' -o -name '*.luau' \) \
     [ -z "$f" ] && continue
     log="$OUTDIR/logs/$(echo "$f" | tr '/' '_').log"
     start=$(date +%s)
-    ( cd "$OUTDIR/logs" && "$EXE" --executor "${EXTRA[@]:-}" \
+    ( cd "$OUTDIR/logs" && "${CMD[@]}" \
         --run-seconds "$SECONDS_LIMIT" "$SAMPLES/$f" ) > "$log" 2>&1
     rc=$?
     elapsed=$(( $(date +%s) - start ))
