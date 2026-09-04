@@ -1,5 +1,7 @@
 #include "RobloxModel.hpp"
 
+#include "RobloxClassTable.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -8,6 +10,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_set>
 
 namespace roblox
 {
@@ -1034,6 +1037,24 @@ const std::unordered_map<std::string, std::string>& inheritance()
         {"WrapTextureTransfer", "Instance"},
     };
     return values;
+}
+
+// Every name the inheritance table mentions, on either side of an edge. The
+// values matter as much as the keys: Instance, BasePart, GuiObject and the rest
+// are abstract and appear only as PARENTS, so a keys-only test would miss
+// exactly the classes GetService has to answer nil for.
+const std::unordered_set<std::string>& knownClassNames()
+{
+    static const std::unordered_set<std::string> names = [] {
+        std::unordered_set<std::string> values;
+        for (const auto& [child, parent] : inheritance())
+        {
+            values.insert(child);
+            values.insert(parent);
+        }
+        return values;
+    }();
+    return names;
 }
 
 void appendDescendants(const std::shared_ptr<Instance>& instance, std::vector<std::shared_ptr<Instance>>& output)
@@ -6886,4 +6907,12 @@ Vector3 transformPoint(const CFrame& frame, const Vector3& point)
         axis(frame.position.z, frame.rotation[6], point.x, frame.rotation[7], point.y, frame.rotation[8], point.z),
     };
 }
+bool isKnownClassName(std::string_view name)
+{
+    if (customluau::robloxclasses::isCreatable(name)
+        || customluau::robloxclasses::isService(name))
+        return true;
+    return knownClassNames().count(std::string(name)) != 0;
+}
+
 } // namespace roblox

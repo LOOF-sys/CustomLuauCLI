@@ -256,4 +256,10 @@ private:
 [[nodiscard]] CFrame cframeFromEuler(double xRadians, double yRadians, double zRadians, Vector3 position = {});
 [[nodiscard]] CFrame multiply(const CFrame& left, const CFrame& right);
 [[nodiscard]] Vector3 transformPoint(const CFrame& frame, const Vector3& point);
+// Whether Roblox knows this class name AT ALL -- creatable, service, or an
+// abstract one like Instance/BasePart/GuiObject that only ever appears as a
+// base. GetService needs the distinction: a client answers nil for a known
+// class that is not a service and only RAISES for a name it does not know.
+[[nodiscard]] bool isKnownClassName(std::string_view name);
+
 } // namespace roblox

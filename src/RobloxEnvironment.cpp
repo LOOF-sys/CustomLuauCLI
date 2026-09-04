@@ -9030,11 +9030,87 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
         // for a string a client rejects.
         if (lua_isnoneornil(state, 2))
             return raiseBareLuaError(state, "Argument 1 missing or nil");
-        const std::string name = luaL_checkstring(state, 2);
-        if (!customluau::robloxclasses::isService(name))
-            return raiseBareLuaError(state, "'" + name + "' is not a valid Service name");
-        pushInstance(state, model.getService(name));
-        return 1;
+
+        // A NON-STRING IS STRINGIFIED, NOT REFUSED. luaL_checkstring raised a
+        // Luau argument error for a table or a boolean; a client reports
+        // '{}' and 'true' through the ordinary Service-name message.
+        // Measured SVC1: GetService(5) -> '5', ({}) -> '{}', (true) -> 'true'.
+        std::string name;
+        if (lua_isstring(state, 2))
+            name = lua_tostring(state, 2);
+        else if (lua_isboolean(state, 2))
+            name = lua_toboolean(state, 2) != 0 ? "true" : "false";
+        else if (lua_istable(state, 2))
+            name = "{}";
+        else
+            name = luaL_typename(state, 2);
+
+        // *** GetService HAS FOUR OUTCOMES, not two. *** All measured through
+        // the studio harness (probes SVC1-SVC4), each with controls:
+        //
+        //   a real service            the service
+        //   a settings singleton      RAISES "Invalid parent for Service."
+        //   a known class, not a      nil -- Part, Folder, Model, Humanoid,
+        //     service                 TextLabel, Accessory, BindableEvent, and
+        //                             the abstract Instance, BasePart,
+        //                             GuiObject all answer nil
+        //   a name Roblox knows       RAISES "'X' is not a valid Service name"
+        //     nothing about
+        //
+        // This host raised for every non-service, so it turned two of those
+        // four into an error. Samples read the difference: three corpus samples
+        // ask for RenderSettings, NetworkSettings and UserGameSettings, which
+        // are the RAISING kind, and this host handed back a service instead.
+        // *** ONLY WHEN THE RECEIVER IS THE DataModel. *** The settings
+        // singletons are reached through settings() and UserSettings(), where
+        // they are perfectly valid -- settings():GetService("NetworkSettings")
+        // answers an object named "Network" (measured SVCNAME1, and asserted by
+        // service_names_runtime). The refusal is about parenting them to the
+        // PLACE, which is why the message names it. Applying the rule to every
+        // receiver broke that test, which is what caught this.
+        const bool onDataModel = self && self->className() == "DataModel";
+
+        for (const std::string_view unparentable : {
+                 std::string_view{"DebugSettings"}, std::string_view{"GameSettings"},
+                 std::string_view{"LuaSettings"}, std::string_view{"NetworkSettings"},
+                 std::string_view{"PhysicsSettings"}, std::string_view{"RenderSettings"},
+                 std::string_view{"SlimDebugSettings"}, std::string_view{"Studio"},
+                 std::string_view{"UserGameSettings"}})
+        {
+            if (!onDataModel || name != unparentable)
+                continue;
+            // Verbatim, including the space before the full stop, which is what
+            // an empty parent path leaves behind. 73 characters for
+            // RenderSettings on a place named Place1 (SVC4 measured the length
+            // and the last two bytes, 32 then 46, to pin exactly that).
+            return raiseBareLuaError(state,
+                "Invalid parent for Service. " + name + " cannot be parented to "
+                    + (self ? self->name() : std::string("game")) + " .");
+        }
+
+        // Dump-derived services() lists this, but a client does not serve it --
+        // it answers nil, like any other known non-service class. Measured
+        // (SVC4). Others may be wrong the same way and simply have not been
+        // measured; this is the one that has.
+        if (onDataModel && name == "AvatarSettings")
+        {
+            lua_pushnil(state);
+            return 1;
+        }
+
+        if (customluau::robloxclasses::isService(name))
+        {
+            pushInstance(state, model.getService(name));
+            return 1;
+        }
+        // Also DataModel-only: what settings() answers for a non-service class
+        // has not been measured, so it keeps the behaviour it had.
+        if (onDataModel && roblox::isKnownClassName(name))
+        {
+            lua_pushnil(state);
+            return 1;
+        }
+        return raiseBareLuaError(state, "'" + name + "' is not a valid Service name");
     }
     if (method == "FindService")
     {
