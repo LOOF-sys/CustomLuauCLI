@@ -61,6 +61,15 @@ try(\"colour given NumberSequence\", function() g.Color = NumberSequence.new(1) 
 try(\"alpha given number\", function() g.Transparency = 0.5 end)
 -- and an unknown member is STILL a membership error
 try(\"unknown member\", function() g.NoSuchThing = 1 end)
+-- FontFace has the SAME shape: computed on read, and it was refused on write
+local t = Instance.new(\"TextLabel\")
+say(\"font default \" .. tostring(t.FontFace))
+try(\"font write\", function() t.FontFace = Font.new(\"rbxasset://fonts/families/Arial.json\") end)
+say(\"font reads \" .. tostring(t.FontFace))
+try(\"font given number\", function() t.FontFace = 5 end)
+try(\"font given EnumItem\", function() t.FontFace = Enum.Font.Gotham end)
+-- and the class that has Font but NOT FontFace must still refuse it
+try(\"bounds FontFace\", function() return Instance.new(\"GetTextBoundsParams\").FontFace end)
 print(table.concat(out, string.char(10)))
 ")
 
@@ -76,9 +85,9 @@ set(all "${out}${err}")
 
 string(REGEX MATCHALL "SQ\\| " rows "${all}")
 list(LENGTH rows row_count)
-if(NOT row_count EQUAL 17)
+if(NOT row_count EQUAL 23)
     message(FATAL_ERROR
-        "expected exactly 17 probe rows, got ${row_count} -- the script died "
+        "expected exactly 23 probe rows, got ${row_count} -- the script died "
         "early and the assertions below prove nothing:\n${all}")
 endif()
 
@@ -103,7 +112,15 @@ foreach(expected
         "SQ| colour given NumberSequence = RAISED Unable to assign property Color. ColorSequence expected, got NumberSequence"
         "SQ| alpha given number = RAISED Unable to assign property Transparency. NumberSequence expected, got number"
         # and an unknown member is still refused as a member
-        "SQ| unknown member = RAISED NoSuchThing is not a valid member of UIGradient")
+        "SQ| unknown member = RAISED NoSuchThing is not a valid member of UIGradient"
+        # FontFace, same defect and same fix (probe FONTFACE2)
+        "SQ| font default Font { Family = rbxasset://fonts/families/LegacyArial.json, Weight = Regular, Style = Normal }"
+        "SQ| font write = OK"
+        "SQ| font reads Font { Family = rbxasset://fonts/families/Arial.json, Weight = Regular, Style = Normal }"
+        "SQ| font given number = RAISED Unable to assign property FontFace. Font expected, got number"
+        "SQ| font given EnumItem = RAISED Unable to assign property FontFace. Font expected, got EnumItem"
+        # GetTextBoundsParams carries Font, NOT FontFace -- a client refuses this
+        "SQ| bounds FontFace = RAISED FontFace is not a valid member of GetTextBoundsParams")
     string(FIND "${all}" "${expected}" found)
     if(found EQUAL -1)
         message(FATAL_ERROR

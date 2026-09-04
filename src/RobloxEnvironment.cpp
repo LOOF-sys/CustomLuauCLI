@@ -5763,6 +5763,32 @@ struct SequenceDefault
     bool colour;
     double value;   // ignored for colour, which is always white
 };
+// The font-valued property defaults, computed for the same reason the sequence
+// ones are: the model's property map cannot build a Font record. SHARED with the
+// write path, which knew nothing about them and so refused every assignment to
+// TextLabel.FontFace with "not a valid member" -- of a member that reads fine.
+// A corpus sample named it through a swallowed pcall.
+//
+// The last row is GetTextBoundsParams's **Font**, not FontFace: that class has
+// no FontFace at all, and a client refuses it there, which this host already
+// did correctly.
+struct FontDefault
+{
+    std::string_view className;
+    std::string_view member;
+    std::string_view family;
+    std::string_view weightName;
+    std::int64_t weight;
+};
+inline constexpr FontDefault kFontDefaults[] = {
+    {"TextLabel", "FontFace", "LegacyArial", "Regular", 400},
+    {"TextButton", "FontFace", "LegacyArial", "Regular", 400},
+    {"TextBox", "FontFace", "LegacyArial", "Regular", 400},
+    {"InputActionLabel", "FontFace", "LegacyArial", "Regular", 400},
+    {"BubbleChatMessageProperties", "FontFace", "GothamSSm", "Medium", 500},
+    {"GetTextBoundsParams", "Font", "SourceSansPro", "Regular", 400},
+};
+
 inline constexpr SequenceDefault kSequenceDefaults[] = {
     {"Beam", "Color", true, 0.0},
     {"Beam", "Transparency", false, 0.5},
@@ -6126,26 +6152,15 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
     // BubbleChatMessageProperties is the one that also differs in WEIGHT, so a
     // table keyed on family alone would still have been wrong for it.
     {
-        struct FontDefault
-        {
-            std::string_view className;
-            std::string_view member;
-            std::string_view family;
-            std::string_view weightName;
-            std::int64_t weight;
-        };
-        static constexpr FontDefault kFontDefaults[] = {
-            {"TextLabel", "FontFace", "LegacyArial", "Regular", 400},
-            {"TextButton", "FontFace", "LegacyArial", "Regular", 400},
-            {"TextBox", "FontFace", "LegacyArial", "Regular", 400},
-            {"InputActionLabel", "FontFace", "LegacyArial", "Regular", 400},
-            {"BubbleChatMessageProperties", "FontFace", "GothamSSm", "Medium", 500},
-            {"GetTextBoundsParams", "Font", "SourceSansPro", "Regular", 400},
-        };
         for (const FontDefault& row : kFontDefaults)
         {
             if (key != row.member || !box->value->isA(std::string(row.className)))
                 continue;
+            // An ASSIGNED value wins over the captured default, exactly as it
+            // does for the sequences above -- without this a write would be
+            // accepted and then never seen again.
+            if (box->value->property(key) != nullptr)
+                break;
             owner->pushRecord(state, "Font", {
                 {"Family", "rbxasset://fonts/families/" + std::string(row.family) + ".json"},
                 {"Weight", EnumValue{"FontWeight", std::string(row.weightName), row.weight}},
@@ -6806,6 +6821,32 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
     //     g.Color = 5 / nil / NumberSequence ... got number / nil / NumberSequence
     //
     // so a wrong type is a TYPE error, never a membership error.
+    // FontFace has the same shape as the sequences: computed on read, unknown to
+    // the write path, so every assignment was refused as a membership error.
+    // Measured 2026-09-03 (probe FONTFACE2): a Font is accepted and reads back,
+    // and a wrong type is a TYPE error naming the datatype --
+    //     t.FontFace = 5              Unable to assign property FontFace.
+    //                                 Font expected, got number
+    //     t.FontFace = Enum.Font.Gotham   ... got EnumItem
+    for (const FontDefault& row : kFontDefaults)
+    {
+        if (key != row.member || !box->value->isA(std::string(row.className)))
+            continue;
+        RecordBox* record = testRecordBox(state, 3);
+        if (!record || record->typeName != "Font")
+        {
+            const std::string given = record ? record->typeName
+                                             : std::string(luaL_typename(state, 3));
+            return raiseBareLuaError(state,
+                "Unable to assign property " + key + ". Font expected, got " + given);
+        }
+        Value stored;
+        std::string error;
+        if (owner->readValue(state, 3, stored, error))
+            box->value->setProperty(key, stored);
+        return 0;
+    }
+
     for (const SequenceDefault& row : kSequenceDefaults)
     {
         if (key != row.member || !box->value->isA(std::string(row.className)))
