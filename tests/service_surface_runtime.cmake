@@ -26,11 +26,38 @@
 # rather than answering nil, and writing accepts ANYTHING, a non-function
 # included.
 #
-# *** KNOWN LIMITATION, DELIBERATELY NOT ASSERTED AS WORKING. *** A client wires
-# the callback: after bf.OnInvoke = f, bf:Invoke(21) returns 42. Value has no
-# function alternative, so the function is accepted and dropped here and Invoke
-# still answers nil. The row below pins the CURRENT behaviour so the day it is
-# implemented this test fails and gets updated, rather than silently drifting.
+# The callback is WIRED now, which is what closed the limitation this test used
+# to pin: bf.OnInvoke = f then bf:Invoke(21) answers 42, matching CALLBACK1. A
+# function cannot live in a Value, so it goes to the registry as a ref keyed
+# "<instance id>:<member>" and Invoke reads it back; reassigning releases the
+# previous ref rather than stacking, which the reassignment row checks.
+#
+# *** InvokeServer/InvokeClient are DELIBERATELY still nil, and that is not an
+# oversight. *** Under --executor the script IS the client, so InvokeServer goes
+# on the wire to a real server -- it never reaches a local OnServerInvoke, which
+# is a server-side member a client cannot usefully set. Dispatching it locally
+# would also mean guessing the calling convention, since a real OnServerInvoke
+# receives the PLAYER first and then the arguments, and a wrong argument
+# position shifts every argument silently instead of failing. What WAS measured
+# (INVOKE3 row I) is edit-context and so does not settle it: there
+# rf:InvokeServer(7) reached a local OnServerInvoke, which saw
+# select("#", ...) == 2 for the one argument passed -- the player really is
+# prepended -- but that is plugin level in a DataModel with no client/server
+# split, which is not the context this host emulates. No corpus sample reaches
+# it: all four that mention InvokeServer call it on a remote from real game
+# content and die indexing nil.
+#
+# *** ONE MEASURED DIVERGENCE IS PINNED BELOW, not fixed. *** On a client,
+# Invoke with NO callback assigned YIELDS FOREVER (INVOKE3 row E comes back
+# suspended); this host answers nil. That is the same choice already made for
+# WaitForChild, which a client blocks on and this host resolves immediately --
+# no instance method here yields, and Invoke is not the place to introduce the
+# first one, on a path no sample in the corpus reaches. The row records the
+# host's answer and this comment records the client's.
+#
+# Row F of the same probe is NOT a divergence any more: a client CALLS whatever
+# was assigned rather than checking it, so a non-function raises instead of
+# answering nil, and that is now what happens here.
 if(NOT DEFINED EXECUTABLE OR NOT DEFINED WORK_DIR)
     message(FATAL_ERROR "EXECUTABLE and WORK_DIR are required")
 endif()
@@ -70,9 +97,23 @@ try(\"OnInvoke write 5\", function() bf.OnInvoke = 5 end)
 local rf = Instance.new(\"RemoteFunction\")
 try(\"OnServerInvoke read\", function() return rf.OnServerInvoke end)
 try(\"ProcessReceipt read\", function() return m.ProcessReceipt end)
--- the known limitation, pinned as-is
+-- the wiring itself
 bf.OnInvoke = function(a) return a * 2 end
 try(\"Invoke 21 (client says 42)\", function() return bf:Invoke(21) end)
+-- fresh instances throughout: a reused one cannot tell an absent callback from
+-- a stale one left over from the row above
+try(\"Invoke no callback\", function()
+    return Instance.new(\"BindableFunction\"):Invoke(1) end)
+local b2 = Instance.new(\"BindableFunction\")
+b2.OnInvoke = 5
+try(\"Invoke nonfn callback\", function() return b2:Invoke(1) end)
+local r2 = Instance.new(\"RemoteFunction\")
+r2.OnServerInvoke = function() return \"local\" end
+try(\"InvokeServer not wired\", function() return r2:InvokeServer(1) end)
+local b3 = Instance.new(\"BindableFunction\")
+b3.OnInvoke = function() return \"first\" end
+b3.OnInvoke = function() return \"second\" end
+try(\"Invoke reassigned\", function() return b3:Invoke() end)
 print(table.concat(out, string.char(10)))
 ")
 
@@ -88,9 +129,9 @@ set(all "${out}${err}")
 
 string(REGEX MATCHALL "SV\\| " rows "${all}")
 list(LENGTH rows row_count)
-if(NOT row_count EQUAL 20)
+if(NOT row_count EQUAL 24)
     message(FATAL_ERROR
-        "expected exactly 20 probe rows, got ${row_count} -- the script died "
+        "expected exactly 24 probe rows, got ${row_count} -- the script died "
         "early and the assertions below prove nothing:\n${all}")
 endif()
 
@@ -119,9 +160,15 @@ foreach(expected
         "SV| OnInvoke write 5 = nil"
         "SV| OnServerInvoke read = RAISED OnServerInvoke is a callback member of RemoteFunction; you can only set the callback value, get is not available"
         "SV| ProcessReceipt read = RAISED ProcessReceipt is a callback member of MarketplaceService; you can only set the callback value, get is not available"
-        # KNOWN LIMITATION: a client answers 42 here. Pinned so implementing the
-        # wiring fails this test loudly instead of drifting unnoticed.
-        "SV| Invoke 21 (client says 42) = nil")
+        # the wiring, measured against a client
+        "SV| Invoke 21 (client says 42) = 42"
+        # a client YIELDS FOREVER here; see the header
+        "SV| Invoke no callback = nil"
+        "SV| Invoke nonfn callback = RAISED attempt to call a number value"
+        # deliberately not wired -- see the header
+        "SV| InvokeServer not wired = nil"
+        # reassignment REPLACES: the first function must not survive
+        "SV| Invoke reassigned = second")
     string(FIND "${all}" "${expected}" found)
     if(found EQUAL -1)
         message(FATAL_ERROR

@@ -2146,6 +2146,10 @@ struct Environment::Impl
     // settings(), stats(), UserSettings() and friends return the same object
     // on every call, as they do on Roblox.
     std::unordered_map<std::string, std::shared_ptr<Instance>> singletons;
+    // Callback members hold a Lua FUNCTION, which Value cannot represent, so the
+    // function lives in the registry and this maps "<instance id>:<member>" to
+    // its ref. Same mechanism connections use for their handlers.
+    std::unordered_map<std::string, int> callbackRefs;
     std::string memoryCategory;
     // MemStorageService is a real service that was present but had no methods,
     // so SetItem/GetItem threw "not a valid member". It is a flat string store.
@@ -6792,15 +6796,29 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
     // and is stored so BindableFunction:Invoke can find it.
     if (box->value && isCallbackMember(box->value->className(), key))
     {
-        // Value has no function alternative, so a FUNCTION cannot be stored --
-        // it is accepted and dropped. That is enough for the observable
-        // behaviour measured here (the write succeeds and the read still
-        // raises); it does NOT wire BindableFunction:Invoke to the callback,
-        // which a client does and this host still does not.
-        Value stored;
-        std::string error;
-        if (owner->readValue(state, 3, stored, error))
-            box->value->setProperty(key, stored);
+        // The assigned value goes to the registry because a Value cannot hold a
+        // function, and Invoke below reads it back -- a client really does run
+        // the callback (bf.OnInvoke = f; bf:Invoke(21) answers 42, CALLBACK1).
+        //
+        // WHATEVER was assigned is kept, not only a function. A client CALLS
+        // what is there rather than checking it first, so bf.OnInvoke = 5 then
+        // bf:Invoke(1) raises "attempt to call a number value" (INVOKE3 row F).
+        // Storing only functions made that answer nil and swallowed a real
+        // error. Assigning nil CLEARS it, leaving the member unset.
+        const std::string refKey =
+            std::to_string(box->value->id()) + ":" + std::string(key);
+        if (const auto existing = owner->callbackRefs.find(refKey);
+            existing != owner->callbackRefs.end())
+        {
+            lua_unref(state, existing->second);
+            owner->callbackRefs.erase(existing);
+        }
+        if (!lua_isnil(state, 3))
+        {
+            lua_pushvalue(state, 3);
+            owner->callbackRefs.emplace(refKey, lua_ref(state, -1));
+            lua_pop(state, 1);
+        }
         return 0;
     }
 
@@ -10927,8 +10945,61 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
     }
     if (method == "Invoke" || method == "InvokeServer" || method == "InvokeClient")
     {
-        lua_pushnil(state);
-        return 1;
+        // ONLY the BindableFunction case is wired, and only because it was
+        // measured: bf.OnInvoke = f; bf:Invoke(21) answers 42 (probe CALLBACK1).
+        //
+        // InvokeServer/InvokeClient are deliberately NOT dispatched to
+        // OnServerInvoke/OnClientInvoke. Local is not where a client sends them:
+        // under --executor the script IS the client, so InvokeServer goes on the
+        // wire to a real server and never reaches a local OnServerInvoke, which
+        // is a server-side member a client cannot usefully set anyway. Wiring it
+        // would also mean guessing the calling convention -- a real
+        // OnServerInvoke receives the PLAYER first and then the arguments -- and
+        // a wrong argument POSITION shifts every argument silently instead of
+        // failing.
+        //
+        // What WAS measured (INVOKE3 row I) is edit-context, not client-context,
+        // and so does not settle it: there rf:InvokeServer(7) reached a local
+        // OnServerInvoke, which saw select("#", ...) == 2 for the one argument
+        // passed, i.e. the player really is prepended. That is plugin-level
+        // behaviour in a DataModel with no client/server split, which is not the
+        // context this host emulates, so it is recorded rather than copied.
+        // Nothing in the corpus reaches this -- all four samples mentioning
+        // InvokeServer call it on a remote from real game content and die
+        // indexing nil long before.
+        if (method != "Invoke")
+        {
+            lua_pushnil(state);
+            return 1;
+        }
+        const auto found =
+            callbackRefs.find(std::to_string(self->id()) + ":OnInvoke");
+        if (found == callbackRefs.end())
+        {
+            // No callback assigned. A bare Invoke answered nil before any of
+            // this existed and still does.
+            lua_pushnil(state);
+            return 1;
+        }
+        // Called without a type check on purpose: Luau's own "attempt to call a
+        // number value" is exactly the client's message, and a check here would
+        // turn a raise into a silent nil.
+        lua_getref(state, found->second);
+        // Forward every argument after the receiver, in order.
+        const int top = lua_gettop(state);
+        const int first = 2;
+        const int arguments = top - first;   // top includes the pushed callback
+        for (int index = 0; index < arguments; ++index)
+            lua_pushvalue(state, first + index);
+        const int before = lua_gettop(state) - arguments - 1;
+        if (lua_pcall(state, arguments, LUA_MULTRET, 0) != 0)
+        {
+            // The callback raised. Re-raise with its message rather than
+            // swallowing it, which is what a client does.
+            lua_error(state);
+            return 0;
+        }
+        return lua_gettop(state) - before;
     }
     if (method == "CaptureFocus")
     {
