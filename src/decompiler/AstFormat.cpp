@@ -241,20 +241,45 @@ public:
         return false;
     }
 
+    // A region marker (a comment whose text starts with \x01): the symbolic
+    // decompiler's note of where a part of its reconstruction begins or ends,
+    // removed from the text again once its line is known. It is on a line of
+    // its own and changes nothing else: the blank lines, the declaration runs
+    // and the `;` between statements are decided as if it were not there.
+    static bool isRegionMarker(const Statement& statement)
+    {
+        const Comment* comment = statement.as<Comment>();
+        return comment && !comment->text.empty() && comment->text[0] == '\x01';
+    }
+
     void formatBlockNoIndent(const Block& block)
     {
         std::size_t declarationRun = 0;
+        const Statement* previous = nullptr; // the last statement that is not a marker
+        bool gapDecided = false;             // the blank line before the next one is out (or not wanted)
         for (std::size_t i = 0; i < block.size(); ++i)
         {
             const Statement& statement = block[i];
+            const bool marker = isRegionMarker(statement);
             if (i != 0)
             {
                 out.push_back('\n');
-                if (needsBlankBetween(block[i - 1], statement, declarationRun))
-                    out.push_back('\n');
+                if (previous && !gapDecided)
+                {
+                    const Statement* next = &statement;
+                    for (std::size_t j = i; next && isRegionMarker(*next);)
+                        next = ++j < block.size() ? &block[j] : nullptr;
+                    if (next && needsBlankBetween(*previous, *next, declarationRun))
+                        out.push_back('\n');
+                    gapDecided = true;
+                }
             }
-            declarationRun = isDeclaration(statement) ? declarationRun + 1 : 0;
             formatStatement(statement);
+            if (marker)
+                continue;
+            previous = &statement;
+            gapDecided = false;
+            declarationRun = isDeclaration(statement) ? declarationRun + 1 : 0;
 
             const Statement* next = nullptr;
             for (std::size_t j = i + 1; j < block.size(); ++j)

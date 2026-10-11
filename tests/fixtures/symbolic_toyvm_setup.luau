@@ -19,7 +19,7 @@ end, "index")
 xdebug.connect("monitor", function(context)
 	if context.protected == false then
 		print("[sym] listing begin")
-		print(symbolic.decompile(1))
+		print((symbolic.decompile(1))) -- the source; the assembly is its second result
 	end
 	context.resume()
 end, "error")

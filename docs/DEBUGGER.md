@@ -2249,7 +2249,7 @@ location, because then closure *values* resolve too (`closure(F7)` in
 | `skipimpure` | `true` | on an exploration, an impure call is replaced by a stub returning nothing; `false` ends the path there instead |
 | `userdatareads` | `true` | an exploration may index userdata; `false` ends the path at the first one |
 | `pure` | — | a list of C functions to treat as pure on explorations |
-| `maxoutput` | 4,000,000 | entries kept; later ones are counted in `stats().dropped`. Every entry keeps its rendered operands (a string up to 4,000 characters each), so a VM that builds long strings a character at a time can fill memory long before this |
+| `maxoutput` | `0` (no limit) | optional: at most this many entries are kept, later ones counted in `stats().dropped`; `0` keeps every one, which is the default. Every entry keeps its rendered operands (a string up to `rendermax` characters each), so a VM that builds long strings a character at a time can fill memory: set it, or `rendermax`, when that happens |
 | `rendermax` | 4,000 | how many characters of a string a rendered value keeps (`"..."..` past it). Every entry keeps its operands' renderings and a non-printable byte renders as four characters, so a program that grinds through binary strings (a decoder, a decompressor) needs a small one; a string literal in `decompile` is cut at it too |
 | `only` | — | a list of virtual functions — the values the `symbolic.vpc` vfunction location holds (an opcode array, say) — and only activations of these make events. Every other activation is tracked as usual (T-sym, history), so an event that depends on it still reaches into it, but none of its own instructions is an event. For an obfuscator's runtime helpers (Luraph's constant decryptor) that run thousands of statements per string. `false` or `{}` clears it; reported as a count |
 | `memory` | 1 GB | bytes of history in memory — live entries plus segments read back; past half of it the oldest history goes to disk |
@@ -2489,7 +2489,7 @@ All emitted entries (from index `from`), each `{ info, payload }`; `format` 1
 (default) gives the annotated assembly text, 0 the instruction bytes. See
 [Output](#output). Entries are appended in bursts, one burst per concrete event.
 
-#### `symbolic.decompile(LX [, { minblock = n }])` → string
+#### `symbolic.decompile(LX [, { minblock = n }])` → source, assembly
 
 The virtual program as Luau, rebuilt from the log alone: every concrete event a
 statement in execution order; a block of `minblock` (default 20) or more
@@ -2502,6 +2502,99 @@ decompiler's declaration pass. See
 `symbolic.compile(LX)` is the same routine (its earlier name). Write it with
 `writefile` from an [`xdebug.fend`](#xdebugfendcb--nothing) callback. There is no
 `symbolic.assemble()` any more: `symbolized()` is the data.
+
+It returns two strings: the Luau `source`, and the `assembly` it was
+decompiled from — the same reconstruction, before it became Luau:
+
+```lua
+xdebug.fend(function()
+    local source, assembly = symbolic.decompile(1)
+    writefile("devirtualized.lua", source)
+    writefile("devirtualized.asm", assembly)
+end)
+```
+
+The assembly is decompiled with the listing, not beside it: while the source
+is written, each statement, call, loop, function, explored side and callback
+is marked as a region, and the assembly names the lines of the listing each
+one became. So the two read side by side — a line `; [n] <text>` in the
+assembly is line `n` of `source`, word for word.
+
+It has the listing's structure, the repeated regions already folded as the
+listing folds them, with the instructions in place of the Luau:
+
+- each function found by repetition is printed once, `F1:` ... `END F1`, under
+  a banner with its lines in the listing, its size, how often it is called and
+  its parameters and results; each copy is `CALL F1` (with the statements and
+  instruction range that copy covered);
+- each loop is one iteration between `LOOP` and `ENDLOOP`, with how many
+  iterations ran and the jcc that splits them; the run is `main:` ... `END main`;
+- under a jcc, each side explored is `EXPLORE taken|fallthrough (pc n)` ...
+  `END` (with how the probe ended), or a comment that it was not explored, or
+  that the [jcc callback](#branch-exploration-symbolicjcc) inverted
+  it; under a call, each callback probe is `CALLBACK argument n` ... `END`.
+
+A statement is the instructions C-symbolized for it since the statement
+before, in execution order, in columns: `#seq  opcode  operands  ; note` —
+the same instructions `symbolized(LX)` gives, so the `#n` of an operand is the
+line marked `#n`. `[real]` marks an instruction [real mode](#symbolicvmexitlx--was-it-already--symbolicvmenterlx--was-it)
+performed, `[not performed]` a call a probe did not. History entries (how a
+concrete operand came to be) are not lines of their own, as they are not
+statements of the listing.
+
+Above each statement are the lines of the listing that are its own — not the
+lines of a part inside it, so a jcc lists its comment and its `if ... then` /
+`end` while the side explored inside lists its body. A container's opening
+line carries its span (`LOOP    ; [28-36] repeat`,
+`EXPLORE fallthrough (pc 46)    ; [8-24] if R2 < R1 then`,
+`CALLBACK argument 1    ; its body [15-21] local R1 = 30`). Where a statement
+has no line of its own, the assembly says why:
+
+| annotation | means |
+| --- | --- |
+| `; [n] <line n>` | the line(s) the statement became (at most 8, then `... N more line(s)`) |
+| `; written inside [a-b] <line a>` | a call the listing folded into the statement that uses its result (`print(f(x))`) |
+| `; [n] until ...    (the loop's condition)` | the jcc that splits a loop's iterations: it is the loop's `until` |
+| `; (no line of its own in the listing)` | nothing in the listing came from it |
+| `(no statements: function(...) end in the listing)` | a callback probe whose body produced no statement |
+
+```
+; ======================================================================
+; F1  [2-10] function F1()
+; 24 instructions, called 4 times; 0 parameter(s), 0 result(s)
+; ======================================================================
+F1:
+    ; [4] R3 = R1 + R2
+    #355     GETTABLE      R9 R2 R10             ; read R[1] = 3
+    #357     GETTABLE      R10 R2 R11            ; read R[2] = 4
+    #358     ADD           R8 R9 R10             ; + #355, #357
+    #359     SETTABLE      R8 R2 R7              ; write R[3] := #358 (7)
+    ...
+END F1
+
+main:
+    ; [14] -- jcc: the run went where not (R2 < R1) (the other side was not explored)
+    #338     GETTABLE      R7 R2 R8              ; read R[2] = 4
+    #340     GETTABLE      R8 R2 R9              ; read R[1] = 3
+    #341     JUMPIFNOTLT   R7 R8 +34             ; if (#338, #340) jumps
+    ; the other side was not explored
+    ; [15] F1()
+    CALL F1    ; a copy of it: 6 statement(s), instructions #342 to #409
+    ...
+    LOOP    ; [28-36] repeat
+    ; 3 iterations of the same 27 instructions, split by the jcc #784; one iteration:
+        ; [30] R8 = R13 * R12
+        ...
+        ; [36] until not (R11 < R12)    (the loop's condition)
+        #781     GETTABLE      R7 R2 R8              ; read R[11] = 1
+        #783     GETTABLE      R8 R2 R9              ; read R[12] = 3
+        #784     JUMPIFNOTLT   R7 R8 +34             ; if (#781, #783) falls through
+    ENDLOOP    ; until the jcc #784 goes the other way; [36] until not (R11 < R12)
+END main
+```
+
+`tests/symbolic_repeat_runtime.cmake` checks every `; [n] text` of two
+assemblies against line `n` of their listings.
 
 #### `symbolic.explored(LX)` → list
 
@@ -2848,6 +2941,9 @@ design, 2026-10-11):
 - **Callbacks** are functions in the call that received them
   ([Callback inspection](#callback-inspection-symboliccallbacks)).
 
+`decompile` also returns that reconstruction as Luau assembly, before it
+became Luau — see [`symbolic.decompile`](#symbolicdecompilelx---minblock--n---source-assembly).
+
 The header says how much was found:
 `-- symbolic.decompile(LX): 740 entries, 60 statements; 1 function(s) and 1 loop(s) rebuilt from blocks of 20+ instructions repeated; 0 probe(s)`.
 The result parses: every test that writes one runs it back through
@@ -3051,7 +3147,7 @@ callee's code (which follows it in the log, as the callee ran).
 | `symbolic-jcccb` | the jcc callback: `true` explores as configured, `false` nothing, `{limit, nested_max}` for a failed key check (found with `csymlist`) runs the program behind it to its end and is asked again on the path with the limits it gave; `"!"` inverts the key check on the run (the guest prints its program's output, the entry is `inverted`, the listing says so) and a comparison only `__lt` decides (the negated comparison runs); `csymlist` by position and by `last`, from 0, matches `symbolized` |
 | `symbolic-levels` | a VM inside a VM: L2 declared from inside L1's `csymcb` callback, from L1's vwrite of the inner register file (`object`, `key`, `rawvalue`, before the store runs); each level's output names only its own context (L1: the 27 dispatch jumps; L2: the inner program's one jump and two prints); each callback gets every entry once, each on exactly one event's pathway; real mode per level; `decompile(2)` is the inner program and prints what the guest printed; levels are made in order and every routine names one |
 | `symbolic-poison` | `tsym_remove` takes a junk slot out of a level's context (no vread, vwrite or format call left) and a register out of T-sym (its print is no event); `rh_poison` on a table slot with `void` 0, 1 and 2 and on a register by name surfaces exactly the walk's whole, before or after side; the callback sees each walk's full pathway by status, and `history` the voided part (`~`) while it runs |
-| `symbolic-repeat` | a flat VM (a virtual call only moves the pc): its function and its loop are rebuilt from repeated blocks, a jcc before the function's code stays above the call, copies back to back with no jcc are two calls, registers are the VM's shared state; the listing, run, prints what the program printed; at `minblock` 30 nothing repeats and it still does |
+| `symbolic-repeat` | a flat VM (a virtual call only moves the pc): its function and its loop are rebuilt from repeated blocks, a jcc before the function's code stays above the call, copies back to back with no jcc are two calls, registers are the VM's shared state; the listing, run, prints what the program printed; at `minblock` 30 nothing repeats and it still does; decompile's second result is the same reconstruction as assembly (`F1:` once, `CALL F1` at its four copies, the loop between `LOOP` and `ENDLOOP`, `main:`) |
 | `symbolic-callbacks` | callback inspection: probes, a branch inside one, the nesting limit, a probe that raises, the empty callback; `callbacks(0)` probes nothing |
 | `debugger-lifecycle` | `end`/`onend` for finished, errored and suspended threads; `fend` once, after deferred work; `fexit` calling `fend` with its reason |
 | `symbolic-realmode` | `vmexit`/`vmenter`: every real-mode instruction an event as it ran, its writes indexed continuously and leading nowhere, nothing outside real mode reaching into it |

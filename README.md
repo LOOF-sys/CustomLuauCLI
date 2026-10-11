@@ -168,7 +168,9 @@ end)
 ```
 
 `symbolic.decompile(LX)` is the virtual program as Luau, rebuilt from the log
-alone -- a VM has no call depth: a block of 20 or more instructions the run did
+alone -- and, as its second result, the same reconstruction as Luau assembly
+before it was decompiled (`local source, assembly = symbolic.decompile(1)`).
+A VM has no call depth: a block of 20 or more instructions the run did
 twice or more is a function its copies call, the same block back to back split
 by a jcc is a loop on that jcc, the side a jcc did not take, when explored, is
 `if not (<what the jcc evaluated to>) then ... end`, and each probed callback

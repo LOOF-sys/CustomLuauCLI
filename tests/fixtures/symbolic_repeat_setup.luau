@@ -15,7 +15,9 @@ registration = xdebug.connect("operation", function(context)
 end, "index")
 
 xdebug.fend(function()
-	local listing = symbolic.decompile(1, { minblock = MIN_BLOCK })
+	-- the source, and the reconstruction it was decompiled from as Luau assembly
+	local listing, assembly = symbolic.decompile(1, { minblock = MIN_BLOCK })
+	writefile("assembly.txt", assembly)
 	writefile("decompiled.lua", listing)
 	print("[sym] listing begin")
 	print(listing)

@@ -8,7 +8,7 @@ symbolic.accelerate(1, true)
 xdebug.connect("monitor", function(context)
 	if context.protected == false then
 		print("[sym] listing begin")
-		print(symbolic.decompile(1))
+		print((symbolic.decompile(1))) -- the source; the assembly is its second result
 		print("[sym] listing end")
 	end
 	context.resume()

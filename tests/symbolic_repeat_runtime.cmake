@@ -62,6 +62,10 @@ foreach(block 20 30)
     file(READ "${WORK_DIR}/workspace/decompiled.lua" listing)
     string(REPLACE "\r\n" "\n" listing "${listing}")
     set(listing_${block} "${listing}")
+    # decompile's second result: the same reconstruction as Luau assembly
+    file(READ "${WORK_DIR}/workspace/assembly.txt" assembly)
+    string(REPLACE "\r\n" "\n" assembly "${assembly}")
+    set(assembly_${block} "${assembly}")
     # the listing is a program, and it does what the obfuscated one did
     run(rerun "${WORK_DIR}/workspace/decompiled.lua")
     if(NOT rerun STREQUAL plain)
@@ -85,6 +89,71 @@ foreach(expected
         message(FATAL_ERROR "minblock 20: the listing is missing:\n${expected}\n--- listing ---\n${listing_20}")
     endif()
 endforeach()
+
+# The assembly is the same reconstruction, organized as the listing is: F1
+# printed once with its 24 instructions, a CALL at each of its four copies,
+# the loop as one iteration, the run as `main` -- each instruction
+# `#seq  opcode  operands ; note` in columns, and above each statement, call,
+# loop and function the lines of the listing it became, `; [n] <line n>`.
+foreach(expected
+        "; symbolic.decompile() assembly: "
+        "\n; F1  [2-10] function F1()\n"
+        "\nF1:\n    ; [4] R3 = R1 + R2\n    #"
+        "\nEND F1\n"
+        "\nmain:\n"
+        "    ; [15] F1()\n    CALL F1    "
+        "    LOOP    ; [28-36] repeat\n"
+        "; [36] until not (R11 < R12)    (the loop's condition)\n"
+        "    ENDLOOP    ; until the jcc #"
+        "\nEND main\n")
+    string(FIND "${assembly_20}" "${expected}" found)
+    if(found EQUAL -1)
+        message(FATAL_ERROR "minblock 20: the assembly is missing:\n${expected}\n--- assembly ---\n${assembly_20}")
+    endif()
+endforeach()
+# (a match must hold no `;`: CMake would split it into two list items)
+string(REGEX MATCHALL "    CALL F1    " calls "${assembly_20}")
+list(LENGTH calls call_count)
+if(NOT call_count EQUAL 4)
+    message(FATAL_ERROR "minblock 20: expected F1 called at 4 copies in the assembly, got ${call_count}:\n${assembly_20}")
+endif()
+# Every `; [n] text` names line n of the listing exactly. (CMP0007: a blank
+# line is an element of the list too, or every line after it would be off.)
+cmake_policy(SET CMP0007 NEW)
+foreach(block 20 30)
+    string(REPLACE ";" "<semicolon>" lines "${listing_${block}}")
+    string(REPLACE "\n" ";" lines "${lines}")
+    list(LENGTH lines line_count)
+    set(rest "${assembly_${block}}")
+    set(checked 0)
+    while(rest MATCHES "\n *; \\[([0-9]+)\\] ([^\n]*)")
+        set(number "${CMAKE_MATCH_1}")
+        set(said "${CMAKE_MATCH_2}")
+        string(FIND "${rest}" "${CMAKE_MATCH_0}" at)
+        string(LENGTH "${CMAKE_MATCH_0}" length)
+        math(EXPR at "${at} + ${length}")
+        string(SUBSTRING "${rest}" ${at} -1 rest)
+        string(REGEX REPLACE "    \\(the loop's condition\\)$" "" said "${said}")
+        math(EXPR index "${number} - 1")
+        if(index GREATER_EQUAL line_count)
+            message(FATAL_ERROR "minblock ${block}: the assembly names line ${number}, past the listing's ${line_count}")
+        endif()
+        list(GET lines ${index} line)
+        string(REPLACE "<semicolon>" ";" line "${line}")
+        string(STRIP "${line}" line)
+        if(NOT line STREQUAL said)
+            message(FATAL_ERROR "minblock ${block}: the assembly says line ${number} is\n  ${said}\nbut it is\n  ${line}")
+        endif()
+        math(EXPR checked "${checked} + 1")
+    endwhile()
+    if(checked LESS 20)
+        message(FATAL_ERROR "minblock ${block}: only ${checked} line references in the assembly:\n${assembly_${block}}")
+    endif()
+endforeach()
+# at 30 nothing repeats: no function, no loop, every instruction as it ran
+if(assembly_30 MATCHES "\nF1:" OR assembly_30 MATCHES "LOOP" OR NOT assembly_30 MATCHES "\nmain:\n")
+    message(FATAL_ERROR "minblock 30: the assembly still has a function or a loop:\n${assembly_30}")
+endif()
 
 # over every block: nothing repeats enough, everything as it ran
 string(FIND "${listing_30}" "0 function(s) and 0 loop(s)" found)

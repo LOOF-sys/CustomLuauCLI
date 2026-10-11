@@ -1256,7 +1256,9 @@ struct Options
     int callbackNest = 0;
     bool skipImpure = true;
     bool userdataReads = true;
-    std::size_t maxOutput = 4000000;
+    // options({ maxoutput = n }): keep at most n entries, count the rest in
+    // stats().dropped. 0 (the default): no limit -- it is only ever a choice.
+    std::size_t maxOutput = 0;
     std::uint32_t maxHistory = 100000;
     // Stop exploring after this many paths (0 = no cap).
     std::size_t maxExplorations = 0;
@@ -2019,7 +2021,7 @@ struct Engine
     bool emit(const Node& n)
     {
         ++emitted;
-        if (output.size() >= opt.maxOutput)
+        if (opt.maxOutput && output.size() >= opt.maxOutput)
         {
             ++dropped;
             return false;
@@ -2930,7 +2932,7 @@ struct Engine
     bool emitSpilled(const Spilled& r)
     {
         ++emitted;
-        if (output.size() >= opt.maxOutput)
+        if (opt.maxOutput && output.size() >= opt.maxOutput)
         {
             ++dropped;
             return false;
@@ -10368,7 +10370,7 @@ int lOptions(lua_State* L)
         integer("callbacknest", o.callbackNest, 0);
         lua_getfield(L, 1, "maxoutput");
         if (lua_isnumber(L, -1))
-            o.maxOutput = static_cast<std::size_t>(lua_tointeger(L, -1));
+            o.maxOutput = static_cast<std::size_t>(std::max<lua_Integer>(0, lua_tointeger(L, -1)));
         lua_pop(L, 1);
         lua_getfield(L, 1, "rendermax");
         if (lua_isnumber(L, -1))
@@ -11078,6 +11080,8 @@ public:
     }
 
     std::string run();
+    // The reconstruction run() decompiled, as Luau assembly (after run()).
+    std::string assembly();
 
 private:
     // One step of a sequence: a statement with the instructions made for it,
@@ -11184,6 +11188,39 @@ private:
     std::unordered_set<int> sharedFiles;
     std::size_t statementCount = 0;
     bool truncated = false;
+    // per statement (its e.output index): the instructions of its step, itself
+    // last -- what assembly() writes
+    std::unordered_map<std::size_t, std::vector<std::size_t>> stepInstructions;
+    std::string header;
+
+    // *** REGIONS: WHICH LINES OF THE LISTING EACH PART BECAME. *** The listing
+    // is rendered with a marker before and after each part of the
+    // reconstruction -- a statement, a loop, a call of a function found, a
+    // function, a side explored, a callback -- and the markers are taken out
+    // of the text once their lines are known (formatBlock keeps them off every
+    // other decision). assembly() writes those lines beside the instructions.
+    enum RegionKind : int
+    {
+        kRegionStatement,
+        kRegionLoop,
+        kRegionCall,
+        kRegionFunction,
+        kRegionExplore,
+        kRegionCallback,
+    };
+    struct Region
+    {
+        int first = 0; // lines of the listing, 1-based; last < first: none of its own
+        int last = -1;
+    };
+    std::vector<Region> regions;
+    std::map<std::pair<int, std::uint64_t>, int> regionOf;
+    int currentRegion = -1;
+    std::unordered_map<std::uint64_t, int> foldedInto; // a call written inside another statement
+    std::vector<std::string> sourceLines;
+    // per line of the listing: the innermost region it is in (-1: none), so
+    // a jcc's region shows its own lines and not the side explored inside it
+    std::vector<int> lineOwner;
 
     // rendering
     int context = -1; // the printed occurrence whose function is being built; -1 the run
@@ -11330,8 +11367,11 @@ private:
             {
                 const Entry& n = e.output[index];
                 std::uint64_t weight = 0;
+                std::vector<std::size_t>& step = stepInstructions[index];
                 while (at < seqs.size() && seqs[at] <= n.seq)
                 {
+                    if (const auto found = r.bySeq.find(seqs[at]); found != r.bySeq.end())
+                        step.push_back(found->second);
                     ++weight;
                     ++at;
                 }
@@ -12393,7 +12433,12 @@ private:
             if (part == 0 && n.value.rfind("closure(vfunc:", 0) == 0 && !n.operands.empty() && !n.operands[0].first)
                 return literal(n.value);
             if (inlineCall(n) && part == 0)
+            {
+                // written inside the statement being rendered
+                if (currentRegion >= 0)
+                    foldedInto[n.seq] = currentRegion;
                 return callValue(n, budget);
+            }
             return value(result(n, part));
         case Kind::Origin:
         {
@@ -12477,7 +12522,18 @@ private:
             written.clear();
             inputs.clear();
             scope = -1 - static_cast<int>(probe.id % 1000000000);
-            function->body = renderPath(found->second);
+            ast::Block body;
+            const int region = openRegion(body, kRegionCallback, probe.id);
+            ast::Block path = renderPath(found->second);
+            // an empty callback stays `function(...) end`: no marker inside
+            const bool real = std::any_of(path.begin(), path.end(), [](const ast::Statement& s) { return !isMarker(s); });
+            if (real)
+            {
+                for (ast::Statement& statement : path)
+                    body.push_back(std::move(statement));
+                closeRegion(body, region);
+                function->body = std::move(body);
+            }
             functionInputs[function.get()] = std::move(inputs);
             scope = outerScope;
             written = std::move(outerWritten);
@@ -12501,8 +12557,10 @@ private:
         ast::Block other;
         if (const auto found = probeSequence.find(probe.id); found != probeSequence.end())
             other = renderPath(found->second);
+        const int region = openRegion(block, kRegionExplore, probe.id);
         block.push_back(ast::Comment{"jcc evaluation, up to the limit: the side not taken; " + endingText(probe)});
         block.push_back(ast::makeIf(ast::reduceCondition(ast::Unary(went, ast::UnaryOperation::Not)), std::move(other), ast::Block()));
+        closeRegion(block, region);
     }
 
     void jump(ast::Block& block, const Entry& n)
@@ -12578,6 +12636,99 @@ private:
         block.push_back(ast::Assign(std::move(targets), {ast::RValue(std::move(call))}));
     }
 
+    int openRegion(ast::Block& block, int kind, std::uint64_t key)
+    {
+        const auto [it, inserted] = regionOf.try_emplace({kind, key}, static_cast<int>(regions.size()));
+        if (inserted)
+            regions.emplace_back();
+        block.push_back(ast::Comment{std::string(1, '\x01') + "B" + std::to_string(it->second)});
+        return it->second;
+    }
+
+    static void closeRegion(ast::Block& block, int id)
+    {
+        block.push_back(ast::Comment{std::string(1, '\x01') + "E" + std::to_string(id)});
+    }
+
+    static bool isMarker(const ast::Statement& statement)
+    {
+        const ast::Comment* comment = statement.as<ast::Comment>();
+        return comment && !comment->text.empty() && comment->text[0] == '\x01';
+    }
+
+    const Region* regionFor(int kind, std::uint64_t key) const
+    {
+        const auto it = regionOf.find({kind, key});
+        return it == regionOf.end() ? nullptr : &regions[static_cast<std::size_t>(it->second)];
+    }
+
+    // The listing's text without the markers, and the lines of every region.
+    std::string stripRegions(const std::string& marked)
+    {
+        // A region spans its first to its last line that is not blank: the
+        // blank line the formatter puts between two statements belongs to
+        // neither.
+        std::string out;
+        sourceLines.clear();
+        int line = 0;
+        int lastFilled = 0;
+        std::vector<int> opening; // regions begun, waiting for their first line
+        std::size_t at = 0;
+        while (at <= marked.size())
+        {
+            std::size_t end = marked.find('\n', at);
+            const bool last = end == std::string::npos;
+            if (last)
+                end = marked.size();
+            const std::string text = marked.substr(at, end - at);
+            const std::size_t start = text.find_first_not_of(" \t");
+            if (start != std::string::npos && text.compare(start, 4, std::string("-- ") + '\x01') == 0 && start + 5 < text.size() + 1)
+            {
+                const char edge = text[start + 4];
+                const int id = std::atoi(text.c_str() + start + 5);
+                if (id >= 0 && id < static_cast<int>(regions.size()))
+                {
+                    Region& region = regions[static_cast<std::size_t>(id)];
+                    if (edge == 'B')
+                    {
+                        region.first = 0;
+                        region.last = -1;
+                        opening.push_back(id);
+                    }
+                    else if (const auto waiting = std::find(opening.begin(), opening.end(), id); waiting != opening.end())
+                    {
+                        opening.erase(waiting); // nothing of its own
+                        region.first = 0;
+                        region.last = -1;
+                    }
+                    else
+                    {
+                        region.last = lastFilled;
+                    }
+                }
+            }
+            else
+            {
+                if (!out.empty() || line > 0)
+                    out += '\n';
+                out += text;
+                sourceLines.push_back(text);
+                ++line;
+                if (start != std::string::npos)
+                {
+                    lastFilled = line;
+                    for (const int id : opening)
+                        regions[static_cast<std::size_t>(id)].first = line;
+                    opening.clear();
+                }
+            }
+            if (last)
+                break;
+            at = end + 1;
+        }
+        return out;
+    }
+
     int callAt(int s, std::size_t p) const
     {
         const auto it = startsAt.find({s, p});
@@ -12596,15 +12747,28 @@ private:
         {
             if (const int child = callAt(s, p); child >= 0)
             {
+                const int region = openRegion(block, kRegionCall, static_cast<std::uint64_t>(child));
                 callStatement(block, child);
+                closeRegion(block, region);
                 p = occurrences[child].end;
                 continue;
             }
             const Item item = sequences[s].items[p];
             if (item.loop)
+            {
+                const int region = openRegion(block, kRegionLoop, item.index);
                 loopStatement(block, loops[item.index]);
+                closeRegion(block, region);
+            }
             else
+            {
+                const int region = openRegion(block, kRegionStatement, item.index);
+                const int outer = currentRegion;
+                currentRegion = region;
                 statement(block, e.output[item.index], path && p + 1 == end);
+                currentRegion = outer;
+                closeRegion(block, region);
+            }
             ++p;
         }
         return block;
@@ -12702,6 +12866,10 @@ private:
     {
         built.clear();
         functionInputs.clear();
+        regions.clear();
+        regionOf.clear();
+        foldedInto.clear();
+        currentRegion = -1;
         context = -1;
         scope = 0;
         written.clear();
@@ -12714,12 +12882,12 @@ private:
         for (const Loop& loop : loops)
             if (sequences[loop.body].printed)
                 ++printedLoops;
-        chunk.push_back(ast::Comment{"symbolic.decompile(): " + std::to_string(e.output.size()) + " entries, "
-                                     + std::to_string(statementCount) + " statements; " + std::to_string(functions.size())
-                                     + " function(s) and " + std::to_string(printedLoops) + " loop(s) rebuilt from blocks of "
-                                     + std::to_string(minBlock) + "+ instructions repeated; " + std::to_string(e.explorations.size())
-                                     + " probe(s)" + (e.dropped ? ", " + std::to_string(e.dropped) + " dropped (maxoutput)" : std::string())
-                                     + (truncated ? "; the search for repeats stopped early" : "")});
+        header = std::to_string(e.output.size()) + " entries, " + std::to_string(statementCount) + " statements; "
+            + std::to_string(functions.size()) + " function(s) and " + std::to_string(printedLoops) + " loop(s) rebuilt from blocks of "
+            + std::to_string(minBlock) + "+ instructions repeated; " + std::to_string(e.explorations.size()) + " probe(s)"
+            + (e.dropped ? ", " + std::to_string(e.dropped) + " dropped (maxoutput)" : std::string())
+            + (truncated ? "; the search for repeats stopped early" : "");
+        chunk.push_back(ast::Comment{"symbolic.decompile(): " + header});
         for (const int index : functionOrder)
         {
             Function& f = functions[index];
@@ -12746,11 +12914,13 @@ private:
             function->parameters = parameters;
             functionInputs[function.get()] = inputs;
             built.push_back({function, parameters});
+            const int region = openRegion(chunk, kRegionFunction, static_cast<std::uint64_t>(index));
             chunk.push_back(ast::Comment{functionName(f) + ": " + std::to_string(f.weight) + " instructions, called "
                                          + std::to_string(f.occurrences.size()) + " times"});
             ast::Closure closure;
             closure.function = function;
             chunk.push_back(ast::Assign({ast::LValue(ast::Global(functionName(f)))}, {ast::RValue(std::move(closure))}));
+            closeRegion(chunk, region);
         }
         context = -1;
         scope = 0;
@@ -12759,7 +12929,264 @@ private:
         inputs = runInputs;
         return chunk;
     }
+
+    // ------------------------------------------------------------ assembly
+
+    static std::string padded(std::string text, std::size_t width)
+    {
+        if (text.size() < width)
+            text.append(width - text.size(), ' ');
+        return text;
+    }
+
+    static void asmLine(std::string& out, int depth, const std::string& line)
+    {
+        out.append(static_cast<std::size_t>(depth) * 4, ' ');
+        out += line;
+        out += '\n';
+    }
+
+    std::string sourceLine(int line) const
+    {
+        if (line < 1 || line > static_cast<int>(sourceLines.size()))
+            return std::string();
+        const std::string& text = sourceLines[static_cast<std::size_t>(line - 1)];
+        const std::size_t start = text.find_first_not_of(" \t");
+        return start == std::string::npos ? std::string() : text.substr(start);
+    }
+
+    static std::string lineRange(const Region& region)
+    {
+        return region.last > region.first ? "[" + std::to_string(region.first) + "-" + std::to_string(region.last) + "]"
+                                          : "[" + std::to_string(region.first) + "]";
+    }
+
+    // The listing's lines a statement or a call became, as comments above its
+    // instructions: `; [12] print("out", R10)`.
+    void computeLineOwners()
+    {
+        lineOwner.assign(sourceLines.size() + 1, -1);
+        for (std::size_t id = 0; id < regions.size(); ++id)
+        {
+            const Region& region = regions[id];
+            for (int line = std::max(1, region.first); line <= region.last && line < static_cast<int>(lineOwner.size()); ++line)
+            {
+                int& holder = lineOwner[static_cast<std::size_t>(line)];
+                if (holder < 0)
+                {
+                    holder = static_cast<int>(id);
+                    continue;
+                }
+                const Region& held = regions[static_cast<std::size_t>(holder)];
+                if (region.last - region.first < held.last - held.first)
+                    holder = static_cast<int>(id); // the inner one
+            }
+        }
+    }
+
+    void asmSource(std::string& out, int depth, int kind, std::uint64_t key, std::uint64_t seq)
+    {
+        const auto found = regionOf.find({kind, key});
+        const Region* region = found == regionOf.end() ? nullptr : &regions[static_cast<std::size_t>(found->second)];
+        if (region && region->last >= region->first)
+        {
+            // its own lines: not those of a part inside it (a side explored)
+            std::vector<int> own;
+            for (int line = region->first; line <= region->last; ++line)
+                if (line < static_cast<int>(lineOwner.size()) && lineOwner[static_cast<std::size_t>(line)] == found->second)
+                    own.push_back(line);
+            if (own.empty())
+            {
+                asmLine(out, depth, "; " + asmSpan(kind, key));
+                return;
+            }
+            constexpr std::size_t kShown = 8;
+            for (std::size_t i = 0; i < own.size() && i < kShown; ++i)
+                asmLine(out, depth, "; [" + std::to_string(own[i]) + "] " + sourceLine(own[i]));
+            if (own.size() > kShown)
+                asmLine(out, depth, "; ... " + std::to_string(own.size() - kShown) + " more line(s), to [" + std::to_string(own.back()) + "]");
+            return;
+        }
+        if (const auto folded = foldedInto.find(seq); folded != foldedInto.end())
+        {
+            const Region& into = regions[static_cast<std::size_t>(folded->second)];
+            if (into.last >= into.first)
+            {
+                asmLine(out, depth, "; written inside " + lineRange(into) + " " + sourceLine(into.first));
+                return;
+            }
+        }
+        // the jcc that splits a loop's iterations is its `until`
+        if (kind == kRegionStatement)
+            for (std::size_t l = 0; l < loops.size(); ++l)
+                if (loops[l].control == key)
+                    if (const Region* loop = regionFor(kRegionLoop, l); loop && loop->last >= loop->first)
+                    {
+                        asmLine(out, depth, "; [" + std::to_string(loop->last) + "] " + sourceLine(loop->last) + "    (the loop's condition)");
+                        return;
+                    }
+        asmLine(out, depth, "; (no line of its own in the listing)");
+    }
+
+    // A container's opening line (`repeat`, `if not ... then`), past its
+    // comments, with the lines it spans.
+    std::string asmSpan(int kind, std::uint64_t key) const
+    {
+        const Region* region = regionFor(kind, key);
+        if (!region || region->last < region->first)
+            return kind == kRegionCallback ? "(no statements: `function(...) end` in the listing)" : "(no lines in the listing)";
+        // past its comments and, for an explored side, the declaration of
+        // the registers hoisted above its `if`
+        int line = region->first;
+        while (line < region->last
+               && (sourceLine(line).rfind("--", 0) == 0
+                   || (kind == kRegionExplore && sourceLine(line).rfind("local ", 0) == 0 && sourceLine(line).find('=') == std::string::npos)))
+            ++line;
+        return std::string(kind == kRegionCallback ? "its body " : "") + lineRange(*region) + " " + sourceLine(line);
+    }
+
+    // An instruction of the log: its seq (what the #n of other operands name),
+    // its opcode, its operands and its note, in columns.
+    void asmInstruction(std::string& out, int depth, const Entry& n)
+    {
+        std::string instruction = n.text;
+        std::string note;
+        if (const std::size_t semicolon = n.text.find(" ; "); semicolon != std::string::npos)
+        {
+            instruction = n.text.substr(0, semicolon);
+            note = n.text.substr(semicolon + 3);
+        }
+        const std::size_t space = instruction.find(' ');
+        const std::string opcode = instruction.substr(0, space);
+        const std::string operands = space == std::string::npos ? std::string() : instruction.substr(space + 1);
+        std::string line = padded("#" + std::to_string(n.seq), 9) + padded(opcode, 14) + padded(operands, 22) + "; " + note;
+        if (n.flags & kReal)
+            line += " [real]";
+        if (n.flags & kSkipped)
+            line += " [not performed]";
+        asmLine(out, depth, line);
+    }
+
+    // A statement: the lines it became, the instructions of its step, then --
+    // for a jcc -- the sides it explored, and -- for a call -- the callbacks it
+    // was handed.
+    void asmStatement(std::string& out, std::size_t index, int depth)
+    {
+        const Entry& n = e.output[index];
+        asmSource(out, depth, kRegionStatement, index, n.seq);
+        if (const auto step = stepInstructions.find(index); step != stepInstructions.end())
+            for (const std::size_t at : step->second)
+                asmInstruction(out, depth, e.output[at]);
+        else
+            asmInstruction(out, depth, n);
+        if (n.kind == Kind::Jcc)
+        {
+            if (n.inverted)
+            {
+                asmLine(out, depth, "; inverted by the jcc callback: the run took the side the program would not");
+                return;
+            }
+            const auto probes = jumpProbes.find(n.seq);
+            if (probes == jumpProbes.end())
+            {
+                asmLine(out, depth, "; the other side was not explored");
+                return;
+            }
+            for (const Exploration* probe : probes->second)
+            {
+                const int target = probe->direction == 1 ? n.target : n.fallthrough;
+                asmLine(out, depth, "EXPLORE " + std::string(probe->direction == 1 ? "taken" : "fallthrough") + " (pc " + std::to_string(target)
+                                        + ")    ; " + asmSpan(kRegionExplore, probe->id));
+                asmLine(out, depth, "; jcc evaluation, up to the limit: the side not taken; " + endingText(*probe));
+                if (const auto path = probeSequence.find(probe->id); path != probeSequence.end())
+                    asmItems(out, path->second, 0, sequences[path->second].items.size(), depth + 1);
+                asmLine(out, depth, "END");
+            }
+            return;
+        }
+        if (n.kind == Kind::Call)
+            if (const auto probes = callbackProbes.find(n.seq); probes != callbackProbes.end())
+                for (const Exploration* probe : probes->second)
+                {
+                    asmLine(out, depth, "CALLBACK argument " + std::to_string(probe->argument) + "    ; " + asmSpan(kRegionCallback, probe->id));
+                    asmLine(out, depth, "; callback probe; " + endingText(*probe));
+                    if (const auto path = probeSequence.find(probe->id); path != probeSequence.end())
+                        asmItems(out, path->second, 0, sequences[path->second].items.size(), depth + 1);
+                    asmLine(out, depth, "END");
+                }
+    }
+
+    void asmLoop(std::string& out, std::size_t index, int depth)
+    {
+        const Loop& loop = loops[index];
+        std::uint64_t weight = 0;
+        for (const Item& item : sequences[loop.body].items)
+            weight += item.weight;
+        const std::string control = "#" + std::to_string(e.output[loop.control].seq);
+        asmLine(out, depth, "LOOP    ; " + asmSpan(kRegionLoop, index));
+        asmLine(out, depth, "; " + std::to_string(loop.iterations) + " iterations of the same " + std::to_string(weight)
+                                + " instructions, split by the jcc " + control + "; one iteration:");
+        asmItems(out, loop.body, 0, sequences[loop.body].items.size(), depth + 1);
+        const Region* region = regionFor(kRegionLoop, index);
+        asmLine(out, depth, "ENDLOOP    ; until the jcc " + control + " goes the other way"
+                                + (region && region->last >= region->first ? "; [" + std::to_string(region->last) + "] " + sourceLine(region->last)
+                                                                           : std::string()));
+    }
+
+    void asmItems(std::string& out, int s, std::size_t begin, std::size_t end, int depth)
+    {
+        for (std::size_t p = begin; p < end;)
+        {
+            if (const int child = callAt(s, p); child >= 0)
+            {
+                const Occurrence& o = occurrences[child];
+                asmSource(out, depth, kRegionCall, static_cast<std::uint64_t>(child), 0);
+                asmLine(out, depth, "CALL " + functionName(functions[o.function]) + "    ; a copy of it: " + std::to_string(o.statements.size())
+                                        + " statement(s), instructions #" + std::to_string(o.lo + 1) + " to #" + std::to_string(o.hi));
+                p = o.end;
+                continue;
+            }
+            const Item item = sequences[s].items[p];
+            if (item.loop)
+                asmLoop(out, item.index, depth);
+            else
+                asmStatement(out, item.index, depth);
+            ++p;
+        }
+    }
 };
+
+// *** THE RECONSTRUCTION, AS LUAU ASSEMBLY. *** What decompile() turns into
+// Luau, before it does: the same functions (printed once, a CALL at every
+// copy), loops, explored sides and callback probes, each statement as the
+// instructions C-symbolized for it, in execution order, each with its seq --
+// and above each part, the lines of the listing it became.
+std::string Decompiler::assembly()
+{
+    computeLineOwners();
+    std::string out = "; symbolic.decompile() assembly: " + header + "\n";
+    out += "; [n] is line n of the decompiled listing (the first result); #n is the entry of seq n, what an operand's #n names.\n";
+    out += "; " + padded("#seq", 9) + padded("opcode", 14) + padded("operands", 22) + "; note\n";
+    for (const int index : functionOrder)
+    {
+        const Function& f = functions[index];
+        const Occurrence& o = occurrences[f.occurrences[0]];
+        context = f.occurrences[0];
+        out += "\n; " + std::string(70, '=') + "\n";
+        out += "; " + functionName(f) + "  " + asmSpan(kRegionFunction, static_cast<std::uint64_t>(index)) + "\n";
+        out += "; " + std::to_string(f.weight) + " instructions, called " + std::to_string(f.occurrences.size()) + " times; "
+            + std::to_string(f.params.size()) + " parameter(s), " + std::to_string(f.returns.size()) + " result(s)\n";
+        out += "; " + std::string(70, '=') + "\n";
+        out += functionName(f) + ":\n";
+        asmItems(out, o.sequence, o.begin, o.end, 1);
+        out += "END " + functionName(f) + "\n";
+    }
+    context = -1;
+    out += "\n; " + std::string(70, '=') + "\n; main: the run\n; " + std::string(70, '=') + "\nmain:\n";
+    asmItems(out, 0, 0, sequences[0].items.size(), 1);
+    out += "END main\n";
+    return out;
+}
 
 std::string Decompiler::run()
 {
@@ -12828,22 +13255,29 @@ std::string Decompiler::run()
     // Names are set where the locals are made. The naming pass is not run:
     // it keeps names unique across nested functions, and a callback's R1 is
     // not its caller's R1.
-    return ast::formatBlock(chunk) + "\n";
+    // The region markers come out here, their lines kept.
+    return stripRegions(ast::formatBlock(chunk)) + "\n";
 }
 
-std::string decompile(Engine& e, int minBlock)
+// The listing, and the reconstruction it was made from as Luau assembly.
+std::pair<std::string, std::string> decompile(Engine& e, int minBlock)
 {
     try
     {
-        return Decompiler(e, minBlock).run();
+        Decompiler decompiler(e, minBlock);
+        std::string source = decompiler.run();
+        std::string assembly = decompiler.assembly();
+        return {std::move(source), std::move(assembly)};
     }
     catch (const std::exception& error)
     {
-        return std::string("-- symbolic.decompile() failed: ") + error.what() + "\n";
+        return {std::string("-- symbolic.decompile() failed: ") + error.what() + "\n",
+            std::string("; symbolic.decompile() failed: ") + error.what() + "\n"};
     }
 }
 
-// symbolic.decompile([{ minblock = n }]): the listing; minblock (default 20)
+// symbolic.decompile(LX [, { minblock = n }]) -> source, assembly: the listing,
+// and the reconstruction it was decompiled from as Luau assembly; minblock (default 20)
 // is how many instructions a block needs before two copies of it make a
 // function, or a loop.
 int lDecompile(lua_State* L)
@@ -12858,9 +13292,11 @@ int lDecompile(lua_State* L)
         lua_pop(L, 1);
     }
     DebuggerAllocationScope scope(L);
-    const std::string text = decompile(e, minBlock);
-    lua_pushlstring(L, text.data(), text.size());
-    return 1;
+    // local source, assembly = symbolic.decompile(LX)
+    const auto [source, assembly] = decompile(e, minBlock);
+    lua_pushlstring(L, source.data(), source.size());
+    lua_pushlstring(L, assembly.data(), assembly.size());
+    return 2;
 }
 
 int lClear(lua_State* L)
