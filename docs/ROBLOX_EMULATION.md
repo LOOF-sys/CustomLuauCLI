@@ -775,6 +775,24 @@ is that a script scheduling a long delay holds the process for that long, so a
 harness timing how long a script takes to "finish" is timing the timer rather
 than the script. `task.cancel` on the handle releases it immediately.
 
+### `game.Loaded` and `game:IsLoaded()`
+
+A client runs an early script before its DataModel has finished loading. So
+here, in both `--roblox` and `--executor`, `game:IsLoaded()` answers `false`
+when the script starts, and `game.Loaded` fires 100 ms of scheduler clock
+later, at the first scheduler step past that point. `IsLoaded()` answers `true`
+from then on. Firing it is pending work, so even a script that only connects
+`game.Loaded` and returns sees its handler run, and every run lasts at least
+100 ms. A script that busy-waits on `IsLoaded()` without yielding never sees it
+turn true, and neither would a client. The 100 ms are wall time: under
+`--debugger`, which slows a script down, `Loaded` lands at a different point of
+the program than without it (Luraph v15 then takes a path that prints `Roblox
+scheduler: cannot resume dead coroutine`). A waiter the program closed before
+`Loaded` fired is dropped quietly.
+
+Before 2026-10-11 the game was loaded from the start and `Loaded` never fired,
+so `game.Loaded:Wait()` waited forever.
+
 ### The record datatypes
 
 Beyond the value userdata above, a set of datatypes is modelled as *records*:

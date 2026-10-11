@@ -2124,6 +2124,15 @@ struct Environment::Impl
     // callback at all -- it just ran the script.
     // Owns every coroutine the task library and signal waits create.
     std::unique_ptr<Scheduler> scheduler;
+    // *** THE GAME FINISHES LOADING 100 MS INTO THE SCRIPT. *** A client runs
+    // an early script before its DataModel has loaded: game:IsLoaded() is
+    // false and game.Loaded fires once loading ends. Offline nothing loads, so
+    // the moment is fixed -- 100 ms of scheduler clock after the script starts,
+    // at the first scheduler step past it (a script that never yields cannot
+    // see it, as on a client). It used to be loaded from the start and
+    // Loaded never fired, so `game.Loaded:Wait()` hung forever.
+    bool gameLoaded = false;
+    bool gameLoadScheduled = false;
     std::shared_ptr<Instance> script;
     std::unordered_map<std::string, std::vector<std::shared_ptr<ConnectionRecord>>> connections;
     std::unordered_map<std::uint64_t, std::unordered_set<std::string>> tags;
@@ -2530,6 +2539,8 @@ struct Environment::Impl
     static int lFireSignal(lua_State* state);
     static int lTick(lua_State* state);
     static int lCollectGarbage(lua_State* state);
+    static int lGcInfo(lua_State* state);
+    static std::size_t guestHeapBytes(lua_State* state);
     static int lElapsedTime(lua_State* state);
     static int lUtf8NormalizeNFC(lua_State* state);
     static int lUtf8NormalizeNFD(lua_State* state);
@@ -3250,6 +3261,8 @@ void Environment::Impl::registerGlobals()
     // is documented behaviour rather than measured.
     pushOwnerClosure(state, &lCollectGarbage, "collectgarbage");
     lua_setglobal(state, "collectgarbage");
+    pushOwnerClosure(state, &lGcInfo, "gcinfo");
+    lua_setglobal(state, "gcinfo");
     pushYieldingOwnerClosure(state, &lLegacyWait, "wait"); lua_setglobal(state, "wait");
     pushOwnerClosure(state, &lLegacySpawn, "spawn"); lua_setglobal(state, "spawn");
     pushOwnerClosure(state, &lLegacyDelay, "delay"); lua_setglobal(state, "delay");
@@ -11553,8 +11566,8 @@ int Environment::Impl::dispatchServiceMethod(
 
     if (className == "DataModel" && method == "IsLoaded")
     {
-        // The offline DataModel is fully built before the script starts.
-        lua_pushboolean(state, 1);
+        // False until game.Loaded fires, 100 ms into the script (gameLoaded).
+        lua_pushboolean(state, gameLoaded ? 1 : 0);
         return 1;
     }
 
@@ -17614,6 +17627,26 @@ int Environment::Impl::lRequire(lua_State* state)
     return {};
 }
 
+// *** THESE ARE PLUGIN-GATED ON A REAL CLIENT, AND THIS DOES NOT MODEL IT. ***
+// Captured from a LocalScript in Play mode (bridge probe SWEEP2, 2026-10-05):
+//     settings()         -> The current thread cannot call 'settings' (lacking capability Plugin)
+//     DebuggerManager()  -> The current thread cannot call 'DebuggerManager' (lacking capability Plugin)
+//     PluginManager()    -> The current thread cannot call 'PluginManager' (lacking capability Plugin)
+//     stats(), UserSettings() -> Instance, both fine
+// The message names the GLOBAL, not the class, so GlobalSettings reports as
+// 'settings'.
+//
+// Raising here was tried and REVERTED, because the capability is contextual and
+// there is no capability model to hang it on. tests/service_names_runtime.cmake
+// and tests/captured_defaults_runtime.cmake reach NetworkSettings and
+// TaskScheduler THROUGH settings(), and their expectations were themselves
+// captured from Studio's PLUGIN context (probe SVCNAME1), where settings() does
+// answer. So both captures are right for their own context, and refusing
+// unconditionally would be wrong for the plugin one while costing 11 real
+// captured-default checks. It also buys nothing for the Luraph corpus: samples
+// 148/150 never call any of the three (their error count is unchanged either
+// way). Deciding this needs a thread-capability/identity model -- an owner
+// call, not a local fix.
 int Environment::Impl::lSingletonGlobal(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
@@ -17957,13 +17990,42 @@ int Environment::Impl::lFireSignal(lua_State* state)
 // Roblox exposes only the "count" option, which answers the total in KILOBYTES.
 // Anything else is refused there; what it says for an unknown option has not
 // been captured, so this uses the base Lua wording rather than inventing one.
+//
+// *** THE OPTION IS REQUIRED, NOT OPTIONAL. *** This used to be optstring with
+// a "count" default, so `collectgarbage()` quietly SUCCEEDED here while a real
+// client raises. Captured from a LocalScript in Play mode (bridge probe
+// GLOBALS3, 2026-10-05):
+//     collectgarbage()  ->  missing argument #1 to 'collectgarbage' (string expected)
+// It matters beyond tidiness: the Luraph loaders fingerprint the environment by
+// calling builtins with no arguments and digesting the exact error text, so a
+// call that returns a number where the client raises is a silent divergence
+// that never shows up in an error log -- the one shape an error-only trace
+// cannot see.
 int Environment::Impl::lCollectGarbage(lua_State* state)
 {
-    const char* option = luaL_optstring(state, 1, "count");
+    const char* option = luaL_checkstring(state, 1);
     if (std::string_view(option) != "count")
         raiseLuaError(state, "invalid option '%s'", option);
-    lua_pushnumber(state, static_cast<double>(lua_gc(state, LUA_GCCOUNT, 0))
-        + static_cast<double>(lua_gc(state, LUA_GCCOUNTB, 0)) / 1024.0);
+    lua_pushnumber(state, static_cast<double>(guestHeapBytes(state)) / 1024.0);
+    return 1;
+}
+
+// The heap as the program's own allocations make it: everything except the
+// debugger's memory category. Reading lua_gc's raw count made the heap ~50 KB
+// larger at the first instruction whenever --debugger was attached, which
+// collectgarbage("count") and gcinfo() reported to any script that asked.
+std::size_t Environment::Impl::guestHeapBytes(lua_State* state)
+{
+    const std::size_t total = lua_totalbytes(state, -1);
+    const std::size_t debugger = lua_totalbytes(state, kDebuggerMemoryCategory);
+    return total > debugger ? total - debugger : 0;
+}
+
+// gcinfo() is Luau's builtin, and reads the same raw count; it answers whole
+// kilobytes, as the builtin does.
+int Environment::Impl::lGcInfo(lua_State* state)
+{
+    lua_pushinteger(state, static_cast<int>(guestHeapBytes(state) >> 10));
     return 1;
 }
 
@@ -18861,8 +18923,8 @@ bool Environment::initialize(std::vector<std::string>& warnings, std::string& er
     // common `game.Loaded:Wait()` failed with "attempt to index boolean"
     // where a client hands back an RBXScriptSignal. kSignalOwners already
     // scopes {"Loaded", "DataModel"}, so removing the property is all it
-    // takes. The boolean lives on game:IsLoaded(), which is a separate
-    // member and already answers true.
+    // takes. The boolean lives on game:IsLoaded(), a separate member that
+    // turns true when Loaded fires (gameLoaded).
 
     for (const EnvironmentMount& mount : impl_->config.mounts)
     {
@@ -18966,6 +19028,18 @@ bool Environment::prepareScript(
     // globals belong in the mutable per-thread environment created by
     // luaL_sandboxthread, not in the shared global table.
     impl_->installThreadGlobals(thread);
+
+    // The first script's start is when loading began (the REPL prepares a
+    // script per line).
+    if (impl_->scheduler && !impl_->gameLoadScheduled)
+    {
+        impl_->gameLoadScheduled = true;
+        Impl* owner = impl_.get();
+        impl_->scheduler->scheduleHostCallback(impl_->scheduler->clock() + 0.1, [owner] {
+            owner->gameLoaded = true;
+            owner->fireSignal(owner->model.root(), "Loaded");
+        });
+    }
     return true;
 }
 

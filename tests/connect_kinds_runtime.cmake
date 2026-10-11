@@ -50,6 +50,8 @@ foreach(kind IN LISTS kinds)
         set(extra "\"concat\"")
     elseif(kind STREQUAL "monitor")
         set(extra "\"calls\", print")
+    elseif(kind STREQUAL "timer")
+        set(extra "\"count\", 1000000")
     else()
         # A kind the extraction found that this test does not know how to drive.
         # Failing loudly beats silently skipping it.

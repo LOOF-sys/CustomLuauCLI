@@ -730,9 +730,10 @@ end
 -- kSignalOwners already scoped. `game.Loaded:Wait()` -- an idiom real scripts
 -- use constantly -- failed with "attempt to index boolean" where a client hands
 -- back an RBXScriptSignal. The boolean belongs on game:IsLoaded(), which is a
--- separate member.
+-- separate member -- false until Loaded fires, 100 ms into the script (this
+-- block runs before the script has yielded once).
 want("game.Loaded is a signal", typeof(game.Loaded), "RBXScriptSignal")
-want("game:IsLoaded() is the boolean", game:IsLoaded(), true)
+want("game:IsLoaded() is false before Loaded", game:IsLoaded(), false)
 want("the signal is still truthy", game.Loaded and true or false, true)
 want("it connects", (pcall(function() return game.Loaded:Connect(function() end) end)), true)
 

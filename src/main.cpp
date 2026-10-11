@@ -1,4 +1,6 @@
 #include "CommandLine.hpp"
+#include "CompileOptionsView.hpp"
+#include "Decompiler.hpp"
 #include "HttpClient.hpp"
 #include "LuauRuntime.hpp"
 #include "RobloxDebugger.hpp"
@@ -184,11 +186,63 @@ void matchRobloxFloatingPointMode()
 #endif
 }
 
+// --decompile: source is compiled with the given flags first; anything whose
+// first byte is not printable text is taken to be bytecode already.
+int runDecompile(const CommandLineOptions& options)
+{
+    std::string readError;
+    const std::optional<std::string> input = readTextFile(*options.decompilePath, readError);
+    if (!input)
+    {
+        std::cerr << "error: " << readError << '\n';
+        return 1;
+    }
+    std::string bytecode;
+    const unsigned char first = input->empty() ? 0 : static_cast<unsigned char>((*input)[0]);
+    if (!input->empty() && first <= 12 && first != '\t' && first != '\n' && first != '\r')
+        bytecode = *input;
+    else
+    {
+        CompileOptionsView compileOptions(options.compile);
+        bytecode = Luau::compile(*input, compileOptions.options());
+        if (!bytecode.empty() && bytecode[0] == 0)
+        {
+            std::cerr << "error: " << std::string_view(bytecode).substr(1) << '\n';
+            return 1;
+        }
+    }
+    if (options.decompileBytecodeOut)
+    {
+        std::string writeError;
+        if (!writeTextFile(*options.decompileBytecodeOut, bytecode, writeError))
+        {
+            std::cerr << "error: " << writeError << '\n';
+            return 1;
+        }
+    }
+    try
+    {
+        medal::DecompileOptions decompileOptions;
+        decompileOptions.encodeKey = options.decompileKey;
+        std::cout << medal::decompileBytecode(bytecode, decompileOptions) << '\n';
+        return 0;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "error: decompile failed: " << error.what() << '\n';
+        return 1;
+    }
+}
+
 // Tell a connect("monitor", cb, "error") registration that the run is over.
 // Called after the result is fully built, so nothing a handler does can change
 // what the run reported.
 void notifyDebuggerRunFinished(const ExecutionResult& result)
 {
+    // xdebug["end"] for threads that never finished, then xdebug.fend -- for
+    // every debugged run, not only those with an error monitor.
+    if (roblox::Debugger* debugger = roblox::Debugger::active())
+        debugger->onRunComplete(result.ok ? "" : result.error.c_str());
     if (roblox::Debugger* debugger = roblox::Debugger::active();
         debugger && debugger->catching())
     {
@@ -220,6 +274,9 @@ int main(int argc, char** argv)
         printVersion();
         return 0;
     }
+
+    if (options.decompilePath)
+        return runDecompile(options);
 
     try
     {

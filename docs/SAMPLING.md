@@ -77,9 +77,11 @@ exists to make cheap, and an address is enough to correlate:
 | boolean | `true` / `false` |
 | nil | `null` |
 | string | `{"s":"..."}`, plus `"cut":true` when truncated |
-| anything reference-shaped | `{"o":"0x...","tt":<type tag>}` |
+| anything reference-shaped | `{"o":"00000282736A5960","tt":<type tag>}` |
 
-The `0x...` form matches the addresses every other capture artefact writes —
+The address is written with `%p` — on this Windows build sixteen uppercase hex
+digits with **no** `0x` (this table used to show a `0x...` form). It matches the
+addresses every other capture artefact writes —
 `frames-N.json`, `heap.jsonl` — and matches `xdebug.getaddress`, so a value seen
 from Lua joins directly against a sample.
 
@@ -125,8 +127,8 @@ boundaries and the measured cost.
 
 ## Object identity from Lua
 
-`xdebug.getaddress(value)` returns the same `0x...` form for anything
-reference-shaped, and `nil` for a plain scalar:
+`xdebug.getaddress(value)` returns the same bare hex form (`00000282736A5960`)
+for anything reference-shaped, and `nil` for a plain scalar:
 
 ```lua
 local t = {}

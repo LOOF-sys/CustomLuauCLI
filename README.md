@@ -59,7 +59,7 @@ header.
 | `debug.setlocal(level, index, value)` | Write a named local; returns the name written, or `nil` when there is no such local. |
 | `debug.gethook()` | `hook, mask, count`. |
 | `debug.sethook(hook, mask, count)` | Masks `l` (line), `c` (call), `r` (return), plus an instruction `count`. No arguments clears it. |
-| `debug.getregistry()` | The Luau registry table. |
+| `debug.getregistry()` | The Luau registry, as a stable view without the debugger's entries. |
 | `debug.setproto(func, index, replacement)` | **`--unsafe` only.** See below. |
 
 Anywhere a level selects a frame — `debug.getlocal`, `debug.getlocals`,
@@ -83,11 +83,12 @@ real register slots and so require a live frame outright.
 
 Full reference, including the `sethook` caveat: [docs/DEBUGGER.md](docs/DEBUGGER.md#the-debug-library-additions).
 
-For **every** global `--executor` adds -- all 104 of them, each tagged REAL,
-MODELLED or STUB so you can tell a real implementation from a stub that only
-exists to stop a nil call -- see
-[docs/EXECUTOR_API.md](docs/EXECUTOR_API.md). Read it before trusting
-`crypt.*` or `lz4compress`, which are not what their names suggest.
+For **every** routine `--executor` adds -- 149 names, each with what it does
+here and what it is for when debugging -- see
+[docs/EXECUTOR_ENVIRONMENT.md](docs/EXECUTOR_ENVIRONMENT.md);
+[docs/EXECUTOR_API.md](docs/EXECUTOR_API.md) tags each REAL, MODELLED or STUB
+with its history. Read them before trusting `crypt.*` or `lz4compress`, which
+are not what their names suggest.
 
 `debug.sethook` is emulated on the Luau VM's single-step callback, which has one
 consequence worth knowing: `luau_execute` picks its stepping dispatch loop when
@@ -124,13 +125,104 @@ env, the instruction — so writing through it changes what the program does nex
 `context.exit` (unwind this thread) and `context.fexit` (tear down the run).
 
 Registrations cover read/write watchpoints on tables, locals, globals, buffers
-and Instances; per-line and per-instruction execution; individual VM operations;
-and monitors for calls, global accesses and errors — including errors a `pcall`
-would swallow. The call and global monitors are decoded from the instruction
-stream, so they install nothing in the debugged environment and still see `-O1`
-fastcalled and imported accesses. Handlers run at full privilege and see true
-line numbers even under `--spoof-lines`. See
-[docs/DEBUGGER.md](docs/DEBUGGER.md) for the full API and `context` reference.
+and Instances; per-line and per-instruction execution; individual VM operations,
+including every conditional jump (`jcc`); and monitors for calls, global
+accesses and errors — including errors a `pcall` would swallow; and timers
+(`xdebug.connect("timer", cb, "clock"|"count", n)`) that stop the program every
+`n` milliseconds or guest instructions, to end a run that never would. The call and
+global monitors are decoded from the instruction stream, so they install nothing
+in the debugged environment and still see `-O1` fastcalled and imported
+accesses. Handlers run at full privilege and see true line numbers even under
+`--spoof-lines`. Nothing of the debugger is visible to the program: `xdebug`
+lives outside its environment, the debugger's objects are hidden from `getgc`
+and `debug.getregistry()`, and `xdebug.hookfunc` hooks cannot be detected. See
+[docs/DEBUGGER.md](docs/DEBUGGER.md) for every routine, what it does inside, and
+its part in staying invisible.
+
+### Symbolic execution
+
+The debugger's `symbolic` table devirtualizes VM-based obfuscation. Tell it
+where the VM keeps its registers (`symbolic.profile` finds them), and it follows
+every value read from them through every Luau instruction natively, emitting the
+instructions that contributed to each virtual write, each call into C, each
+branch and each return — and it runs the branches the program does not take,
+restoring the program's state exactly afterwards. Each thread gets its own
+engine; all of them write one output, in execution order, and nothing reaches it
+until a concrete event (a write to the VM's registers, a C call with a symbolic
+argument, a symbolic branch) seals the history that led there. That history is
+every register, table and buffer write behind each value the event used, each an
+indexed entry (`R3[2]`, `T3[13][2]`) back to where the value began; entries
+nothing refers to are freed by reference count as soon as they are replaced:
+
+```lua
+local VM = { sizecode = 3099, params = 0, vararg = true }   -- from symbolic.profiled()
+symbolic.vcontext(1, { "container", register = 10, proto = VM, name = "Stk" },  -- its register file
+                  { "global", "game" })                                      -- a global it uses
+symbolic.vpc(1, { "register", 4, proto = VM })
+symbolic.jcc(1, 3000, 1)         -- explore untaken branches, and the branches on them
+symbolic.callbacks(1, 3000, 1)   -- run every function handed to C (handlers, hooks) as it is handed over
+symbolic.accelerate(1, true)
+xdebug.fend(function()        -- once, when the run is over
+    writefile("devirtualized.lua", symbolic.decompile(1))
+end)
+```
+
+`symbolic.decompile(LX)` is the virtual program as Luau, rebuilt from the log
+alone -- a VM has no call depth: a block of 20 or more instructions the run did
+twice or more is a function its copies call, the same block back to back split
+by a jcc is a loop on that jcc, the side a jcc did not take, when explored, is
+`if not (<what the jcc evaluated to>) then ... end`, and each probed callback
+a function in the call that received it. `symbolic.vmexit(LX)`/`vmenter(LX)` mark where the VM leaves virtual
+operation for code that is not virtualized: every instruction there is output
+as it runs, and nothing it writes is linked into history.
+`tests/symbolic_ironbrew_runtime.cmake` devirtualizes an IronBrew 2
+build of `tests/fixtures/symbolic_ironbrew_source.lua` this way.
+
+Every routine names a **VM level** first: `LX` is 1 for the outermost VM. A
+VM nested inside another -- an interpreter that is itself virtualized -- is
+level 2: `symbolic.vcontext(2, ...)` declares its context, typically from
+inside level 1's C-symbolic callback (`symbolic.csymcb(1, cb)`), which is
+handed each event level 1 C-symbolizes -- its instructions as text and bytes,
+the container and slot a vwrite wrote, and the exact history pathway its walk
+took -- before that history is let go. Each level is its own engine,
+with its own T-sym, events and output, so `symbolic.decompile(2)` is the inner
+program alone. `symbolic.tsym_remove(LX, ...)` takes junk out of a level's
+T-sym, and `symbolic.rh_poison(...)` voids what a walk surfaces past a
+poisoned history index. See
+[Symbolic execution in docs/DEBUGGER.md](docs/DEBUGGER.md#symbolic-execution-the-symbolic-table).
+
+### Debugger lifecycle
+
+`xdebug["end"](cb [, thread])` (alias `xdebug.onend`) calls `cb(ok, err,
+thread)` when a thread ends -- returned, raised, or left suspended when the run
+was over. `xdebug.fend(cb)` calls `cb(ok, reason)` once, when the whole run is
+over, after the scheduler has run everything it had. `xdebug.fexit(reason)`
+ends the run from anywhere: every thread stops where it stands, the `fend`
+callbacks run, and the script is unloaded.
+
+## Decompiler
+
+`--decompile <file>` prints a Luau file (compiled first, with the usual
+compile flags) or a bytecode file decompiled back to Luau, and exits:
+
+```powershell
+.\custom-luau.exe --decompile .\script.luau
+.\custom-luau.exe --decompile .\client.bin --decompile-key 203   # Roblox client bytecode
+```
+
+The decompiler is an embedded C++ port of [Medal](THIRD_PARTY_NOTICES.md#medal-decompiler),
+with these additions: a function whose control flow does not collapse into
+structured statements falls back to a dispatcher (a state machine over its
+blocks) instead of failing, with only the locals carried between blocks
+hoisted, and spilled into a table past 150 of them; a shared tail is
+duplicated when collapsing stalls; virtual exits give post-dominators to loops
+that never return; register chains are coalesced so obfuscated code stays
+under Luau's 200-local limit; generalized iteration (`__iter`) and closures
+capturing loop variables survive the fallback; and a function that cannot be
+lifted at all is a stub, not an error. `CUSTOM_LUAU_DECOMPILE_TRACE=1` prints
+each function's graph as it is restructured, and
+`CUSTOM_LUAU_DECOMPILE_DISABLE=dup,vexit,...` turns individual additions off to
+compare against.
 
 ### `--unsafe` and `debug.setproto`
 
@@ -170,9 +262,10 @@ hooking, fires tens of millions of times — where the hook cost swamps what is
 being measured. Sampling natively works the same on any build and costs nothing
 on instructions it does not sample.
 
-`debug.addressof(value)` gives the matching object identity from Lua, so a value
-seen in a script joins against the addresses in `samples.jsonl`, `frames-N.json`
-and `heap.jsonl`.
+`xdebug.getaddress(value)` gives the matching object identity from a debugger
+handler, so a value seen there joins against the addresses in `samples.jsonl`,
+`frames-N.json` and `heap.jsonl`. (It used to be the guest-visible
+`debug.addressof`; Roblox has no such function, so it was a fingerprint.)
 
 `--envdump` is the call-level counterpart: every call into the
 environment -- `print`, `Instance.new`, `game:GetService`, everything the
@@ -211,10 +304,11 @@ Every other field of `Luau::CompileOptions` has a flag too -- `--coverage`, `--t
 ctest --test-dir .\out\build\vs2022-x64 -C Release --output-on-failure
 ```
 
-The suite covers CLI parsing, Roblox emulation, RBXM/RBXMX loading, the environment logger, the native execution sampler, the executor UNC surface, and the debugger's stop, hook, function-exit and initialisation paths.
+The suite covers CLI parsing, Roblox emulation, RBXM/RBXMX loading, the environment logger, the native execution sampler, the executor UNC surface, the debugger's stop, hook, function-exit and initialisation paths, the debugger's invisibility to an attacking executor script, the symbolic engine (its API, exact rollback of explored branches, nested exploration, callback inspection, and devirtualization of an IronBrew 2 build), the debugger lifecycle (`end`, `fend`, `fexit`), hooking a function while it runs, real mode (`vmexit`/`vmenter`), and decompiled programs behaving like their originals.
 
 ## Third-party components
 
 - Luau 0.731, fetched unless a local checkout is supplied
+- Medal (MIT), ported to C++ in `src/decompiler/`
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

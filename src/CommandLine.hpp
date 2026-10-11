@@ -64,6 +64,18 @@ struct CommandLineOptions
     // guards. Off unless one of its switches is given.
     CaptureConfig capture;
 
+    // --decompile <file>: print the file decompiled back to Luau with the
+    // embedded decompiler, then exit. Source text is compiled first with the
+    // compile flags given; a file whose first byte is a bytecode version (or 0,
+    // a compile error) is read as bytecode.
+    std::optional<std::string> decompilePath;
+    // --decompile-key <n>: opcodes are stored as op * key mod 256 (Roblox
+    // client bytecode uses 203; plain Luau bytecode uses 1).
+    std::uint8_t decompileKey = 1;
+    // --decompile-bytecode-out <file>: also write the bytecode that was
+    // decompiled, for inspection or a round trip.
+    std::optional<std::string> decompileBytecodeOut;
+
     std::optional<std::string> executeCode;
     std::optional<std::string> scriptPath;
     std::vector<std::string> scriptArguments;

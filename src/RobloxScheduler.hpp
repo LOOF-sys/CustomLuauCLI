@@ -75,6 +75,11 @@ public:
     // Drop a scheduled or suspended thread. False when it was not queued.
     bool cancel(lua_State* thread);
 
+    // Run `callback` -- host work, no Luau thread of its own -- once the
+    // scheduler clock reaches `at`. Until it has run it is pending work and a
+    // timer, so the session stays up for it (game.Loaded fires this way).
+    void scheduleHostCallback(double at, std::function<void()> callback);
+
     // Resume every thread blocked on `key`. `pushArguments` is called with the
     // thread being resumed and returns how many values it pushed.
     void fire(const std::string& key, const std::function<int(lua_State*)>& pushArguments = {});

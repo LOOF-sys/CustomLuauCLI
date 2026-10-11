@@ -3,6 +3,7 @@
 #include "VmCapture.hpp"
 #include "RobloxDebugger.hpp"
 #include "RobloxEnvironment.hpp"
+#include "SymbolicEngine.hpp"
 
 #include "lua.h"
 #include "lualib.h"
@@ -220,35 +221,6 @@ void noteVirtualWrite(const char* routine)
     std::fflush(stderr);
 }
 
-// Call a wrapped function and, if it raises, put back the position prefix the
-// unwrapped function would have produced. luaL_where(L, 1) inside a wrapper
-// names the wrapper's own C frame, so an error surfaces without the
-// "file:line: " a caller sees from the real function -- an observable
-// difference between a wrapped environment and a plain one.
-int callPreservingPosition(lua_State* state, int argumentCount)
-{
-    if (lua_pcall(state, argumentCount, LUA_MULTRET, 0) == LUA_OK)
-        return lua_gettop(state);
-    if (lua_type(state, -1) == LUA_TSTRING)
-    {
-        const char* text = lua_tostring(state, -1);
-        luaL_where(state, 1);
-        const char* where = lua_tostring(state, -1);
-        // Do not double-prefix a message that already carries a position.
-        if (where && where[0] && text && std::strncmp(text, where, std::strlen(where)) != 0)
-        {
-            lua_insert(state, -2);
-            lua_concat(state, 2);
-        }
-        else
-        {
-            lua_pop(state, 1);
-        }
-    }
-    lua_error(state);
-    return 0;
-}
-
 bool workspaceWrite(const std::filesystem::path& path, std::string_view bytes, bool append)
 {
     std::error_code error;
@@ -413,12 +385,29 @@ struct ExecutorEnvironment::Impl
     bool exposeToGuest = true;
     // Set of hook closures, so a stack walk can recognise a hook frame.
     static constexpr const char* kHookFuncSetKey = "__customluau_hook_funcs";
+    // A hooked Lua closure's own dispatch environment -> the environment it
+    // had, weak-keyed (see pushHookEnvironment).
+    static constexpr const char* kHookEnvKey = "__customluau_hook_envs";
+    // original closure -> the target hooked over it (concealed hooks only).
+    static constexpr const char* kOriginalTargetsKey = "CustomLuau.Executor.HookOriginals";
     int trampolineRef = LUA_NOREF;
+    // The private environment hooked Lua closures run their trampoline in.
+    int hookEnvRef = LUA_NOREF;
+    // The stock getfenv/setfenv the stealth versions delegate to.
+    int realGetfenvRef = LUA_NOREF;
+    int realSetfenvRef = LUA_NOREF;
     Proto* trampolineProto = nullptr;
     // The real debug.info / debug.traceback, captured before they are replaced
     // by the stealth versions that hide hook machinery frames.
     int realDebugInfoRef = LUA_NOREF;
     int realTracebackRef = LUA_NOREF;
+    // The stock C implementations, invoked IN the stealth function's own frame
+    // rather than through a nested call -- see lStealthGetfenv.
+    lua_CFunction realDebugInfoFn = nullptr;
+    lua_CFunction realGetfenvFn = nullptr;
+    lua_CFunction realSetfenvFn = nullptr;
+    lua_CFunction realErrorFn = nullptr;
+    lua_CFunction realAssertFn = nullptr;
     CompileCallback compile;
     // Virtual files live in RAM for the life of the process, so each one is
     // capped. A script that writes without bound would otherwise grow the
@@ -467,7 +456,35 @@ struct ExecutorEnvironment::Impl
         // record's originalRef rather than minting its own, so only the owner
         // may unref it -- see inheritHookEntry.
         bool ownsOriginal = true;
+        // originalRef lives in the debugger's private ref store, not the
+        // registry: a debugger-level hook must not move the guest's ref slots.
+        bool privateRef = false;
+        // *** HOOKS STACK. *** When a function that is already hooked is hooked
+        // again, the record it had is kept here with a ref to the hook that was
+        // dispatching, so restoring the newer hook puts the older one back.
+        // Without it a guest hooking a function the debugger had hooked
+        // replaced the debugger's record outright, its `original` was a bare
+        // trampoline clone that dispatched to nothing ("hook dispatch found no
+        // hook"), and restorefunction then removed the debugger's hook too.
+        std::shared_ptr<HookRecord> below;
+        int belowHookRef = LUA_NOREF;
     };
+
+    static void pushHookOriginal(lua_State* state, const HookRecord& record)
+    {
+        if (record.privateRef)
+            debuggerGetRef(state, record.originalRef);
+        else
+            lua_getref(state, record.originalRef);
+    }
+
+    static void releaseHookOriginal(lua_State* state, const HookRecord& record)
+    {
+        if (record.privateRef)
+            debuggerUnref(state, record.originalRef);
+        else
+            lua_unref(state, record.originalRef);
+    }
     std::unordered_map<const void*, HookRecord> hookRecords;
 
     // A cooperative mutex for debugger threads that need ordered turns. Every
@@ -530,7 +547,7 @@ struct ExecutorEnvironment::Impl
         HookRecord* record = hookRecordFor(state, index);
         if (!record || !record->concealed || record->originalRef == LUA_NOREF)
             return lua_absindex(state, index);
-        lua_getref(state, record->originalRef);
+        pushHookOriginal(state, *record);
         // A borrowed ref outlives its owner if the original was restored while
         // a clone of it is still alive. Concealment then simply stops, rather
         // than handing a non-function to luaProto.
@@ -637,25 +654,50 @@ struct ExecutorEnvironment::Impl
     // the VM. Every buffer write in Luau goes through the buffer library --
     // there is no `b[0] = x` syntax -- so wrapping that library is complete
     // coverage rather than a partial hack.
-    static int lBufferWatcher(lua_State* state)
+    // *** IN PLACE, WITH NO UPVALUES. *** The watch used to REPLACE every buffer
+    // function with a new C closure carrying four upvalues (owner, write flag,
+    // the original, the name). That was visible in every run, debugger or not:
+    // debug.getupvalues(buffer.readu8) answered 4 where a client answers 0,
+    // getinfo reported nups=4, and the original closures sat in getgc.
+    //
+    // Now the original closure object is kept and only its C entry point is
+    // swapped, to an instantiation of lBufferWatch<Slot> that reports the access
+    // and tail-calls the original in the same frame -- same object, same
+    // name, same upvalue count, same arity, same argument errors. Each slot is
+    // its own function, so a clone (whose entry point is copied) still knows
+    // which function it is without a lookup.
+    struct BufferWatchSlot
     {
-        Impl* self = static_cast<Impl*>(lua_tolightuserdata(state, lua_upvalueindex(1)));
-        const bool write = lua_toboolean(state, lua_upvalueindex(2)) != 0;
-        const char* name = lua_tostring(state, lua_upvalueindex(4));
+        lua_CFunction original = nullptr;
+        bool write = false;
+        const char* name = "";
+    };
+    static constexpr int kBufferWatchSlots = 22;
+    static inline BufferWatchSlot bufferWatchSlots[kBufferWatchSlots];
+    static inline Impl* bufferWatchOwner = nullptr;
 
+    template <int Slot>
+    static int lBufferWatch(lua_State* state)
+    {
+        const BufferWatchSlot& slot = bufferWatchSlots[Slot];
+        Impl* self = bufferWatchOwner;
         if (self && self->debugger && self->debugger->watchingBuffers())
         {
             std::size_t length = 0;
             if (const void* target = lua_tobuffer(state, 1, &length))
-                self->debugger->onBufferAccess(state, target, name ? name : "", write);
+                self->debugger->onBufferAccess(state, target, slot.name, slot.write);
         }
-
-        // Forward to the real function with the original arguments.
-        const int argumentCount = lua_gettop(state);
-        lua_pushvalue(state, lua_upvalueindex(3));
-        lua_insert(state, 1);
-        return callPreservingPosition(state, argumentCount);
+        return slot.original(state);
     }
+
+    template <std::size_t... Index>
+    static constexpr std::array<lua_CFunction, sizeof...(Index)> makeBufferWatchEntries(
+        std::index_sequence<Index...>)
+    {
+        return {&lBufferWatch<static_cast<int>(Index)>...};
+    }
+    static inline const std::array<lua_CFunction, kBufferWatchSlots> bufferWatchEntries =
+        makeBufferWatchEntries(std::make_index_sequence<kBufferWatchSlots>{});
 
     void installBufferWatchers()
     {
@@ -666,6 +708,7 @@ struct ExecutorEnvironment::Impl
             lua_pop(state, 1);
             return;
         }
+        bufferWatchOwner = this;
 
         static constexpr const char* writers[] = {
             "writei8", "writeu8", "writei16", "writeu16", "writei32", "writeu32",
@@ -676,32 +719,28 @@ struct ExecutorEnvironment::Impl
             "readf32", "readf64", "readstring", "readbits",
         };
 
-        const auto wrap = [&](const char* name, bool write) {
+        int slot = 0;
+        const auto watch = [&](const char* name, bool write) {
             lua_getfield(state, -1, name);
-            if (!lua_isfunction(state, -1))
+            Closure* closure = lua_iscfunction(state, -1)
+                ? const_cast<Closure*>(static_cast<const Closure*>(lua_topointer(state, -1)))
+                : nullptr;
+            const bool alreadyWatched = closure
+                && std::find(bufferWatchEntries.begin(), bufferWatchEntries.end(), closure->c.f)
+                    != bufferWatchEntries.end();
+            if (closure && closure->isC && !alreadyWatched && slot < kBufferWatchSlots)
             {
-                lua_pop(state, 1);
-                return;
+                bufferWatchSlots[slot] = BufferWatchSlot{closure->c.f, write, name};
+                closure->c.f = bufferWatchEntries[slot];
+                ++slot;
             }
-            lua_pushlightuserdata(state, this);
-            lua_pushboolean(state, write);
-            lua_pushvalue(state, -3); // the original function
-            lua_pushstring(state, name);
-            // Named for the function it replaces, not for the wrapper. The
-            // wrapper is an implementation detail: reporting "buffer.watch"
-            // as the callee gave a name no Roblox client has, and made
-            // buffer.writeu8 look absent from a call log while an invented
-            // function appeared in its place. `name` is a static literal, so
-            // the pointer outlives the closure.
-            lua_pushcclosure(state, &lBufferWatcher, name, 4);
-            lua_setfield(state, -3, name);
-            lua_pop(state, 1); // the original left by lua_getfield
+            lua_pop(state, 1);
         };
 
         for (const char* name : writers)
-            wrap(name, true);
+            watch(name, true);
         for (const char* name : readers)
-            wrap(name, false);
+            watch(name, false);
 
         lua_pop(state, 1);
     }
@@ -800,6 +839,10 @@ struct ExecutorEnvironment::Impl
     void createHookMachinery()
     {
         lua_State* state = globalState;
+        // Hook machinery is the debugger's: the tables, the dispatcher, the
+        // trampoline. Allocated in its memory category so getgc and the
+        // registry view never show them -- see kDebuggerMemoryCategory.
+        DebuggerAllocationScope allocation(state);
 
         // The table lives in the registry under a fixed key rather than behind
         // an upvalue. When a C target is hooked its `c.f` is swapped but its
@@ -820,8 +863,17 @@ struct ExecutorEnvironment::Impl
         lua_setmetatable(state, -2);
         lua_setfield(state, LUA_REGISTRYINDEX, kHookTableKey);
 
+        // *** NOT A GLOBAL. *** The dispatcher used to be installed as a global
+        // named __hook_dispatch, so it sat in getfenv()/getgenv() in EVERY run --
+        // a name no client or executor has. It lives in a private table instead,
+        // and a hooked Lua closure is pointed at that table: the trampoline's
+        // GETGLOBAL resolves there and nowhere else. getfenv/setfenv answer for
+        // the original's environment, so the swap is not observable.
+        lua_newtable(state);
         pushClosure(state, &lHookDispatch, "__hook_dispatch");
-        lua_setglobal(state, "__hook_dispatch");
+        lua_setfield(state, -2, "__hook_dispatch");
+        hookEnvRef = lua_ref(state, -1);
+        lua_pop(state, 1);
 
         static const char kTrampoline[] =
             "return function(...) return __hook_dispatch(...) end";
@@ -842,6 +894,24 @@ struct ExecutorEnvironment::Impl
         lua_newtable(state);
         lua_setfield(state, LUA_REGISTRYINDEX, kHookFuncSetKey);
 
+        lua_newtable(state);
+        lua_newtable(state);
+        lua_pushstring(state, "k");
+        lua_setfield(state, -2, "__mode");
+        lua_setmetatable(state, -2);
+        lua_setfield(state, LUA_REGISTRYINDEX, kHookEnvKey);
+
+        // original -> hooked target, for concealed hooks. A hooked Lua
+        // function's body runs in the CLONE that holds it, so a frame walk
+        // found the clone where a client would find the function itself:
+        // debug.info(1, "f") == target was false inside it. Weak both ways.
+        lua_newtable(state);
+        lua_newtable(state);
+        lua_pushstring(state, "kv");
+        lua_setfield(state, -2, "__mode");
+        lua_setmetatable(state, -2);
+        lua_setfield(state, LUA_REGISTRYINDEX, kOriginalTargetsKey);
+
         // Capture the real debug.info / debug.traceback so the stealth versions
         // can delegate at a remapped level, then replace them. Both stay C
         // closures, so iscclosure(debug.info) is still true.
@@ -849,6 +919,7 @@ struct ExecutorEnvironment::Impl
         if (lua_istable(state, -1))
         {
             lua_getfield(state, -1, "info");
+            realDebugInfoFn = lua_tocfunction(state, -1);
             realDebugInfoRef = lua_ref(state, -1);
             lua_pop(state, 1);
             lua_getfield(state, -1, "traceback");
@@ -860,6 +931,42 @@ struct ExecutorEnvironment::Impl
         setFunction("debug.info", &lStealthDebugInfo, true);
         setFunction("debug.getinfo", &lStealthDebugInfo, true);
         setFunction("debug.traceback", &lStealthTraceback, true);
+
+        lua_getglobal(state, "getfenv");
+        if (lua_iscfunction(state, -1))
+        {
+            realGetfenvFn = lua_tocfunction(state, -1);
+            realGetfenvRef = lua_ref(state, -1);
+        }
+        lua_pop(state, 1);
+        lua_getglobal(state, "setfenv");
+        if (lua_iscfunction(state, -1))
+        {
+            realSetfenvFn = lua_tocfunction(state, -1);
+            realSetfenvRef = lua_ref(state, -1);
+        }
+        lua_pop(state, 1);
+        if (realGetfenvRef != LUA_NOREF)
+            setFunction("getfenv", &lStealthGetfenv, true);
+        if (realSetfenvRef != LUA_NOREF)
+            setFunction("setfenv", &lStealthSetfenv, true);
+
+        // error and assert prefix the position of the frame a level names. A
+        // concealed hook forwarding to them put the hook body there -- the
+        // DEBUGGER's chunk name and line, in a message the guest reads (see
+        // lStealthError).
+        lua_getglobal(state, "error");
+        if (lua_iscfunction(state, -1))
+            realErrorFn = lua_tocfunction(state, -1);
+        lua_pop(state, 1);
+        lua_getglobal(state, "assert");
+        if (lua_iscfunction(state, -1))
+            realAssertFn = lua_tocfunction(state, -1);
+        lua_pop(state, 1);
+        if (realErrorFn)
+            setFunction("error", &lStealthError, true);
+        if (realAssertFn)
+            setFunction("assert", &lStealthAssert, true);
     }
 
     // True when the function at `index` is hook machinery: the shared
@@ -913,6 +1020,297 @@ struct ExecutorEnvironment::Impl
             if (!machinery && !self->isHiddenFrameLevel(state, phys) && ++seen == visible)
                 return phys;
         }
+    }
+
+    // Debugger code -- a hook body, a callback -- is the operator, and gets
+    // stock answers about its own frames. Only guest code gets the view with
+    // the machinery removed.
+    static bool callerIsDebugger(lua_State* state, Impl* self)
+    {
+        lua_Debug ar;
+        if (!lua_getinfo(state, 1, "f", &ar))
+            return false;
+        const bool owned = debuggerOwnsValue(state, -1, self ? self->trampolineProto : nullptr);
+        lua_pop(state, 1);
+        return owned;
+    }
+
+    // Whether the function that called the running C function is debugger
+    // CODE: a Lua function whose prototype the debugger compiled (a hook body,
+    // a callback), or a C closure the debugger made. Not callerIsDebugger's
+    // question: the reference hookfunction hands back is a closure the debugger
+    // allocated, but the code it runs is the guest's, and the guest asking
+    // debug.info from inside it must keep the guest's view of the stack.
+    static bool callerRunsDebuggerCode(lua_State* state, Impl* self)
+    {
+        lua_Debug ar;
+        if (!lua_getinfo(state, 1, "f", &ar))
+            return false;
+        bool debuggerCode = false;
+        if (const Closure* cl = static_cast<const Closure*>(lua_topointer(state, -1)))
+        {
+            if (cl->isC)
+                debuggerCode = cl->memcat == kDebuggerMemoryCategory;
+            else
+                debuggerCode = cl->l.p && cl->l.p != self->trampolineProto && cl->l.p->memcat == kDebuggerMemoryCategory;
+        }
+        lua_pop(state, 1);
+        return debuggerCode;
+    }
+
+    // *** A HOOK PASSING THE CALL ON IS THE GUEST'S CALL. *** A concealed hook
+    // whose body calls the original it was handed -- `return orig(...)` -- is
+    // forwarding the guest's own call, so the original answers as if the guest
+    // had made it: level 1 is the guest function that called the hooked one,
+    // not the hook body. A hook body is debugger code, so it got the operator's
+    // stack instead: a concealed hook on getfenv handed every guest getfenv()
+    // the DEBUGGER's environment, and one on debug.info named the hook body as
+    // the guest's own frame. True when the running C function is the original
+    // of a concealed hook and the function that called it is a hook closure.
+    static bool forwardedByHook(lua_State* state)
+    {
+        if (atDebuggerLevel())
+            return false;
+        lua_Debug ar;
+        if (!lua_getinfo(state, 0, "f", &ar))
+            return false;
+        bool original = false;
+        lua_getfield(state, LUA_REGISTRYINDEX, kOriginalTargetsKey);
+        if (lua_istable(state, -1))
+        {
+            lua_pushvalue(state, -2);
+            lua_rawget(state, -2);
+            original = lua_isfunction(state, -1);
+            lua_pop(state, 1);
+        }
+        lua_pop(state, 2);
+        if (!original || !lua_getinfo(state, 1, "f", &ar))
+            return false;
+        bool fromHook = false;
+        lua_getfield(state, LUA_REGISTRYINDEX, kHookFuncSetKey);
+        if (lua_istable(state, -1))
+        {
+            lua_pushvalue(state, -2);
+            lua_rawget(state, -2);
+            fromHook = lua_toboolean(state, -1) != 0;
+            lua_pop(state, 1);
+        }
+        lua_pop(state, 2);
+        return fromHook;
+    }
+
+    // Replace the function at `index` with the hooked target it is the hidden
+    // original of, if any. A hooked function's body runs in its CLONE, so a
+    // frame walk otherwise hands the guest an object it has never seen.
+    static void showHookTarget(lua_State* state, int index)
+    {
+        if (atDebuggerLevel() || !lua_isfunction(state, index))
+            return;
+        index = lua_absindex(state, index);
+        lua_getfield(state, LUA_REGISTRYINDEX, kOriginalTargetsKey);
+        if (lua_istable(state, -1))
+        {
+            lua_pushvalue(state, index);
+            lua_rawget(state, -2);
+            if (lua_isfunction(state, -1))
+                lua_replace(state, index);
+            else
+                lua_pop(state, 1);
+        }
+        lua_pop(state, 1);
+    }
+
+    // A numeric level the guest gave, as the physical level it means once hook
+    // and secure_call frames are skipped. Past the last visible frame there is
+    // no answer to give, so the stock function is handed a level it rejects
+    // exactly as it rejects any level past the stack.
+    static int guestLevelToPhysical(lua_State* state, Impl* self, int visible)
+    {
+        if (visible < 1)
+            return visible;
+        const int phys = visibleToPhysical(state, self, visible);
+        return phys < 0 ? (1 << 30) : phys;
+    }
+
+    // The plumbing between a hooked function's caller and its hook: the C
+    // dispatcher, the C trampoline a hooked C function now runs, and the
+    // trampoline prototype a hooked Lua function now runs.
+    static bool isHookPlumbing(lua_State* state, Impl* self, int index)
+    {
+        if (!lua_isfunction(state, index))
+            return false;
+        const Closure* cl = static_cast<const Closure*>(lua_topointer(state, index));
+        if (!cl)
+            return false;
+        if (cl->isC)
+            return cl->c.f == &lHookDispatch || cl->c.f == &lCHookTrampoline;
+        return self->trampolineProto && cl->l.p == self->trampolineProto;
+    }
+
+    // *** A HOOK BODY COUNTS LEVELS AS AN EXECUTOR'S HOOK DOES. *** Debugger
+    // code asking debug.info(level) about its own stack is the operator: its
+    // own frame is level 1 and the function that called the hooked one is
+    // level 2 -- the pattern `debug.info(2, "f")` inside a hook relies on.
+    // Only the hook plumbing in between is skipped. It used to get the
+    // guest's view, with its own frame hidden too, so level 2 was the
+    // caller's CALLER and the routine it meant to reach was never hooked.
+    static int operatorLevelToPhysical(lua_State* state, Impl* self, int visible)
+    {
+        if (visible < 1)
+            return visible;
+        int seen = 0;
+        lua_Debug ar;
+        for (int phys = 1;; ++phys)
+        {
+            if (!lua_getinfo(state, phys, "f", &ar))
+                return 1 << 30;
+            const bool plumbing = isHookPlumbing(state, self, -1);
+            lua_pop(state, 1);
+            if (!plumbing && ++seen == visible)
+                return phys;
+        }
+    }
+
+    // getfenv/setfenv as a client answers them with the debugger attached.
+    //
+    // *** A HOOKED LUA FUNCTION ANSWERS FOR ITS ORIGINAL'S ENVIRONMENT. *** A hooked
+    // closure runs a trampoline in a private dispatch environment; getfenv on it
+    // returned that table, and setfenv changed the trampoline's lookup instead of
+    // the body's globals. A numeric level counts only frames the guest can see,
+    // as debug.info does: getfenv(2) from a function a hook body called would
+    // otherwise return the HOOK BODY's environment -- the debugger's own.
+    //
+    // *** NO NESTED CALL. *** The stock C function is invoked directly, in this
+    // frame, after the arguments are rewritten in place. Calling it through
+    // lua_pcall cost one extra CallInfo, and a Luraph build recurses to the
+    // engine's depth limit and calls getfenv() at the bottom: stock fits, the
+    // wrapper raised "stack overflow", and the build took another branch. In
+    // this frame the stock function is, as far as the VM can tell, the callee:
+    // same depth, same level numbering, same error text and position.
+    static int lStealthGetfenv(lua_State* state)
+    {
+        Impl* self = owner(state);
+        if (!self || !self->realGetfenvFn)
+            return 0;
+        const bool stealth = forwardedByHook(state) || (!atDebuggerLevel() && !callerIsDebugger(state, self));
+        if (stealth && lua_isfunction(state, 1))
+        {
+            const int argc = lua_gettop(state);
+            HookRecord* record = self->hookRecordFor(state, 1);
+            if (record && record->originalRef != LUA_NOREF)
+            {
+                pushHookOriginal(state, *record);
+                if (lua_isfunction(state, -1))
+                    lua_replace(state, 1);
+                lua_settop(state, argc);
+            }
+        }
+        else if (stealth && (lua_isnoneornil(state, 1) || lua_isnumber(state, 1)))
+        {
+            const int visible = lua_isnoneornil(state, 1) ? 1 : static_cast<int>(lua_tointeger(state, 1));
+            const int phys = guestLevelToPhysical(state, self, visible);
+            if (phys != visible)
+            {
+                if (lua_gettop(state) < 1)
+                    lua_settop(state, 1);
+                lua_pushinteger(state, phys);
+                lua_replace(state, 1);
+            }
+        }
+        const int results = self->realGetfenvFn(state);
+        if (stealth && results == 1)
+            showOriginalEnvironment(state, -1);
+        return results;
+    }
+
+    static int lStealthSetfenv(lua_State* state)
+    {
+        Impl* self = owner(state);
+        if (!self || !self->realSetfenvFn)
+            return 0;
+        const bool stealth = forwardedByHook(state) || (!atDebuggerLevel() && !callerIsDebugger(state, self));
+        if (stealth && lua_isfunction(state, 1))
+        {
+            HookRecord* record = self->hookRecordFor(state, 1);
+            if (record && record->originalRef != LUA_NOREF)
+            {
+                const int argc = lua_gettop(state);
+                pushHookOriginal(state, *record);
+                if (lua_isfunction(state, -1))
+                {
+                    // Applied to the hidden original; the TARGET is what the
+                    // caller passed and what setfenv hands back.
+                    lua_pushvalue(state, 1);       // the target, above the args
+                    lua_insert(state, argc + 1);
+                    lua_replace(state, 1);         // the original takes its slot
+                    const int results = self->realSetfenvFn(state);
+                    if (results == 1)
+                    {
+                        lua_pushvalue(state, argc + 1);
+                        lua_replace(state, -2);
+                    }
+                    return results;
+                }
+                lua_settop(state, argc);
+            }
+        }
+        else if (stealth && lua_isnumber(state, 1))
+        {
+            const int visible = static_cast<int>(lua_tointeger(state, 1));
+            const int phys = guestLevelToPhysical(state, self, visible);
+            if (phys != visible)
+            {
+                lua_pushinteger(state, phys);
+                lua_replace(state, 1);
+            }
+        }
+        return self->realSetfenvFn(state);
+    }
+
+    // error/assert exactly as stock, unless a concealed hook is forwarding the
+    // guest's call (forwardedByHook). Then the position they prefix names the
+    // guest's frame, as it does unhooked: through a hook it named the hook
+    // body, so the guest read "setup.luau:4: boom" -- the debugger's chunk and
+    // line -- and a build that parses the line out of its own errors took the
+    // tamper path. In this frame, like lStealthGetfenv.
+    static int lStealthError(lua_State* state)
+    {
+        Impl* self = owner(state);
+        if (!self || !self->realErrorFn)
+            return 0;
+        if ((lua_isnoneornil(state, 2) || lua_isnumber(state, 2)) && forwardedByHook(state))
+        {
+            const int visible = lua_isnoneornil(state, 2) ? 1 : static_cast<int>(lua_tointeger(state, 2));
+            if (visible > 0)
+            {
+                if (lua_gettop(state) < 2)
+                    lua_settop(state, 2);
+                lua_pushinteger(state, guestLevelToPhysical(state, self, visible));
+                lua_replace(state, 2);
+            }
+        }
+        return self->realErrorFn(state);
+    }
+
+    // Stock assert raises with luaL_error, whose position is always the
+    // caller's (level 1), so a forwarded failure is raised here with the
+    // guest's position and stock's message. Anything else -- a pass, a
+    // message stock would reject -- is stock's.
+    static int lStealthAssert(lua_State* state)
+    {
+        Impl* self = owner(state);
+        if (!self || !self->realAssertFn)
+            return 0;
+        if (lua_gettop(state) >= 1 && !lua_toboolean(state, 1)
+            && (lua_isnoneornil(state, 2) || lua_isstring(state, 2)) && forwardedByHook(state))
+        {
+            const char* message = luaL_optstring(state, 2, "assertion failed!");
+            luaL_where(state, guestLevelToPhysical(state, self, 1));
+            lua_pushstring(state, message);
+            lua_concat(state, 2);
+            lua_error(state);
+        }
+        return self->realAssertFn(state);
     }
 
     // debug.info / debug.getinfo with hook frames removed. A numeric level is
@@ -989,63 +1387,56 @@ struct ExecutorEnvironment::Impl
         }
     }
 
+    // *** NO NESTED CALL *** -- the same reason as lStealthGetfenv. The stock
+    // debug.info used to be invoked through lua_pcall, one CallInfo deeper than
+    // a client's, so at the engine's depth limit it overflowed where stock does
+    // not; under --roblox this wrapper exists only with --debugger attached,
+    // which made that a debugger tell as well as an environment one.
     static int lStealthDebugInfo(lua_State* state)
     {
         Impl* self = owner(state);
+        if (!self || !self->realDebugInfoFn)
+            return 0;
+        const int argc = lua_gettop(state);
 
-        // Read the arguments before pushing anything. The real function lands
-        // on the stack right after them, so reading option strings afterwards
-        // made a missing argument #2 read as though a function was passed.
-        const bool levelForm = lua_isnumber(state, 1);
-        const char* options = levelForm ? luaL_checkstring(state, 2) : nullptr;
-
-        lua_getref(state, self->realDebugInfoRef);
-        const int realFn = lua_gettop(state);
-
-        if (levelForm)
+        if (lua_isnumber(state, 1))
         {
             const int visible = static_cast<int>(lua_tointeger(state, 1));
-            if (visible >= 1)
+            const int phys = !atDebuggerLevel() && callerRunsDebuggerCode(state, self) && !forwardedByHook(state)
+                ? operatorLevelToPhysical(state, self, visible)
+                : guestLevelToPhysical(state, self, visible);
+            if (phys != visible)
             {
-                const int phys = visibleToPhysical(state, self, visible);
-                if (phys < 0)
-                    return 0;
-                // The real function runs one frame deeper than the stealth
-                // one, so the level it needs is phys + 1.
-                lua_pushvalue(state, realFn);
-                lua_pushinteger(state, phys + 1);
-                lua_pushstring(state, options);
-                callPreservingPosition(state, 2);
-                logDebugInfo(state, realFn);
-                maybeCorruptDebugInfo(state, realFn);
-                return lua_gettop(state) - realFn;
+                lua_pushinteger(state, phys);
+                lua_replace(state, 1);
             }
+            const int results = self->realDebugInfoFn(state);
+            const int top = lua_gettop(state);
+            for (int result = top - results + 1; result <= top; ++result)
+                showHookTarget(state, result);
+            logDebugInfo(state, top - results);
+            maybeCorruptDebugInfo(state, top - results);
+            return results;
         }
 
-        // Function form or level 0: forward the original arguments, except that
-        // a concealed hook answers for the function it replaced. Without this
-        // the guest reads the trampoline's own source and line back out of
-        // debug.info -- which is the whole hook, visible in one call, through
-        // the one introspection function a real Roblox client actually has.
-        if (self && !levelForm && lua_isfunction(state, 1))
+        // Function form: a concealed hook answers for the function it replaced.
+        // Without this the guest reads the trampoline's own source and line back
+        // out of debug.info -- the whole hook, visible in one call, through the
+        // one introspection function a real Roblox client actually has.
+        if (lua_isfunction(state, 1))
         {
             const int resolved = self->resolveConcealed(state, 1);
             if (resolved != 1)
             {
                 lua_pushvalue(state, resolved);
                 lua_replace(state, 1);
-                lua_settop(state, realFn);
             }
+            lua_settop(state, argc);
         }
-
-        lua_pushvalue(state, realFn);
-        const int argc = realFn - 1;
-        for (int i = 1; i <= argc; ++i)
-            lua_pushvalue(state, i);
-        callPreservingPosition(state, argc);
-        logDebugInfo(state, realFn);
-        maybeCorruptDebugInfo(state, realFn);
-        return lua_gettop(state) - realFn;
+        const int results = self->realDebugInfoFn(state);
+        logDebugInfo(state, lua_gettop(state) - results);
+        maybeCorruptDebugInfo(state, lua_gettop(state) - results);
+        return results;
     }
 
     // debug.traceback rebuilt frame by frame, skipping machinery, so the
@@ -1068,8 +1459,11 @@ struct ExecutorEnvironment::Impl
             out += '\n';
         }
 
+        // A concealed hook forwarding the guest's call: the level is the
+        // guest's, counted from the function that called the hooked one.
+        const int start = forwardedByHook(state) ? guestLevelToPhysical(state, self, level) : level;
         lua_Debug ar;
-        for (int phys = level; lua_getinfo(state, phys, "fnsl", &ar); ++phys)
+        for (int phys = start; lua_getinfo(state, phys, "fnsl", &ar); ++phys)
         {
             const bool machinery = isMachineryFunction(state, self, -1);
             lua_pop(state, 1);
@@ -1396,6 +1790,8 @@ struct ExecutorEnvironment::Impl
         if (debugger)
         {
             debugger->install();
+            // The executor half of xdebug is the debugger's too.
+            DebuggerAllocationScope debuggerAllocation(globalState);
 
             // The executor-side half of the debugger surface. It lives on the
             // same `xdebug` table the debugger just created, because from a
@@ -1630,6 +2026,10 @@ struct ExecutorEnvironment::Impl
             return;
         HookRecord record = found->second;
         record.ownsOriginal = false;
+        // The stack beneath belongs to the record being borrowed from; a clone
+        // unwinding it would release refs it never owned.
+        record.below.reset();
+        record.belowHookRef = LUA_NOREF;
         self->hookRecords[lua_topointer(state, -1)] = record;
     }
 
@@ -1680,6 +2080,11 @@ struct ExecutorEnvironment::Impl
             return 1;
         }
         lua_clonefunction(state, 1);
+        // lua_clonefunction gives the clone the CALLER's globals, not the
+        // source's environment: a function given a custom env by setfenv lost
+        // it on cloning, and a hooked one lost its dispatch table.
+        lua_getfenv(state, 1);
+        lua_setfenv(state, -2);
         inheritHookEntry(state, 1);
         return 1;
     }
@@ -1741,6 +2146,116 @@ struct ExecutorEnvironment::Impl
     // at one shared trampoline proto that takes no upvalues and asks the
     // dispatcher which hook belongs to the closure now running. `nupvalues` is
     // left alone -- the GC frees by that count, so lowering it would under-free.
+    static bool threadVisitor(void* context, lua_Page*, GCObject* gco)
+    {
+        auto* threads = static_cast<std::pair<global_State*, std::vector<lua_State*>>*>(context);
+        if (gco->gch.tt == LUA_TTHREAD && !isdead(threads->first, gco))
+            threads->second.push_back(gco2th(gco));
+        return false;
+    }
+
+    // *** A HOOKED LUA FUNCTION MAY BE RUNNING. *** Hooking swaps the closure's
+    // prototype for the trampoline's and empties its upvalues, but a frame of
+    // it that is live -- the caller a hook found with debug.info(2, "f"), or
+    // one suspended in a coroutine -- resumes from its saved pc, which is an
+    // index into the OLD code, against the closure's NEW prototype: it ran the
+    // trampoline's constants and the dispatch table as its environment, and
+    // raised "attempt to call missing method '__hook_dispatch' of table". Each
+    // live frame is pointed at the reference instead, which holds the original
+    // body with the very same upvalues, so it carries on exactly as it was;
+    // only calls made from now on reach the hook.
+    static void redirectLiveFrames(lua_State* state, const Closure* target, Closure* reference)
+    {
+        std::pair<global_State*, std::vector<lua_State*>> threads{state->global, {}};
+        // The walk must not allocate on the Lua heap (see lGetGc).
+        const size_t savedThreshold = state->global->GCthreshold;
+        state->global->GCthreshold = SIZE_MAX;
+        luaM_visitgco(state, &threads, &threadVisitor);
+        state->global->GCthreshold = savedThreshold;
+        for (lua_State* thread : threads.second)
+        {
+            bool touched = false;
+            for (CallInfo* ci = thread->ci; ci >= thread->base_ci; --ci)
+            {
+                if (!ci->func || !ttisfunction(ci->func) || clvalue(ci->func) != target)
+                    continue;
+                if (!touched)
+                {
+                    luaC_threadbarrier(thread);
+                    touched = true;
+                }
+                setclvalue(thread, ci->func, reference);
+            }
+        }
+    }
+
+    // *** EACH HOOKED LUA CLOSURE GETS ITS OWN DISPATCH ENVIRONMENT. *** The
+    // trampoline finds __hook_dispatch through its closure's environment. That
+    // was one shared table holding nothing else, and a live frame of the
+    // hooked closure -- which keeps the closure itself as its cached `cl` until
+    // the C call it is in returns -- then read and wrote its globals there:
+    // print was nil. This table has __hook_dispatch and falls through, for
+    // reads and writes alike, to the environment the closure had. getfenv
+    // answers with that environment (see lStealthGetfenv).
+    void pushHookEnvironment(lua_State* state, int index)
+    {
+        index = lua_absindex(state, index);
+        lua_getfenv(state, index);
+        if (isHookEnvironment(state, -1))
+            return; // hooked again: it already has one
+        DebuggerAllocationScope allocation(state);
+        const int original = lua_gettop(state);
+        lua_createtable(state, 0, 1);
+        lua_getref(state, hookEnvRef);
+        lua_getfield(state, -1, "__hook_dispatch");
+        lua_setfield(state, -3, "__hook_dispatch");
+        lua_pop(state, 1);
+        lua_createtable(state, 0, 3);
+        lua_pushvalue(state, original);
+        lua_setfield(state, -2, "__index");
+        lua_pushvalue(state, original);
+        lua_setfield(state, -2, "__newindex");
+        lua_pushliteral(state, "The metatable is locked");
+        lua_setfield(state, -2, "__metatable");
+        lua_setmetatable(state, -2);
+        lua_getfield(state, LUA_REGISTRYINDEX, kHookEnvKey);
+        lua_pushvalue(state, -2);
+        lua_pushvalue(state, original);
+        lua_rawset(state, -3);
+        lua_pop(state, 1);
+        lua_remove(state, original);
+    }
+
+    static bool isHookEnvironment(lua_State* state, int index)
+    {
+        if (!lua_istable(state, index))
+            return false;
+        index = lua_absindex(state, index);
+        lua_getfield(state, LUA_REGISTRYINDEX, kHookEnvKey);
+        lua_pushvalue(state, index);
+        lua_rawget(state, -2);
+        const bool found = !lua_isnil(state, -1);
+        lua_pop(state, 2);
+        return found;
+    }
+
+    // A dispatch environment at `index` is replaced by the one it falls
+    // through to.
+    static void showOriginalEnvironment(lua_State* state, int index)
+    {
+        if (!lua_istable(state, index))
+            return;
+        index = lua_absindex(state, index);
+        lua_getfield(state, LUA_REGISTRYINDEX, kHookEnvKey);
+        lua_pushvalue(state, index);
+        lua_rawget(state, -2);
+        if (lua_istable(state, -1))
+            lua_replace(state, index);
+        else
+            lua_pop(state, 1);
+        lua_pop(state, 1);
+    }
+
     static int lHookFunction(lua_State* state)
     {
         if (!lua_isfunction(state, 1) || !lua_isfunction(state, 2))
@@ -1775,8 +2290,41 @@ struct ExecutorEnvironment::Impl
         else
         {
             lua_clonefunction(state, 1);
+            // Keep the source's environment -- see lCloneFunction. For a target
+            // already hooked that is the dispatch table, which is what lets the
+            // reference reach the hook beneath.
+            lua_getfenv(state, 1);
+            lua_setfenv(state, -2);
         }
         const int refIndex = lua_gettop(state);
+        // A debugger-level hook keeps its refs out of the registry's slots.
+        const bool privateRefs = atDebuggerLevel();
+
+        // Already hooked? Then the reference just cloned is a trampoline, not the
+        // original body: give it the hook that is dispatching now, so calling it
+        // runs the existing chain exactly as calling the target did a moment
+        // ago, and remember the record underneath for restorefunction.
+        std::shared_ptr<HookRecord> below;
+        int belowHookRef = LUA_NOREF;
+        lua_getfield(state, LUA_REGISTRYINDEX, kHookTableKey);
+        lua_pushvalue(state, 1);
+        lua_rawget(state, -2);
+        if (lua_isfunction(state, -1))
+        {
+            belowHookRef = privateRefs ? debuggerRef(state, -1) : lua_ref(state, -1);
+            lua_pop(state, 2);
+            inheritHookEntry(state, 1);  // the reference is on top, as it expects
+            if (self)
+            {
+                const auto existing = self->hookRecords.find(lua_topointer(state, 1));
+                if (existing != self->hookRecords.end())
+                    below = std::make_shared<HookRecord>(existing->second);
+            }
+        }
+        else
+        {
+            lua_pop(state, 2);
+        }
 
         // Remember the hook against the *reference* for C targets (whose
         // original we cannot re-enter otherwise) and against the target itself.
@@ -1806,19 +2354,21 @@ struct ExecutorEnvironment::Impl
             lua_pop(state, 1);
             if (!trampoline || trampoline->isC)
                 return raiseLuaError(state, "hookfunction trampoline is unavailable");
+            redirectLiveFrames(state, target,
+                const_cast<Closure*>(static_cast<const Closure*>(lua_topointer(state, refIndex))));
+            // The upvalues stay: the trampoline uses none, and a live frame of
+            // the target still running with it as its cached closure reads
+            // them (see redirectLiveFrames).
             target->l.p = trampoline->l.p;
-            for (int i = 0; i < target->nupvalues; ++i)
-                setnilvalue(&target->l.uprefs[i]);
             luaC_objbarrier(state, target, target->l.p);
 
             // The trampoline resolves `__hook_dispatch` through the running
-            // closure's own env. A guest Lua target keeps the guest env, which
-            // under --roblox does not carry the executor globals, so dispatch
-            // would find nil there. The closure now runs only the trampoline --
-            // its real body was cloned into the reference above, with its own
-            // env intact -- so pointing it at the executor env affects nothing
-            // but the dispatch lookup.
-            lua_getref(state, self->genvRef);
+            // closure's own env, so the closure is pointed at the private
+            // dispatch table (see createHookMachinery). It now runs only the
+            // trampoline -- its real body was cloned into the reference above,
+            // with its own env intact -- and getfenv/setfenv on it answer for
+            // that clone, so the swap is not observable.
+            self->pushHookEnvironment(state, 1);
             lua_setfenv(state, 1);
         }
 
@@ -1827,10 +2377,24 @@ struct ExecutorEnvironment::Impl
         {
             HookRecord record;
             lua_pushvalue(state, refIndex);
-            record.originalRef = lua_ref(state, -1);
+            record.privateRef = privateRefs;
+            record.originalRef = privateRefs ? debuggerRef(state, -1) : lua_ref(state, -1);
             lua_pop(state, 1);
             record.byDebugger = atDebuggerLevel();
             record.concealed = self->concealHook;
+            record.below = below;
+            record.belowHookRef = belowHookRef;
+            if (record.concealed)
+            {
+                lua_getfield(state, LUA_REGISTRYINDEX, kOriginalTargetsKey);
+                if (lua_istable(state, -1))
+                {
+                    lua_pushvalue(state, refIndex);
+                    lua_pushvalue(state, 1);
+                    lua_rawset(state, -3);
+                }
+                lua_pop(state, 1);
+            }
             self->hookRecords[lua_topointer(state, 1)] = record;
         }
 
@@ -1881,9 +2445,34 @@ struct ExecutorEnvironment::Impl
             return 1;
         }
 
+        // A stacked hook: put the hook beneath back in front and keep the target
+        // hooked. The body is already the trampoline, so nothing else moves.
+        if (found->second.below)
+        {
+            HookRecord& top = found->second;
+            lua_getfield(state, LUA_REGISTRYINDEX, kHookTableKey);
+            lua_pushvalue(state, 1);
+            if (top.privateRef)
+                debuggerGetRef(state, top.belowHookRef);
+            else
+                lua_getref(state, top.belowHookRef);
+            lua_rawset(state, -3);
+            lua_pop(state, 1);
+            if (top.privateRef)
+                debuggerUnref(state, top.belowHookRef);
+            else
+                lua_unref(state, top.belowHookRef);
+            if (top.ownsOriginal)
+                releaseHookOriginal(state, top);
+            const HookRecord restored = *top.below;
+            found->second = restored;
+            lua_pushnil(state);
+            return 1;
+        }
+
         Closure* target = const_cast<Closure*>(
             static_cast<const Closure*>(lua_topointer(state, 1)));
-        lua_getref(state, found->second.originalRef);
+        pushHookOriginal(state, found->second);
         const Closure* original =
             static_cast<const Closure*>(lua_topointer(state, -1));
 
@@ -1898,6 +2487,9 @@ struct ExecutorEnvironment::Impl
             {
                 target->l.p = original->l.p;
                 luaC_objbarrier(state, target, target->l.p);
+                // And its environment: hooking pointed it at the dispatch table.
+                lua_getfenv(state, -1);
+                lua_setfenv(state, 1);
             }
             // Hooking a Lua closure nils its upvalues, so they come back too.
             const int shared = target->nupvalues < original->nupvalues
@@ -1923,7 +2515,7 @@ struct ExecutorEnvironment::Impl
 
         // Only the record that MINTED the ref may release it; a clone borrowed it.
         if (found->second.ownsOriginal)
-            lua_unref(state, found->second.originalRef);
+            releaseHookOriginal(state, found->second);
         self->hookRecords.erase(found);
 
         // Forget it as a hook closure too, so a stack walk stops hiding it.
@@ -2191,9 +2783,13 @@ struct ExecutorEnvironment::Impl
     {
         std::size_t length = 0;
         const char* value = luaL_checklstring(state, 1, &length);
+        // Read BEFORE pushing anything: with two arguments, slot 3 is where the
+        // encoded result lands, and testing it afterwards found that string and
+        // handed the data back as its own IV.
+        const bool haveIv = !lua_isnoneornil(state, 3);
         const std::string encoded = base64Encode(std::string_view(value, length));
         lua_pushlstring(state, encoded.data(), encoded.size());
-        if (lua_isnoneornil(state, 3))
+        if (!haveIv)
         {
             Impl* self = owner(state);
             std::string bytes(16, '\0');
@@ -2273,21 +2869,33 @@ struct ExecutorEnvironment::Impl
         return 1;
     }
 
+    // *** CONCEALED LIKE debug.info. *** This was registered after the stealth
+    // version and so replaced it, and it consulted neither the hook records nor
+    // the machinery filter: debug.getinfo(hookedFn) reported the trampoline
+    // (source "hooktrampoline", no params, vararg) and a numeric level counted
+    // hook and secure_call frames the guest can otherwise never see.
     static int lDebugGetInfo(lua_State* state)
     {
+        Impl* self = owner(state);
         lua_Debug info{};
         bool ok = false;
         bool inputFunction = lua_isfunction(state, 1);
+        int level = 0;
         if (inputFunction)
         {
-            lua_pushvalue(state, 1);
+            const int resolved = self ? self->resolveConcealed(state, 1) : 1;
+            lua_pushvalue(state, resolved);
             ok = lua_getinfo(state, -1, "slnua", &info) != 0;
             lua_pop(state, 1);
+            if (resolved != 1)
+                lua_settop(state, 1);
         }
         else
         {
-            const int level = luaL_optinteger(state, 1, 1);
-            ok = lua_getinfo(state, level, "slnua", &info) != 0;
+            level = luaL_optinteger(state, 1, 1);
+            if (self && level >= 1 && (forwardedByHook(state) || !callerIsDebugger(state, self)))
+                level = visibleToPhysical(state, self, level);
+            ok = level >= 0 && lua_getinfo(state, level, "slnua", &info) != 0;
         }
         if (!ok)
         {
@@ -2311,8 +2919,14 @@ struct ExecutorEnvironment::Impl
         }
         else
         {
-            lua_pushcfunction(state, &lNoop, "debug.info.function");
-            lua_setfield(state, -2, "func");
+            // The function actually running at that level -- shown as the
+            // hooked target when the frame belongs to a hook's hidden original.
+            lua_Debug frame;
+            if (lua_getinfo(state, level, "f", &frame))
+            {
+                showHookTarget(state, -1);
+                lua_setfield(state, -2, "func");
+            }
         }
         return 1;
     }
@@ -2711,6 +3325,10 @@ struct ExecutorEnvironment::Impl
         Impl* self = gHookOwner;
         if (self && self->previousDebugStep)
             self->previousDebugStep(state, ar);
+        // The guest's hook must not run on a symbolic.jcc path: it would see
+        // (and act on) state the debugger is about to throw away.
+        if (roblox::symbolic::speculating())
+            return;
         if (!self || self->hookRef == LUA_NOREF || self->inHook)
             return;
 
@@ -2840,10 +3458,120 @@ struct ExecutorEnvironment::Impl
         return 3;
     }
 
+    // *** THE REGISTRY, WITHOUT THE DEBUGGER IN IT. *** The xdebug table, its
+    // callbacks, its metatables and the hook machinery all live in the registry,
+    // and handing the raw table over let an executor script read them -- and
+    // CALL xdebug.connect -- in every run. The guest gets one stable table
+    // holding every entry that is not the debugger's. Writes the guest makes to
+    // it are carried into the real registry the next time it is fetched; an
+    // entry the debugger owns can be neither overwritten nor removed that way.
     static int lDebugGetRegistry(lua_State* state)
     {
-        lua_pushvalue(state, LUA_REGISTRYINDEX);
+        Impl* self = owner(state);
+        if (!self)
+        {
+            lua_pushvalue(state, LUA_REGISTRYINDEX);
+            return 1;
+        }
+        self->pushRegistryView(state);
         return 1;
+    }
+
+    int registryViewRef = LUA_NOREF;
+    int registrySnapshotRef = LUA_NOREF;
+
+    [[nodiscard]] bool registryEntryHidden(lua_State* state, int key, int value) const
+    {
+        return debuggerOwnsValue(state, key, trampolineProto)
+            || debuggerOwnsValue(state, value, trampolineProto);
+    }
+
+    void pushRegistryView(lua_State* state)
+    {
+        if (registryViewRef == LUA_NOREF)
+        {
+            // An ordinary guest-category table: it is "the registry" as far as
+            // the guest can tell, so it must show up in getgc like one.
+            DebuggerAllocationScope guestAllocation(state, 0);
+            lua_newtable(state);
+            registryViewRef = debuggerRef(state, -1);
+            lua_pop(state, 1);
+            DebuggerAllocationScope debuggerAllocation(state);
+            lua_newtable(state);
+            registrySnapshotRef = debuggerRef(state, -1);
+            lua_pop(state, 1);
+        }
+        debuggerGetRef(state, registryViewRef);
+        const int view = lua_gettop(state);
+        debuggerGetRef(state, registrySnapshotRef);
+        const int snapshot = lua_gettop(state);
+
+        // Carry the guest's edits since the last fetch into the real registry.
+        lua_pushnil(state);
+        while (lua_next(state, view) != 0)
+        {
+            lua_pushvalue(state, -2);
+            lua_rawget(state, snapshot);
+            const bool changed = !lua_rawequal(state, -1, -2);
+            lua_pop(state, 1);
+            if (changed)
+            {
+                lua_pushvalue(state, -2);
+                lua_rawget(state, LUA_REGISTRYINDEX);
+                const bool protectedEntry = debuggerOwnsValue(state, -1, trampolineProto);
+                lua_pop(state, 1);
+                if (!protectedEntry)
+                {
+                    lua_pushvalue(state, -2);
+                    lua_pushvalue(state, -2);
+                    lua_rawset(state, LUA_REGISTRYINDEX);
+                }
+            }
+            lua_pop(state, 1);
+        }
+        lua_pushnil(state);
+        while (lua_next(state, snapshot) != 0)
+        {
+            lua_pushvalue(state, -2);
+            lua_rawget(state, view);
+            const bool removed = lua_isnil(state, -1);
+            lua_pop(state, 1);
+            if (removed)
+            {
+                lua_pushvalue(state, -2);
+                lua_rawget(state, LUA_REGISTRYINDEX);
+                const bool protectedEntry = debuggerOwnsValue(state, -1, trampolineProto);
+                lua_pop(state, 1);
+                if (!protectedEntry)
+                {
+                    lua_pushvalue(state, -2);
+                    lua_pushnil(state);
+                    lua_rawset(state, LUA_REGISTRYINDEX);
+                }
+            }
+            lua_pop(state, 1);
+        }
+
+        // Rebuild both from the real registry, leaving out the debugger.
+        lua_cleartable(state, view);
+        lua_cleartable(state, snapshot);
+        lua_pushnil(state);
+        while (lua_next(state, LUA_REGISTRYINDEX) != 0)
+        {
+            const int value = lua_gettop(state);
+            const int key = value - 1;
+            if (!registryEntryHidden(state, key, value))
+            {
+                lua_pushvalue(state, key);
+                lua_pushvalue(state, value);
+                lua_rawset(state, view);
+                lua_pushvalue(state, key);
+                lua_pushvalue(state, value);
+                lua_rawset(state, snapshot);
+            }
+            lua_pop(state, 1);
+        }
+        lua_pop(state, 1);  // the snapshot; the view stays on top
     }
 
     // debug.setproto(func, index, replacement) -- --unsafe only.
@@ -3520,6 +4248,10 @@ struct ExecutorEnvironment::Impl
         global_State* global = nullptr;
         bool includeTables = false;
         std::vector<GCObject*> objects;
+        // Hooked guest closures run this prototype and must stay visible.
+        const void* exemptProto = nullptr;
+        // The real registry: the guest is shown the filtered view instead.
+        const GCObject* hiddenRegistry = nullptr;
     };
 
     static bool getGcVisitor(void* context, lua_Page*, GCObject* gco)
@@ -3536,7 +4268,9 @@ struct ExecutorEnvironment::Impl
         // callers are hunting closures.
         const bool wanted = tag == LUA_TFUNCTION || tag == LUA_TUSERDATA ||
                             (collect->includeTables && tag == LUA_TTABLE);
-        if (wanted)
+        // Never the debugger's own objects (kDebuggerMemoryCategory), and never
+        // the raw registry, which holds them.
+        if (wanted && gco != collect->hiddenRegistry && !debuggerOwnsObject(gco, collect->exemptProto))
             collect->objects.push_back(gco);
         return false;
     }
@@ -3548,9 +4282,19 @@ struct ExecutorEnvironment::Impl
     // stack -- getgc is the way to reach a closure that is merely reachable.
     static int lGetGc(lua_State* state)
     {
+        Impl* self = owner(state);
         GetGcCollect collect;
         collect.global = state->global;
         collect.includeTables = lua_toboolean(state, 1) != 0;
+        collect.exemptProto = self ? self->trampolineProto : nullptr;
+        collect.hiddenRegistry = gcvalue(registry(state));
+        // Bring the registry view up to date BEFORE the walk (it allocates, and
+        // the walk must not): it is the registry the guest is meant to find.
+        if (self)
+        {
+            self->pushRegistryView(state);
+            lua_pop(state, 1);
+        }
 
         // The collection walk must not allocate: luaM_visitgco iterates the
         // allocator's own pages, and a GC step during it would free pages out

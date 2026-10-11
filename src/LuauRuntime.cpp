@@ -1,5 +1,6 @@
 #include "LuauRuntime.hpp"
 #include "RobloxDebugger.hpp"
+#include "SymbolicEngine.hpp"
 
 namespace roblox
 {
@@ -9,6 +10,7 @@ void debuggerForwardDebugStep(lua_State* state, lua_Debug* ar);
 #include "CompileOptionsView.hpp"
 
 
+#include "Luau/Common.h"
 #include "Luau/Compiler.h"
 #include "lua.h"
 #include "lualib.h"
@@ -28,6 +30,8 @@ void debuggerForwardDebugStep(lua_State* state, lua_Debug* ar);
 #define NOMINMAX
 #include <Windows.h>
 #endif
+
+LUAU_FASTFLAG(LuauCIProto)
 
 namespace
 {
@@ -117,6 +121,20 @@ void lockEnvironmentMetatable(lua_State* thread)
     lua_pop(thread, 1);
 }
 
+// *** A CALLINFO CARRIES ITS PROTOTYPE (LuauCIProto). *** A running frame then
+// reads its code, constants and child prototypes from its CallInfo rather than
+// from its closure. hookfunction swaps a Lua closure's prototype for the
+// trampoline's, and a frame of that closure that is running -- suspended in the
+// very C call whose hook installed it -- keeps the closure as its cached `cl`:
+// without this it went on against the trampoline's constants and children. Set
+// before the first state exists, so every CallInfo is made with it. See
+// redirectLiveFrames in ExecutorEnvironment.cpp.
+static lua_State* newStateWithCallInfoPrototypes()
+{
+    FFlag::LuauCIProto.value = true;
+    return luaL_newstate();
+}
+
 void LuauRuntime::StateCloser::operator()(lua_State* state) const noexcept
 {
     if (state)
@@ -125,7 +143,7 @@ void LuauRuntime::StateCloser::operator()(lua_State* state) const noexcept
 
 LuauRuntime::LuauRuntime(RuntimeConfig config)
     : config_(std::move(config))
-    , globalState_(luaL_newstate())
+    , globalState_(newStateWithCallInfoPrototypes())
 {
     if (!globalState_)
         throw std::runtime_error("unable to create the Luau VM");
@@ -236,7 +254,7 @@ void LuauRuntime::runCaptureEpilogue(lua_State*)
 
     lua_State* global = globalState_.get();
     lua_State* epilogue = lua_newthread(global);
-    lua_getref(global, captureEnvRef_);
+    roblox::debuggerGetRef(global, captureEnvRef_);
     lua_setfenv(global, -2);
 
     // The run guards are what stopped the script; leaving them armed
@@ -338,6 +356,9 @@ void LuauRuntime::interruptCallback(lua_State* state, int gc)
 void LuauRuntime::protectedErrorCallback(lua_State* state)
 {
     auto* runtime = static_cast<LuauRuntime*>(lua_callbacks(state)->userdata);
+    // Tooling, not the program: whatever the capture and the error monitor
+    // allocate here must neither show up in the guest's heap nor pace its GC.
+    roblox::DebuggerAllocationScope tooling(state);
     if (runtime && runtime->capture_)
         runtime->capture_->onProtectedError(state);
 
@@ -357,6 +378,15 @@ void LuauRuntime::debugStepCallback(lua_State* state, lua_Debug* debug)
     auto* runtime = static_cast<LuauRuntime*>(lua_callbacks(state)->userdata);
     if (!runtime)
         return;
+
+    // A symbolic.jcc path is not the program: nothing it does is logged, and
+    // the debugger (which drives it) gets the step directly.
+    if (roblox::symbolic::speculating())
+    {
+        if (lua_callbacks(state)->debugstep == &LuauRuntime::debugStepCallback)
+            roblox::debuggerForwardDebugStep(state, debug);
+        return;
+    }
 
     if (runtime->config_.cancelOnEscape &&
         ++runtime->escapePollCounter_ >= 64)
@@ -470,7 +500,10 @@ ExecutionResult LuauRuntime::runBytecode(
         lua_pushthread(thread);
         lua_getfenv(thread, -1);
         lua_xmove(thread, global, 1);
-        captureEnvRef_ = lua_ref(global, -1);
+        // Tooling, so it stays out of the registry's ref slots: a ref taken here
+        // only when capturing (--debugger turns capture on) moved every ref the
+        // guest made afterwards to a different registry index.
+        captureEnvRef_ = roblox::debuggerRef(global, -1);
         lua_pop(global, 1);
         lua_pop(thread, 1);
     }
@@ -549,6 +582,15 @@ ExecutionResult LuauRuntime::runBytecode(
     vmCaptureIntegratedTables(thread);
 
     int status = lua_resume(thread, nullptr, static_cast<int>(arguments.size()));
+    // The script's own thread finished without yielding to the scheduler; a
+    // thread that yielded is reported by the scheduler when it does finish.
+    if (status != LUA_YIELD)
+        if (roblox::Debugger* activeDebugger = roblox::Debugger::active())
+        {
+            const char* message = status == LUA_OK ? nullptr : lua_tostring(thread, -1);
+            const std::string error = message ? message : (status == LUA_OK ? "" : "unknown error");
+            activeDebugger->onThreadFinished(thread, status == LUA_OK, error.c_str());
+        }
 
     // A script that calls task.wait, task.delay, or signal:Wait() suspends its
     // own thread instead of finishing here. That is not an error: the scheduler

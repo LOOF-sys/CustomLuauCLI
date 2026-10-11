@@ -405,6 +405,8 @@ public:
     [[nodiscard]] const std::vector<std::string>& diagnostics() const noexcept { return diagnostics_; }
 
 private:
+    // The VM this capture is installed in (see installedCaptures).
+    const void* installedState_ = nullptr;
     struct Impl;
 
     CaptureConfig config_;

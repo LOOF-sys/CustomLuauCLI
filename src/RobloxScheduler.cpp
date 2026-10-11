@@ -1,5 +1,6 @@
 #include "RobloxScheduler.hpp"
 
+#include "RobloxDebugger.hpp"
 #include "RobloxEnvironment.hpp"
 
 #include <lua.h>
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -103,6 +105,8 @@ struct Scheduler::Impl
     // Threads queued by task.defer, run in submission order at the end of the
     // cycle.
     std::vector<TaskPtr> deferred;
+    // scheduleHostCallback: scheduler-clock deadline and what to run.
+    std::vector<std::pair<double, std::function<void()>>> hostTimers;
 
     [[nodiscard]] double clock() const
     {
@@ -205,6 +209,16 @@ struct Scheduler::Impl
         if (!task || task->dead || !task->thread)
             return;
         lua_State* thread = task->thread;
+        // A waiter that finished or died since it queued -- closed with
+        // coroutine.close, or resumed by the program itself -- is dropped:
+        // resuming it only printed "cannot resume dead coroutine", which a
+        // client never does. (game.Loaded firing reached one in Luraph v15.)
+        if (const int costatus = lua_costatus(globalState, thread); costatus == LUA_COFIN || costatus == LUA_COERR)
+        {
+            task->dead = true;
+            release(task);
+            return;
+        }
         const int status = lua_resume(thread, nullptr, argumentCount);
         if (status == LUA_OK || status == LUA_YIELD || status == LUA_BREAK)
         {
@@ -214,10 +228,18 @@ struct Scheduler::Impl
             // which is also what Roblox does.
             if (status == LUA_OK)
             {
+                if (roblox::Debugger* debugger = roblox::Debugger::active())
+                    debugger->onThreadFinished(thread, true, nullptr);
                 task->dead = true;
                 release(task);
             }
             return;
+        }
+        if (roblox::Debugger* debugger = roblox::Debugger::active())
+        {
+            const char* message = lua_tostring(thread, -1);
+            const std::string error = message ? message : "unknown error";
+            debugger->onThreadFinished(thread, false, error.c_str());
         }
         reportError(thread);
         task->dead = true;
@@ -435,6 +457,8 @@ bool threadIsDead(lua_State* globalState, lua_State* thread)
 // hasPendingWork() is the predicate the host drains on.
 bool Scheduler::hasPendingWork() const
 {
+    if (!impl_->hostTimers.empty())
+        return true;
     for (const auto& [thread, task] : impl_->suspended)
         if (!threadIsDead(impl_->globalState, thread))
             return true;
@@ -446,6 +470,8 @@ bool Scheduler::hasPendingWork() const
 
 bool Scheduler::hasPendingTimers() const
 {
+    if (!impl_->hostTimers.empty())
+        return true;
     for (const TaskPtr& task : impl_->deferred)
         if (task && !threadIsDead(impl_->globalState, task->thread))
             return true;
@@ -460,6 +486,9 @@ bool Scheduler::hasPendingTimers() const
 double Scheduler::nextDeadline() const
 {
     double earliest = -1.0;
+    for (const auto& [at, callback] : impl_->hostTimers)
+        if (earliest < 0.0 || at < earliest)
+            earliest = at;
     for (const auto& [thread, task] : impl_->suspended)
     {
         if (task->wake == Wake::Signal)
@@ -470,6 +499,11 @@ double Scheduler::nextDeadline() const
             earliest = task->resumeAt;
     }
     return earliest;
+}
+
+void Scheduler::scheduleHostCallback(double at, std::function<void()> callback)
+{
+    impl_->hostTimers.emplace_back(at, std::move(callback));
 }
 
 std::size_t Scheduler::suspendedCount() const
@@ -529,6 +563,21 @@ void Scheduler::step()
     }
 
     const double now = impl_->clock();
+    // Host callbacks due by now, earliest first. Each is taken off the list
+    // before it runs, since what it fires may schedule another.
+    for (;;)
+    {
+        auto earliest = impl_->hostTimers.end();
+        for (auto it = impl_->hostTimers.begin(); it != impl_->hostTimers.end(); ++it)
+            if (it->first <= now && (earliest == impl_->hostTimers.end() || it->first < earliest->first))
+                earliest = it;
+        if (earliest == impl_->hostTimers.end())
+            break;
+        std::function<void()> callback = std::move(earliest->second);
+        impl_->hostTimers.erase(earliest);
+        callback();
+    }
+
     std::vector<TaskPtr> due;
     for (auto iterator = impl_->suspended.begin(); iterator != impl_->suspended.end();)
     {

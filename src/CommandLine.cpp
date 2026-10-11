@@ -613,6 +613,43 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
         {
             result.options.capture.frames = true;
         }
+        else if (argument == "--decompile")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.decompilePath = value;
+        }
+        else if (argument == "--decompile-key")
+        {
+            std::string value;
+            std::uint64_t key = 0;
+            if (!consumeValue(argc, argv, i, argument, value, result.error) || !parseUnsigned(argument, value, key, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            if (key > 255)
+            {
+                result.ok = false;
+                result.error = "--decompile-key must be 0..255";
+                return result;
+            }
+            result.options.decompileKey = static_cast<std::uint8_t>(key);
+        }
+        else if (argument == "--decompile-bytecode-out")
+        {
+            std::string value;
+            if (!consumeValue(argc, argv, i, argument, value, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            result.options.decompileBytecodeOut = value;
+        }
         else if (argument == "--path2d-substitute")
         {
             std::string value;
@@ -1061,6 +1098,11 @@ void printUsage(const char* executableName)
         << "                               RUNS TO COMPLETION is not a stop -- there are no live frames left to dump --\n"
         << "                               so no frames-N.json is written, which is not a failure.\n"
         << "  --capture-errors             Record errors raised inside protected calls to errors.txt, before they are swallowed.\n"
+        << "  --decompile <file>           Print the file decompiled to Luau and exit. Source is compiled first with\n"
+        << "                               the -O/-g flags given; a file starting with a bytecode version byte is read\n"
+        << "                               as bytecode. The decompiler is an embedded C++ port of Medal.\n"
+        << "  --decompile-key <n>          Opcode encoding key for --decompile bytecode (Roblox client bytecode: 203).\n"
+        << "  --decompile-bytecode-out <f> Also write the bytecode --decompile read or compiled.\n"
         << "  --capture-watch              With --capture-profile, histogram the numeric upvalues and registers of the innermost frame.\n"
         << "  --spoof-lines[=N]            Report line N (default 1) for every instruction: debug.info, linedefined, traceback and error prefixes.\n"
         << "  --spoof-source               Flatten newlines/tabs in each chunk's source so short_src and getinfo.source hide formatting (implied by --spoof-lines).\n"

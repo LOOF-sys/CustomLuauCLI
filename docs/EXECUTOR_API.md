@@ -3,6 +3,10 @@
 Everything `--executor` adds to the Luau globals, what each one actually does,
 and — the part that matters most — **how faithful each one is**.
 
+For a shorter, agent-oriented list of every routine with what it is for in
+debugging, see [EXECUTOR_ENVIRONMENT.md](EXECUTOR_ENVIRONMENT.md); this page
+keeps the longer history of each entry.
+
 This host is an offline emulation. Some of these functions are real
 implementations that manipulate the VM; some are models that behave correctly
 for the cases that have been measured; and some are stubs that exist only so a
@@ -17,8 +21,12 @@ tagged.
 | **STUB** | Returns a fixed value. Present so a call does not fail; carries no information. |
 
 If you are looking for `xdebug.*` — the debugger surface — that is
-[DEBUGGER.md](DEBUGGER.md). It is a separate table with fourteen functions, and
-it **is present under plain `--executor`**, not only with `--debugger`:
+[DEBUGGER.md](DEBUGGER.md). It is a separate table with fourteen functions. The
+table is created whenever the executor environment is, but it lives in the
+registry and is placed only into the **debugger's** environment: a script never
+sees it, under `--executor` or anywhere else (this page used to say it was
+present under plain `--executor`; it has not been since it moved out of the
+globals):
 
 ```
 xdebug fields: connect disconnect getaddress getfenv hookfunc isdbghooked
@@ -26,10 +34,13 @@ xdebug fields: connect disconnect getaddress getfenv hookfunc isdbghooked
                unlock useragent
 ```
 
-**None of this exists under `--roblox`.** Verified by probing both modes: of 85
-executor globals, `--roblox` exposes exactly one (`printidentity`). That is the
-point — a script running in Roblox mode must not be able to see the executor
-surface, because a real LocalScript cannot.
+**None of this exists under `--roblox`.** Verified on 2026-10-10 by diffing
+the whole environment of both modes through `xdebug.getfenv()`: `--executor`
+adds 149 names (library members such as `debug.getconstants` and
+`crypt.hash` included) that `--roblox` does not have; `printidentity` is the one
+executor-flavoured global both modes share. That is the point — a script running
+in Roblox mode must not be able to see the executor surface, because a real
+LocalScript cannot.
 
 Run `custom-luau --executor script.luau`. The script is named `script` with
 `Parent = nil`.
@@ -104,6 +115,11 @@ local all     = getgc(true)      -- + tables
 
 Reaching a closure that is merely *reachable* (not on the stack) is what this is
 for; for closure state on live frames the sampler's `"u"` array is cheaper.
+
+It never returns the debugger's own objects (they are allocated in a separate
+memory category), and the registry it lists is the same view
+`debug.getregistry()` returns -- see
+[DEBUGGER.md](DEBUGGER.md#invisibility).
 
 ### `getsenv(script)` → table — **MODELLED**
 
@@ -352,6 +368,12 @@ array inline so it cannot grow. Instead the target is pointed at one shared
 trampoline proto that takes no upvalues and asks the dispatcher which hook
 belongs to the closure now running.
 
+**A known divergence.** After `hookfunction` on a *Lua* function,
+`debug.info(f, "s")` reports `"hooktrampoline"` — the chunk name of the shared
+trampoline — where a real executor reports the hook's own source. A script that
+hooks one of its own functions and then inspects it can tell. `xdebug.hookfunc`
+conceals this; the guest-visible `hookfunction` does not.
+
 ### `restorefunction(f)` / `restoreclosure(f)` — **REAL**
 
 Puts a hooked function back. **Always returns nil**, deliberately: a caller
@@ -556,8 +578,9 @@ This is the single most important thing to know about it:
 {"user-agent":"<the current agent>","offline":true}
 ```
 
-with `success = true`, `statusCode = 200`, `statusMessage = "OK"` and
-`Content-Type: application/json`. A script that only checks `success` or the
+in a response table `{ Success = true, StatusCode = 200, StatusMessage = "OK",
+Headers = {...}, Body = ... }` (capitalized), with
+`Content-Type: application/json`. A script that only checks `Success` or the
 status code will believe it reached the network. The `"offline":true` marker in
 the body is how you tell the difference.
 
@@ -668,16 +691,13 @@ and no window.
 
 ## Internal machinery that is visible
 
-### `__hook_dispatch` — **internal**
+### `__hook_dispatch` — **removed**
 
-A global function, not part of the executor API. It is the trampoline
-dispatcher `hookfunction` installs — the shared proto that asks which hook
-belongs to the closure now running (see
-[Closures and hooking](#closures-and-hooking)).
-
-It is **visible in the global namespace**, which no real executor exposes, so it
-is a name a script could fingerprint this host by. It is documented here so that
-its presence is a known property rather than a surprise. Do not call it.
+This used to be a global function -- the dispatcher every hooked Lua closure's
+trampoline looked up -- and so a name in `getfenv()`/`getgenv()` that no real
+executor has. It now lives in a private table the hooked closure is pointed at;
+`getfenv`/`setfenv` on a hooked function answer for the original's environment,
+so nothing about the arrangement is visible.
 
 ---
 
@@ -695,13 +715,13 @@ write side is real but sharp-edged.
 | `debug.info(...)` | **REAL** | The Roblox variadic form. |
 | `debug.traceback([msg [, level]])` | **REAL** | Rebuilt frame by frame, **skipping machinery**, so the text a guest scans matches an unhooked stack. |
 | `debug.getlocal([level,] index)` | **REAL** | → `name, value`. Only locals the compiler kept a debug name for — the Lua 5.1 contract. |
-| `debug.getlocals(level)` | **REAL** | → array of `{index=, name=, value=}` **records**, not a name→value map: locals shadow each other and a map would silently drop every shadowed binding. |
+| `debug.getlocals(level)` | **REAL** | → the local **values**, positionally, plus `n`, each also keyed by name (positional entries keep every shadowed binding; the name key holds the innermost). This row used to describe `{index=, name=, value=}` records, which the function has never returned. |
 | `debug.getstack(level [, index])` | **REAL** | Reads **raw register slots**, not named locals. This is the difference that matters: `debug.getstack(1, 1)` answers the value in the first slot even when the compiler kept no name for it. |
 | `debug.getupvalue(f, i)` | **REAL** | Returns the value directly (not `name, value`). |
 | `debug.getupvalues(f)` | **REAL** | All upvalues. |
 | `debug.getconstant(f, i)` / `debug.getconstants(f)` | **REAL** | Prototype constant table. |
 | `debug.getproto(f, i)` / `debug.getprotos(f)` | **REAL** | Child prototypes. |
-| `debug.getregistry()` | **REAL** | The registry table. |
+| `debug.getregistry()` | **REAL** | The registry, minus the debugger's entries (a stable view; writes carry through). |
 | `debug.gethook()` | **REAL** | → `hook, mask, count`. |
 
 ### Writing

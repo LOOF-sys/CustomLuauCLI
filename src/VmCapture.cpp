@@ -411,12 +411,22 @@ struct VmCapture::Impl
 namespace
 {
 
+// *** NOT IN THE REGISTRY. *** The capture used to park a pointer to itself at
+// registry["__customluau_vm_capture"], and --debugger turns the capture on, so
+// an executor script's debug.getregistry() grew an entry by that name exactly
+// when it was being debugged. Keyed by the VM's global state instead.
+std::unordered_map<const void*, VmCapture*>& installedCaptures()
+{
+    static std::unordered_map<const void*, VmCapture*> captures;
+    return captures;
+}
+
 VmCapture* captureFromState(lua_State* state)
 {
-    lua_getfield(state, LUA_REGISTRYINDEX, "__customluau_vm_capture");
-    void* p = lua_touserdata(state, -1);
-    lua_pop(state, 1);
-    return static_cast<VmCapture*>(p);
+    if (!state)
+        return nullptr;
+    const auto found = installedCaptures().find(state->global);
+    return found == installedCaptures().end() ? nullptr : found->second;
 }
 
 } // namespace
@@ -587,6 +597,12 @@ VmCapture::VmCapture(CaptureConfig config)
 VmCapture::~VmCapture()
 {
     vmCaptureReportPath2DSubstitutions();
+    if (installedState_)
+    {
+        const auto found = installedCaptures().find(installedState_);
+        if (found != installedCaptures().end() && found->second == this)
+            installedCaptures().erase(found);
+    }
 }
 
 std::string_view VmCapture::onCompile(std::string_view source)
@@ -1379,11 +1395,8 @@ bool vmCaptureWantsEnvironmentErrors()
 
 void vmCaptureNoteEnvironmentError(lua_State* state, const char* message)
 {
-    lua_getfield(state, LUA_REGISTRYINDEX, "__customluau_vm_capture");
-    void* p = lua_touserdata(state, -1);
-    lua_pop(state, 1);
-    if (p)
-        static_cast<VmCapture*>(p)->noteEnvironmentError(state, message);
+    if (VmCapture* capture = captureFromState(state))
+        capture->noteEnvironmentError(state, message);
 }
 
 // Tables the environment exported at T0. A file-scope set rather than per
@@ -1524,17 +1537,14 @@ void vmCaptureIntegratedTables(lua_State* thread)
 
 void vmCaptureSpoofLines(lua_State* state, int index)
 {
-    lua_getfield(state, LUA_REGISTRYINDEX, "__customluau_vm_capture");
-    void* p = lua_touserdata(state, -1);
-    lua_pop(state, 1);
-    if (p)
-        static_cast<VmCapture*>(p)->applyLineSpoof(state, index);
+    if (VmCapture* capture = captureFromState(state))
+        capture->applyLineSpoof(state, index);
 }
 
 void VmCapture::install(lua_State* state)
 {
-    lua_pushlightuserdata(state, this);
-    lua_setfield(state, LUA_REGISTRYINDEX, "__customluau_vm_capture");
+    installedCaptures()[state->global] = this;
+    installedState_ = state->global;
 
     if (!config_.inputs.empty())
     {

@@ -371,6 +371,8 @@ set(CUSTOM_LUAU_SOURCES
     src/LuauRuntime.hpp
     src/RobloxDebugger.cpp
     src/RobloxDebugger.hpp
+    src/SymbolicEngine.cpp
+    src/SymbolicEngine.hpp
     src/RobloxEnvironment.cpp
     src/RobloxEnvironment.hpp
     src/RobloxModel.cpp
@@ -384,9 +386,49 @@ set(CUSTOM_LUAU_SOURCES
     src/VmCapture.hpp
 )
 
+# The decompiler: a C++ port of Medal (Luau bytecode and the symbolic
+# engine's recovered control flow -> Luau source).
+set(CUSTOM_LUAU_DECOMPILER_SOURCES
+    src/decompiler/Ast.hpp
+    src/decompiler/Ast.cpp
+    src/decompiler/AstFormat.cpp
+    src/decompiler/Graph.hpp
+    src/decompiler/Cfg.hpp
+    src/decompiler/Cfg.cpp
+    src/decompiler/Ssa.hpp
+    src/decompiler/SsaConstruct.cpp
+    src/decompiler/SsaDestruct.cpp
+    src/decompiler/SsaInline.cpp
+    src/decompiler/SsaStructuring.cpp
+    src/decompiler/Restructure.hpp
+    src/decompiler/Restructure.cpp
+    src/decompiler/AstPasses.hpp
+    src/decompiler/AstSlots.cpp
+    src/decompiler/AstExpressions.cpp
+    src/decompiler/AstControlFlow.cpp
+    src/decompiler/AstDeclarations.cpp
+    src/decompiler/AstFunctions.cpp
+    src/decompiler/AstNaming.cpp
+    src/decompiler/AstScopes.cpp
+    src/decompiler/AstCoalesce.cpp
+    src/decompiler/LuauBytecode.hpp
+    src/decompiler/LuauBytecode.cpp
+    src/decompiler/LuauLifter.cpp
+    src/decompiler/Decompiler.hpp
+    src/decompiler/Decompiler.cpp
+)
+add_library(custom-luau-decompiler STATIC ${CUSTOM_LUAU_DECOMPILER_SOURCES})
+target_include_directories(custom-luau-decompiler PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/decompiler")
+target_compile_options(custom-luau-decompiler PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /bigobj>
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>
+)
+source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${CUSTOM_LUAU_DECOMPILER_SOURCES})
+
 add_executable(custom-luau ${CUSTOM_LUAU_SOURCES})
 
 target_link_libraries(custom-luau PRIVATE
+    custom-luau-decompiler
     Luau.Bytecode
     Luau.Compiler
     Luau.VM
@@ -811,6 +853,129 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_hook_runtime.cmake"
     )
 
+    # An executor script attacking the debugger: with and without --debugger,
+    # everything it can observe (bar GC timing) must be identical.
+    add_test(
+        NAME custom-luau-debugger-stealth-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DATTACKER=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_stealth_attacker.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_stealth_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-stealth-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_stealth_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-rollback-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_rollback_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_rollback_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-rollback-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_rollback_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-api-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_api_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_api_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-api-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_api_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-toyvm-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_toyvm_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_toyvm_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-toyvm-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_toyvm_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-calls-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_calls_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_calls_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-calls-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_calls_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-timer-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_timer_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_timer_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-timer-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_timer_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-threads-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_threads_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_threads_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-threads-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_threads_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-scope-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_scope_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_scope_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-scope-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_scope_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-globals-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_globals_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_globals_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-globals-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_globals_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-history-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_history_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_history_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-history-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_history_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-spill-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_spill_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_spill_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-spill-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_spill_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-ironbrew-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_ironbrew_source.lua"
+            "-DOBFUSCATED=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_ironbrew_obfuscated.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_ironbrew_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-ironbrew-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_ironbrew_runtime.cmake"
+    )
+
     add_test(
         NAME custom-luau-debugger-fexit-runtime
         COMMAND "${CMAKE_COMMAND}"
@@ -819,6 +984,136 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_fexit_target.luau"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-fexit-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_fexit_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-lifecycle-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_lifecycle_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_lifecycle_setup.luau"
+            "-DSPIN=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_lifecycle_spin.luau"
+            "-DFEXIT_SETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_lifecycle_fexit_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-lifecycle-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_lifecycle_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-hook-live-frame-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/hook_live_frame_guest.luau"
+            "-DPLAIN=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/hook_live_frame_plain.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/hook_live_frame_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/hook-live-frame-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/hook_live_frame_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-hook-forward-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/hook_forward_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/hook_forward_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/hook-forward-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/hook_forward_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-callbacks-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_callbacks_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_callbacks_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-callbacks-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_callbacks_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-decompile-semantics-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/decompile"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/decompile-semantics-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/decompile_semantics_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-realmode-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_realmode_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_realmode_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-realmode-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_realmode_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-luraphshape-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_luraphshape_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_luraphshape_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-luraphshape-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_luraphshape_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-jccnest-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_jccnest_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_jccnest_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-jccnest-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_jccnest_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-repeat-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_repeat_guest.lua"
+            "-DLOCALS_GUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_locals_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_repeat_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-repeat-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_repeat_runtime.cmake"
+    )
+
+    # A VM inside a VM: one symbolic engine per level, L2 declared from L1's
+    # callback, each level's T-sym, events and listing its own.
+    add_test(
+        NAME custom-luau-symbolic-levels-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_levels_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_levels_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-levels-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_levels_runtime.cmake"
+    )
+
+    # symbolic.jcc's callback (true / false / {limit, nested_max} per jump) and
+    # symbolic.csymlist, on a key check whose other side is the program.
+    add_test(
+        NAME custom-luau-symbolic-jcccb-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_jcccb_guest.luau"
+            "-DMETA_GUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_jcccb_meta_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_jcccb_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-jcccb-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_jcccb_runtime.cmake"
+    )
+
+    # symbolic.tsym_remove and symbolic.rh_poison: junk taken out of T-sym, and
+    # a walk's whole, before or after side voided at a poisoned history index.
+    add_test(
+        NAME custom-luau-symbolic-poison-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_poison_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_poison_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-poison-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_poison_runtime.cmake"
     )
 
     # *** THIS TEST AND ITS FIXTURES WERE ALL PRESENT AND NEVER RAN. ***
@@ -1583,6 +1878,15 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/documentation_claims.luau"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/documentation-claims-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/documentation_claims_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-game-loaded-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/game_loaded.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/game-loaded-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/game_loaded_runtime.cmake"
     )
 
     # Every flag the parser accepts must appear in --help.

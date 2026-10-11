@@ -2,6 +2,7 @@
 
 #include "HttpClient.hpp"
 #include "RobloxEnvironment.hpp"
+#include "SymbolicEngine.hpp"
 #include "VmCapture.hpp"
 
 #include "lua.h"
@@ -12,6 +13,8 @@
 #include "lfunc.h"
 #include "lgc.h"
 #include "lstate.h"
+#include "lapi.h"
+#include "ldo.h"
 
 #include "Luau/Bytecode.h"
 #include "Luau/BytecodeUtils.h"
@@ -20,12 +23,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include <chrono>
 #include <vector>
 
 namespace roblox
@@ -91,6 +96,8 @@ enum class Kind
     Calls,          // connect("monitor", cb, "calls", ...)
     GlobalAccess,   // connect("monitor", cb, "globals", mode, ...)
     Error,          // connect("monitor", cb, "error")
+    Timer,          // connect("timer", cb, "clock"|"count", amount)
+    Symbolic,       // a symbolic-engine level's callback: symbolic.vregs/vcontext(LX, cb, ...)
 };
 
 // connect("monitor", cb, "globals", mode, ...): which global accesses fire.
@@ -133,6 +140,8 @@ enum class Access
     case Kind::Calls: return "call";
     case Kind::GlobalAccess: return "globalaccess";
     case Kind::Error: return "error";
+    case Kind::Timer: return "timer";
+    case Kind::Symbolic: return "symbolic";
     }
     return "unknown";
 }
@@ -361,7 +370,7 @@ struct Session
         return false;
     if (!session.callbackEnvResolved)
     {
-        lua_getref(state, session.callbackEnvRef);
+        debuggerGetRef(state, session.callbackEnvRef);
         session.callbackEnvPointer = lua_topointer(state, -1);
         lua_pop(state, 1);
         session.callbackEnvResolved = true;
@@ -442,6 +451,7 @@ std::unordered_set<const void*> gDebuggerNativeFunctions;
 
 void pushIsolatedFunction(lua_State* state, int index)
 {
+    index = lua_absindex(state, index);
     const Closure* source = static_cast<const Closure*>(lua_topointer(state, index));
     if (!source)
     {
@@ -453,8 +463,11 @@ void pushIsolatedFunction(lua_State* state, int index)
     lua_checkstack(state, 2);
     if (!source->isC)
     {
-        // Shares the prototype; a distinct closure is all that is needed.
+        // Shares the prototype; a distinct closure is all that is needed --
+        // with the SOURCE's environment, which lua_clonefunction does not keep.
         lua_clonefunction(state, index);
+        lua_getfenv(state, index);
+        lua_setfenv(state, -2);
         return;
     }
     Closure* clone = luaF_newCclosure(state, source->nupvalues, source->env);
@@ -493,7 +506,7 @@ void pushIsolatedValue(lua_State* state, int index,
     const void* identity = lua_topointer(state, absolute);
     if (const auto found = seen.find(identity); found != seen.end())
     {
-        lua_getref(state, found->second);
+        debuggerGetRef(state, found->second);
         return;
     }
 
@@ -501,7 +514,7 @@ void pushIsolatedValue(lua_State* state, int index,
     lua_newtable(state);
     const int copy = lua_gettop(state);
     lua_pushvalue(state, copy);
-    seen.emplace(identity, lua_ref(state, -1));
+    seen.emplace(identity, debuggerRef(state, -1));
     lua_pop(state, 1);
 
     lua_pushnil(state);
@@ -529,7 +542,7 @@ void pushIsolatedValue(lua_State* state, int index,
         return false;
     if (!session.callbackEnvResolved)
     {
-        lua_getref(state, session.callbackEnvRef);
+        debuggerGetRef(state, session.callbackEnvRef);
         session.callbackEnvPointer = lua_topointer(state, -1);
         lua_pop(state, 1);
         session.callbackEnvResolved = true;
@@ -754,6 +767,24 @@ struct Debugger::Impl
     bool hardExit = false;
     std::string hardExitReason;
 
+    // xdebug["end"](cb[, thread]): cb(ok, error, thread) when that thread ends.
+    struct ThreadEndRegistration
+    {
+        lua_State* thread = nullptr;
+        int threadRef = LUA_NOREF;
+        int callbackRef = LUA_NOREF;
+    };
+    std::vector<ThreadEndRegistration> threadEndCallbacks;
+    // xdebug.fend(cb): cb(ok, reason) once, when the whole run is about to be
+    // torn down -- by fexit() or by running out of work.
+    std::vector<int> fullEndCallbacks;
+    bool fullEndFired = false;
+
+    void invokeLifecycle(int callbackRef, const std::function<int(lua_State*)>& pushArguments);
+    void fireThreadEnd(lua_State* thread, bool ok, const std::string& error);
+    void pollThreadEnds(lua_State* running);
+    void fireFullEnd(bool ok, const std::string& reason);
+
     static void onInterrupt(lua_State* state, int gc);
     void chainInterrupt(lua_State* state);
 
@@ -799,6 +830,8 @@ struct Debugger::Impl
             case Kind::Buffer:
             case Kind::Instance:
             case Kind::Error:
+            case Kind::Timer: // process-wide, kept in Impl::timers
+            case Kind::Symbolic: // never a watch: the engine fires it
                 break;
             }
         }
@@ -826,8 +859,14 @@ struct Debugger::Impl
     void step(lua_State* state, Session& session);
     const char* environmentPathFor(lua_State* state, Session& session, int index);
     void runInit(lua_State* state, Session& session);
+    // The callback is called as callback(context, event, <registration
+    // params>), or -- with pushArguments -- callback(context, <what it pushes>).
+    // readResult sees its first result; a symbolic engine's callback may run on
+    // a probe's path (evenSpeculating), which nothing else reports from.
     void fire(lua_State* state, Session& session, Watch& watch, const char* event,
-        const std::function<void(lua_State*, int)>& decorate);
+        const std::function<void(lua_State*, int)>& decorate,
+        const std::function<int(lua_State*)>& pushArguments = {},
+        const std::function<void(lua_State*)>& readResult = {}, bool evenSpeculating = false);
 
     // Compile `source` into a callback closure for `session`, retained forever.
     bool loadCallback(lua_State* state, Session& session, std::string_view source,
@@ -836,6 +875,24 @@ struct Debugger::Impl
     void describeFailingInstruction(lua_State* state, int contextIndex);
     bool catchErrors = false;
     void seedSession(lua_State* state, Session& session);
+
+    // connect("timer", cb, "clock"|"count", amount). Process-wide rather than
+    // per thread: a timer exists to stop a run that will not stop by itself,
+    // and that has to work on whichever thread is spinning. Checked after
+    // every other event for the instruction has been delivered.
+    struct TimerRegistration
+    {
+        int id = 0;
+        int callbackRef = LUA_NOREF;
+        bool clock = false;
+        double amount = 0; // milliseconds, or guest instructions
+        std::chrono::steady_clock::time_point last{};
+        std::uint64_t counted = 0; // guest instructions since the last firing
+        int hits = 0;
+    };
+    std::vector<TimerRegistration> timers;
+    int nextTimerId = 1 << 24; // apart from the per-session registration ids
+    void checkTimers(lua_State* state, Session& session);
 };
 
 // ---------------------------------------------------------- context plumbing
@@ -1000,19 +1057,28 @@ int lContextNewIndex(lua_State* state)
     return 0;
 }
 
+// Kept in the debugger's private ref store, NOT under their names in the
+// registry: four new registry keys appeared the first time a callback ran, and
+// growing the registry (a guest-category table) to hold them cost the guest's
+// heap 800 bytes that collectgarbage("count") could see.
 void pushRecordMetatable(lua_State* state, const char* key, lua_CFunction newIndex)
 {
-    lua_getfield(state, LUA_REGISTRYINDEX, key);
-    if (lua_istable(state, -1))
-        return;
-    lua_pop(state, 1);
+    static std::map<std::pair<const void*, std::string>, int> refs;
+    const auto slot = std::make_pair(static_cast<const void*>(state->global), std::string(key));
+    const auto found = refs.find(slot);
+    if (found != refs.end())
+    {
+        if (debuggerGetRef(state, found->second) == LUA_TTABLE)
+            return;
+        lua_pop(state, 1);
+    }
+    DebuggerAllocationScope allocation(state);
     lua_createtable(state, 0, 2);
     lua_pushcfunction(state, newIndex, key);
     lua_setfield(state, -2, "__newindex");
     lua_pushcfunction(state, &lValueProxyIndex, "value.__index");
     lua_setfield(state, -2, "__index");
-    lua_pushvalue(state, -1);
-    lua_setfield(state, LUA_REGISTRYINDEX, key);
+    refs[slot] = debuggerRef(state, -1);
 }
 
 void pushFrames(lua_State* state, int startLevel)
@@ -1233,13 +1299,13 @@ int lResume(lua_State* state)
         return 0;
     if (session->pendingReportRef != LUA_NOREF)
     {
-        lua_unref(state, session->pendingReportRef);
+        debuggerUnref(state, session->pendingReportRef);
         session->pendingReportRef = LUA_NOREF;
     }
     if (!lua_isnoneornil(state, 1))
     {
         lua_pushvalue(state, 1);
-        session->pendingReportRef = lua_ref(state, -1);
+        session->pendingReportRef = debuggerRef(state, -1);
         lua_pop(state, 1);
     }
     // A step requested by any handler for this same stop outranks this resume:
@@ -1330,6 +1396,11 @@ int lFullExit(lua_State* state)
         text ? length : std::strlen("debugger requested a full exit"));
     impl->hardExit = true;
 
+    // Nothing else runs while this callback does, so every other thread is
+    // already parked where it stood: xdebug.fend handlers get their last look
+    // at the run here, before it is torn down.
+    impl->fireFullEnd(false, impl->hardExitReason);
+
     // Every other thread is stopped by the interrupt and step hooks; this one is
     // already here, so unwind it directly once the callback returns.
     if (Session* session = impl->existingSession(state))
@@ -1337,6 +1408,56 @@ int lFullExit(lua_State* state)
         session->exitMessage = impl->hardExitReason;
         session->exitRequested = true;
     }
+    return 0;
+}
+
+// xdebug["end"](cb[, thread]) -- also xdebug.onend, since `end` is a keyword
+// and xdebug.end does not parse. cb(ok, error, thread) runs once when the
+// thread ends: it returned, it raised, or the run ended with it unfinished.
+// Without a thread argument it is the thread that called, which for the setup
+// script is the program's own main thread.
+int lThreadEnd(lua_State* state)
+{
+    Debugger::Impl* impl = activeImpl();
+    if (!impl)
+        return 0;
+    luaL_checktype(state, 1, LUA_TFUNCTION);
+    lua_State* thread = state;
+    if (!lua_isnoneornil(state, 2))
+    {
+        luaL_checktype(state, 2, LUA_TTHREAD);
+        thread = lua_tothread(state, 2);
+    }
+    DebuggerAllocationScope allocation(state);
+    Debugger::Impl::ThreadEndRegistration registration;
+    registration.thread = thread;
+    if (thread == state)
+        lua_pushthread(state);
+    else
+        lua_pushvalue(state, 2);
+    registration.threadRef = debuggerRef(state, -1);
+    lua_pop(state, 1);
+    lua_pushvalue(state, 1);
+    registration.callbackRef = debuggerRef(state, -1);
+    lua_pop(state, 1);
+    impl->threadEndCallbacks.push_back(registration);
+    return 0;
+}
+
+// xdebug.fend(cb) -- cb(ok, reason) once, as the whole run is about to end:
+// inside fexit(), with every thread parked, or after the last thread finished.
+// The place to turn what was collected into output, e.g.
+// writefile("out.lua", symbolic.decompile()).
+int lFullEnd(lua_State* state)
+{
+    Debugger::Impl* impl = activeImpl();
+    if (!impl)
+        return 0;
+    luaL_checktype(state, 1, LUA_TFUNCTION);
+    DebuggerAllocationScope allocation(state);
+    lua_pushvalue(state, 1);
+    impl->fullEndCallbacks.push_back(debuggerRef(state, -1));
+    lua_pop(state, 1);
     return 0;
 }
 
@@ -1500,7 +1621,7 @@ void Debugger::Impl::ensureCallbackEnv(lua_State* state, Session& session)
             lua_pop(state, 1); // the original
         }
         for (const auto& [ignored, reference] : seen)
-            lua_unref(state, reference);
+            debuggerUnref(state, reference);
     }
 
     // *** xdebug GOES IN HERE, AND ONLY HERE. *** It is not a guest global any
@@ -1514,6 +1635,12 @@ void Debugger::Impl::ensureCallbackEnv(lua_State* state, Session& session)
         lua_setfield(state, base, "xdebug");
     else
         lua_pop(state, 1);
+    // The symbolic accelerator, for the same reason and in the same way.
+    symbolic::pushApi(state);
+    if (lua_istable(state, -1))
+        lua_setfield(state, base, "symbolic");
+    else
+        lua_pop(state, 1);
 
     lua_newtable(state);
     lua_pushvalue(state, base);
@@ -1525,13 +1652,16 @@ void Debugger::Impl::ensureCallbackEnv(lua_State* state, Session& session)
     // callback, not as globals here, so it is only in scope where it means
     // something -- inside a firing callback.
 
-    session.callbackEnvRef = lua_ref(state, -1);
+    session.callbackEnvRef = debuggerRef(state, -1);
     lua_pop(state, 1);
 }
 
 bool Debugger::Impl::loadCallback(lua_State* state, Session& session, std::string_view source,
     const char* chunkName, bool pending, std::string& error)
 {
+    // The setup chunk's prototypes are allocated here: everything compiled from
+    // it -- hook bodies included -- is the debugger's, wherever it later runs.
+    DebuggerAllocationScope allocation(state);
     ensureCallbackEnv(state, session);
 
     const std::string bytecode = compile(source);
@@ -1543,11 +1673,11 @@ bool Debugger::Impl::loadCallback(lua_State* state, Session& session, std::strin
         return false;
     }
 
-    lua_getref(state, session.callbackEnvRef);
+    debuggerGetRef(state, session.callbackEnvRef);
     lua_setfenv(state, -2);
 
     // Compiled once; executed once by runInit before the guest runs.
-    setupScriptRef = lua_ref(state, -1);
+    setupScriptRef = debuggerRef(state, -1);
     lua_pop(state, 1);
     retainedCallbacks.push_back(setupScriptRef);
     return true;
@@ -1593,7 +1723,8 @@ void pushFullEnvProxy(lua_State* state, int envIndex, lua_State* thread);
 } // namespace
 
 void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, const char* event,
-    const std::function<void(lua_State*, int)>& decorate)
+    const std::function<void(lua_State*, int)>& decorate, const std::function<int(lua_State*)>& pushArguments,
+    const std::function<void(lua_State*)>& readResult, bool evenSpeculating)
 {
     // A stop may nest: a callback can run guest code, and that guest code is
     // monitored. Cap the depth so a handler that re-triggers itself through the
@@ -1601,11 +1732,17 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     constexpr int kMaxNestedStops = 4;
     if (session.fireDepth >= kMaxNestedStops)
         return;
+    // Nothing reports from a speculative path: its state is discarded.
+    if (symbolic::speculating() && !evenSpeculating)
+        return;
 
     // Each registration carries its own callback; nothing fires without one.
     if (watch.callbackRef == LUA_NOREF)
         return;
 
+    // The context, its closures and whatever the callback builds are the
+    // debugger's -- see kDebuggerMemoryCategory.
+    DebuggerAllocationScope allocation(state);
     ++watch.hits;
     ++session.fireDepth;
     const bool wasInCallback = session.inCallback;
@@ -1617,7 +1754,7 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
 
     const int restore = lua_gettop(state);
 
-    lua_getref(state, session.callbackEnvRef);
+    debuggerGetRef(state, session.callbackEnvRef);
     const int envIndex = lua_gettop(state);
 
     lua_createtable(state, 0, 28);
@@ -1639,7 +1776,7 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
 
     // The last value handed to resume()/step() at the previous stop.
     if (session.reportRef != LUA_NOREF)
-        lua_getref(state, session.reportRef);
+        debuggerGetRef(state, session.reportRef);
     else
         lua_pushnil(state);
     lua_setfield(state, context, "report");
@@ -1831,30 +1968,44 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     pushRecordMetatable(state, kContextMeta, &lContextNewIndex);
     lua_setmetatable(state, context);
 
-    lua_getref(state, watch.callbackRef);
+    debuggerGetRef(state, watch.callbackRef);
     if (lua_isfunction(state, -1))
     {
         // function(context, reason, ...) -- reason is the event string; any
         // custom parameters the registration carried are forwarded after it.
+        // A symbolic level's callback gets its data instead.
         lua_pushvalue(state, context);
-        lua_pushstring(state, event);
-        int extra = 0;
-        if (watch.paramsRef != LUA_NOREF)
+        int arguments = 1;
+        if (pushArguments)
         {
-            lua_getref(state, watch.paramsRef);
-            const int params = lua_gettop(state);
-            const int count = lua_objlen(state, params);
-            lua_checkstack(state, count + 1);
-            for (int index = 1; index <= count; ++index)
-            {
-                lua_rawgeti(state, params, index);
-                ++extra;
-            }
-            lua_remove(state, params);
+            arguments += pushArguments(state);
         }
-        if (lua_pcall(state, 2 + extra, 0, 0) != LUA_OK)
+        else
+        {
+            lua_pushstring(state, event);
+            ++arguments;
+            if (watch.paramsRef != LUA_NOREF)
+            {
+                debuggerGetRef(state, watch.paramsRef);
+                const int params = lua_gettop(state);
+                const int count = lua_objlen(state, params);
+                lua_checkstack(state, count + 1);
+                for (int index = 1; index <= count; ++index)
+                {
+                    lua_rawgeti(state, params, index);
+                    ++arguments;
+                }
+                lua_remove(state, params);
+            }
+        }
+        if (lua_pcall(state, arguments, readResult ? 1 : 0, 0) != LUA_OK)
         {
             std::fprintf(stderr, "debugger callback error: %s\n", lua_tostring(state, -1));
+            lua_pop(state, 1);
+        }
+        else if (readResult)
+        {
+            readResult(state);
             lua_pop(state, 1);
         }
     }
@@ -1866,7 +2017,7 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     if (session.pendingReportRef != LUA_NOREF)
     {
         if (session.reportRef != LUA_NOREF)
-            lua_unref(state, session.reportRef);
+            debuggerUnref(state, session.reportRef);
         session.reportRef = session.pendingReportRef;
         session.pendingReportRef = LUA_NOREF;
     }
@@ -2136,17 +2287,62 @@ pendingDone:;
     // --- operation registrations -----------------------------------------
     // connect("operation", cb, op, ...) fires when this instruction performs
     // that VM operation. reason is the operation name, e.g. "add" or "concat".
-    if (const char* operationName = opcodeOperationName(opcode))
+    //
+    // "jcc" is every conditional change of control flow -- the fifteen jump
+    // forms, the numeric and generic for-loop tests, CMPPROTO -- and "symjcc"
+    // only those whose condition reads a transparently-symbolized value, i.e.
+    // the virtual program's own branches rather than the VM's dispatch.
     {
+        const char* operationName = opcodeOperationName(opcode);
+        const bool conditional = symbolic::isConditionalJump(opcode);
+        symbolic::JccView jump;
+        if (conditional)
+            jump = symbolic::currentJcc(state);
+        const auto decorateJump = [&](lua_State* target, int context) {
+            lua_createtable(target, 0, 6);
+            lua_pushinteger(target, jump.pc);
+            lua_setfield(target, -2, "pc");
+            lua_pushinteger(target, jump.target);
+            lua_setfield(target, -2, "target");
+            lua_pushinteger(target, jump.fallthrough);
+            lua_setfield(target, -2, "fallthrough");
+            if (jump.predicted >= 0)
+            {
+                lua_pushboolean(target, jump.predicted);
+                lua_setfield(target, -2, "taken");
+            }
+            lua_pushboolean(target, jump.symbolic);
+            lua_setfield(target, -2, "symbolic");
+            // the symbolic engine's VM levels it is symbolic at: {1}, {2}, {1, 2}
+            lua_createtable(target, 2, 0);
+            for (int level = 1, n = 0; level <= 32; ++level)
+                if (jump.levels & (1u << (level - 1)))
+                {
+                    lua_pushinteger(target, level);
+                    lua_rawseti(target, -2, ++n);
+                }
+            lua_setfield(target, -2, "levels");
+            lua_setfield(target, context, "jcc");
+        };
         for (Watch& watch : session.watches)
         {
             if (!watch.enabled || watch.kind != Kind::Operation)
                 continue;
-            if (watch.operations.count(operationName) == 0)
+            const char* reason = nullptr;
+            if (operationName && watch.operations.count(operationName) != 0)
+                reason = operationName;
+            else if (conditional && watch.operations.count("jcc") != 0)
+                reason = "jcc";
+            else if (conditional && jump.symbolic && watch.operations.count("symjcc") != 0)
+                reason = "symjcc";
+            if (!reason)
                 continue;
             if (watch.targetFunction && watch.targetFunction != currentFunctionPointer(state))
                 continue;
-            fire(state, session, watch, operationName, {});
+            if (conditional)
+                fire(state, session, watch, reason, decorateJump);
+            else
+                fire(state, session, watch, reason, {});
         }
     }
 
@@ -2911,6 +3107,8 @@ void Debugger::Impl::onInterrupt(lua_State* state, int gc)
     Impl* impl = debugger ? debugger->implForCallbacks() : nullptr;
     if (impl && impl->previousInterrupt)
         impl->previousInterrupt(state, gc);
+    if (gc < 0 && impl && !impl->threadEndCallbacks.empty() && !impl->elevated)
+        impl->pollThreadEnds(state);
     if (gc >= 0 || !impl || !impl->hardExit)
         return;
     // Not while the callback that asked for it is still on the stack.
@@ -2928,17 +3126,92 @@ void Debugger::Impl::chainInterrupt(lua_State* state)
     callbacks->interrupt = &Impl::onInterrupt;
 }
 
+namespace
+{
+// *** GIVE THE GUEST'S STACK BACK. *** Callbacks run on the program's own thread,
+// so a callback that calls a Lua function deepens that thread's call chain, and
+// Luau grows the stack and CallInfo arrays -- charged to the THREAD's memory
+// category, which is the guest's. They never shrink back on their own, so the
+// guest's heap read 800 bytes larger after a single line stop. On leaving the
+// stop, anything the debugger grew is shrunk back to its size on entry.
+//
+// Only where a reallocation is already possible: a callback in the step hook
+// can grow the stack arbitrarily, so the interpreter reloads its stack pointers
+// after the hook returns, and a shrink is the same kind of reallocation. Not on
+// the protected-error path, which runs during unwinding.
+class GuestStackGuard
+{
+public:
+    explicit GuestStackGuard(lua_State* state)
+        : state_(state)
+        , stack_(state ? state->stacksize - EXTRA_STACK : 0)
+        , callInfos_(state ? state->size_ci : 0)
+    {
+    }
+
+    ~GuestStackGuard()
+    {
+        // This runs on EVERY instruction under the step hook, so the common
+        // case -- nothing grew -- must cost two compares, not a frame walk.
+        if (!state_
+            || (state_->stacksize - EXTRA_STACK <= stack_ && state_->size_ci <= callInfos_))
+            return;
+        // In use: the deepest top any live frame claims (as lgc's shrinkstack).
+        StkId limit = state_->top;
+        for (CallInfo* ci = state_->base_ci; ci <= state_->ci; ++ci)
+            if (limit < ci->top)
+                limit = ci->top;
+        const int stackUsed = static_cast<int>(limit - state_->stack);
+        const int callInfosUsed = static_cast<int>(state_->ci - state_->base_ci) + 1;
+        if (state_->size_ci > callInfos_ && callInfosUsed <= callInfos_)
+            luaD_reallocCI(state_, callInfos_);
+        if (state_->stacksize - EXTRA_STACK > stack_ && stackUsed <= stack_)
+            luaD_reallocstack(state_, stack_, 0);
+    }
+
+    GuestStackGuard(const GuestStackGuard&) = delete;
+    GuestStackGuard& operator=(const GuestStackGuard&) = delete;
+
+private:
+    lua_State* state_;
+    int stack_;
+    int callInfos_;
+};
+} // namespace
+
 void Debugger::Impl::onDebugStep(lua_State* state, lua_Debug* ar)
 {
+    // A speculative path (symbolic.jcc) is executing state that will be
+    // thrown away. Only the symbolic engine sees it: no registration fires, the
+    // env log is not chained, and nothing here may allocate in the guest's
+    // category.
+    if (symbolic::speculating())
+    {
+        DebuggerAllocationScope allocation(state);
+        symbolic::beforeInstruction(state);
+        // The probe's own jumps and callbacks, as deep as nesting allows.
+        symbolic::afterInstruction(state);
+        return;
+    }
     Debugger* debugger = gActive;
     Impl* impl = debugger ? debugger->implForCallbacks() : nullptr;
     if (impl && impl->previousDebugStep)
         impl->previousDebugStep(state, ar);
     if (!impl)
         return;
+    // Everything the per-instruction work allocates (watch resolution, value
+    // comparison, stops) is the debugger's: hidden, and off the guest's GC pace.
+    // The stack guard is declared first so it runs last, after the scope.
+    GuestStackGuard stackGuard(state);
+    DebuggerAllocationScope allocation(state);
 
     if (impl->hardExit && !impl->elevated)
         luaL_error(state, "%s", impl->hardExitReason.c_str());
+
+    // The symbolic engine decodes the instruction before any registration
+    // fires, so a handler sees this instruction's symbols and can call
+    // symbolic.symbolize / symbolic.jcc on it.
+    symbolic::beforeInstruction(state);
 
     Session* session = impl->existingSession(state);
     if (!session)
@@ -2961,6 +3234,81 @@ void Debugger::Impl::onDebugStep(lua_State* state, lua_Debug* ar)
         return;
     }
     impl->step(state, *session);
+    if (!impl->threadEndCallbacks.empty() && !impl->elevated)
+        impl->pollThreadEnds(state);
+    // A jcc exploration a handler asked for runs here, once every handler for
+    // the instruction has returned and the guest frame is on top again.
+    symbolic::afterInstruction(state);
+    // Timers last: after every symbolic and registration event for this
+    // instruction has been delivered and has completed.
+    impl->checkTimers(state, *session);
+}
+
+void Debugger::Impl::checkTimers(lua_State* state, Session& session)
+{
+    if (timers.empty() || session.inCallback || symbolic::speculating() || debuggerInCallback())
+        return;
+    // Only the guest's own instructions count; a hook body is the operator's.
+    if (state->ci == state->base_ci || !ttisfunction(state->ci->func))
+        return;
+    const Closure* running = clvalue(state->ci->func);
+    if (running->isC || running->l.p->memcat == kDebuggerMemoryCategory)
+        return;
+
+    // A handler may connect or disconnect timers, so walk a snapshot of ids.
+    std::vector<int> ids;
+    ids.reserve(timers.size());
+    for (const TimerRegistration& timer : timers)
+        ids.push_back(timer.id);
+    for (const int id : ids)
+    {
+        auto it = std::find_if(timers.begin(), timers.end(), [&](const TimerRegistration& t) { return t.id == id; });
+        if (it == timers.end())
+            continue;
+        TimerRegistration& timer = *it;
+        ++timer.counted;
+        bool due = false;
+        double elapsedMs = 0;
+        if (!timer.clock)
+        {
+            due = static_cast<double>(timer.counted) >= timer.amount;
+        }
+        else if ((timer.counted & 63) == 0)
+        {
+            // The clock is read every 64 instructions, not on each one.
+            const auto now = std::chrono::steady_clock::now();
+            elapsedMs = std::chrono::duration<double, std::milli>(now - timer.last).count();
+            due = elapsedMs >= timer.amount;
+        }
+        if (!due)
+            continue;
+        const auto now = std::chrono::steady_clock::now();
+        if (!timer.clock)
+            elapsedMs = std::chrono::duration<double, std::milli>(now - timer.last).count();
+        const std::uint64_t counted = timer.counted;
+        const double amount = timer.amount;
+        const bool clock = timer.clock;
+        timer.counted = 0;
+        timer.last = now;
+        ++timer.hits;
+
+        Watch watch;
+        watch.id = timer.id;
+        watch.kind = Kind::Timer;
+        watch.name = clock ? "clock" : "count";
+        watch.callbackRef = timer.callbackRef;
+        watch.hits = timer.hits - 1; // fire() counts this one
+        fire(state, session, watch, "timer", [&](lua_State* target, int context) {
+            lua_pushstring(target, clock ? "clock" : "count");
+            lua_setfield(target, context, "mode");
+            lua_pushnumber(target, amount);
+            lua_setfield(target, context, "amount");
+            lua_pushnumber(target, elapsedMs);
+            lua_setfield(target, context, "elapsed");
+            lua_pushnumber(target, static_cast<double>(counted));
+            lua_setfield(target, context, "instructions");
+        });
+    }
 }
 
 // The one-shot setup: run the --debugger script exactly once, before the guest.
@@ -2970,6 +3318,7 @@ void Debugger::Impl::runInit(lua_State* state, Session& session)
 {
     if (setupComplete || session.inCallback || setupScriptRef == LUA_NOREF)
         return;
+    DebuggerAllocationScope allocation(state);
     setupComplete = true;
     session.setupDone = true;
 
@@ -2978,7 +3327,7 @@ void Debugger::Impl::runInit(lua_State* state, Session& session)
     session.inCallback = true;
     const int restore = lua_gettop(state);
 
-    lua_getref(state, setupScriptRef);
+    debuggerGetRef(state, setupScriptRef);
     if (lua_pcall(state, 0, 0, 0) != LUA_OK)
     {
         std::fprintf(stderr, "debugger setup error: %s\n", lua_tostring(state, -1));
@@ -3642,6 +3991,124 @@ void Debugger::onRunFinished(const char* error)
     }
 }
 
+// --------------------------------------------------------------- lifecycle
+
+void Debugger::Impl::invokeLifecycle(int callbackRef, const std::function<int(lua_State*)>& pushArguments)
+{
+    // On the debugger's own state, like onRunFinished: the thread that ended
+    // may be dead or mid-unwind and cannot be called into.
+    lua_State* const host = globalState;
+    if (!host || callbackRef == LUA_NOREF)
+        return;
+    DebuggerAllocationScope allocation(host);
+    const bool wasElevated = elevated;
+    ++gDebuggerCallbackDepth;
+    elevated = true;
+    const int restore = lua_gettop(host);
+    debuggerGetRef(host, callbackRef);
+    if (lua_isfunction(host, -1))
+    {
+        const int count = pushArguments(host);
+        if (lua_pcall(host, count, 0, 0) != LUA_OK)
+            std::fprintf(stderr, "debugger callback error: %s\n", lua_tostring(host, -1));
+    }
+    lua_settop(host, restore);
+    elevated = wasElevated;
+    --gDebuggerCallbackDepth;
+}
+
+void Debugger::Impl::fireThreadEnd(lua_State* thread, bool ok, const std::string& error)
+{
+    std::vector<ThreadEndRegistration> due;
+    for (auto it = threadEndCallbacks.begin(); it != threadEndCallbacks.end();)
+    {
+        if (it->thread == thread)
+        {
+            due.push_back(*it);
+            it = threadEndCallbacks.erase(it);
+        }
+        else
+            ++it;
+    }
+    for (const ThreadEndRegistration& registration : due)
+    {
+        invokeLifecycle(registration.callbackRef, [&](lua_State* host) {
+            lua_pushboolean(host, ok ? 1 : 0);
+            if (ok)
+                lua_pushnil(host);
+            else
+                lua_pushlstring(host, error.data(), error.size());
+            debuggerGetRef(host, registration.threadRef);
+            return 3;
+        });
+        if (globalState)
+        {
+            DebuggerAllocationScope allocation(globalState);
+            debuggerUnref(globalState, registration.callbackRef);
+            debuggerUnref(globalState, registration.threadRef);
+        }
+    }
+}
+
+// A guest coroutine ends inside coroutine.resume, where nothing reports it, so
+// its status is checked from the hooks instead.
+void Debugger::Impl::pollThreadEnds(lua_State* running)
+{
+    if (!globalState)
+        return;
+    std::vector<std::pair<lua_State*, std::pair<bool, std::string>>> ended;
+    for (const ThreadEndRegistration& registration : threadEndCallbacks)
+    {
+        lua_State* thread = registration.thread;
+        if (thread == running)
+            continue;
+        const int status = lua_costatus(globalState, thread);
+        if (status != LUA_COFIN && status != LUA_COERR)
+            continue;
+        const bool ok = status == LUA_COFIN;
+        std::string error;
+        if (!ok && lua_gettop(thread) > 0 && lua_isstring(thread, -1))
+            error = lua_tostring(thread, -1);
+        ended.push_back({thread, {ok, std::move(error)}});
+    }
+    for (const auto& [thread, outcome] : ended)
+        fireThreadEnd(thread, outcome.first, outcome.second);
+}
+
+void Debugger::Impl::fireFullEnd(bool ok, const std::string& reason)
+{
+    if (fullEndFired)
+        return;
+    fullEndFired = true;
+    const std::vector<int> callbacks = fullEndCallbacks;
+    for (int callbackRef : callbacks)
+        invokeLifecycle(callbackRef, [&](lua_State* host) {
+            lua_pushboolean(host, ok ? 1 : 0);
+            lua_pushlstring(host, reason.data(), reason.size());
+            return 2;
+        });
+}
+
+void Debugger::onThreadFinished(lua_State* thread, bool ok, const char* error)
+{
+    if (!thread || impl_->threadEndCallbacks.empty())
+        return;
+    impl_->fireThreadEnd(thread, ok, error ? error : "");
+}
+
+void Debugger::onRunComplete(const char* error)
+{
+    const std::string message = error ? error : "";
+    const bool ok = message.empty();
+    // Whatever never finished ended with the run.
+    while (!impl_->threadEndCallbacks.empty())
+    {
+        lua_State* thread = impl_->threadEndCallbacks.front().thread;
+        impl_->fireThreadEnd(thread, false, ok ? std::string("the run ended before the thread finished") : message);
+    }
+    impl_->fireFullEnd(ok, message);
+}
+
 void Debugger::setCatching(bool enabled)
 {
     impl_->catchErrors = enabled;
@@ -3707,6 +4174,7 @@ void Debugger::onInstanceAccess(
     Session* session = impl_->existingSession(state);
     if (!session || !session->enabled || session->inCallback)
         return;
+    GuestStackGuard stackGuard(state);
     for (Watch& watch : session->watches)
     {
         if (!watch.enabled || watch.kind != Kind::Instance)
@@ -3736,6 +4204,7 @@ void Debugger::onBufferAccess(
     Session* session = impl_->existingSession(state);
     if (!session || !session->enabled || session->inCallback)
         return;
+    GuestStackGuard stackGuard(state);
     for (Watch& watch : session->watches)
     {
         if (!watch.enabled || watch.kind != Kind::Buffer)
@@ -3776,7 +4245,7 @@ bool isDebuggerEnvFunction(lua_State* state, Session& session, int index)
     const Closure* cl = static_cast<const Closure*>(lua_topointer(state, index));
     if (!cl || cl->isC)
         return false;
-    lua_getref(state, session.callbackEnvRef);
+    debuggerGetRef(state, session.callbackEnvRef);
     const bool isDebuggerEnv = static_cast<const void*>(cl->env) == lua_topointer(state, -1);
     lua_pop(state, 1);
     return isDebuggerEnv;
@@ -3795,7 +4264,7 @@ int lConnect(lua_State* state)
     Watch reg;
     reg.id = session->nextId++;
     lua_pushvalue(state, 2);
-    reg.callbackRef = lua_ref(state, -1);
+    reg.callbackRef = debuggerRef(state, -1);
     lua_pop(state, 1);
 
     const int top = lua_gettop(state);
@@ -3894,6 +4363,10 @@ int lConnect(lua_State* state)
                 for (int opcode = 0; opcode < 256; ++opcode)
                     if (const char* name = opcodeOperationName(opcode))
                         names.insert(name);
+                // Not opcode names: every conditional jump, and the symbolic
+                // ones (see Debugger::Impl::step).
+                names.insert("jcc");
+                names.insert("symjcc");
                 return names;
             }();
             if (known.find(reg.name) == known.end())
@@ -3920,9 +4393,35 @@ int lConnect(lua_State* state)
                 lua_pushvalue(state, i);
                 lua_rawseti(state, -2, i - 4);
             }
-            reg.paramsRef = lua_ref(state, -1);
+            reg.paramsRef = debuggerRef(state, -1);
             lua_pop(state, 1);
         }
+    }
+    else if (kindText == "timer")
+    {
+        const std::string mode = luaL_checkstring(state, 3);
+        if (mode != "clock" && mode != "count")
+            luaL_error(state, "xdebug.connect timer: expected 'clock' or 'count'");
+        const double amount = luaL_checknumber(state, 4);
+        if (!(amount > 0))
+            luaL_error(state, "xdebug.connect timer: the %s must be greater than 0",
+                mode == "clock" ? "milliseconds" : "instruction count");
+        Debugger::Impl::TimerRegistration timer;
+        timer.id = impl->nextTimerId++;
+        timer.callbackRef = reg.callbackRef;
+        timer.clock = mode == "clock";
+        timer.amount = amount;
+        timer.last = std::chrono::steady_clock::now();
+        impl->timers.push_back(timer);
+        // Timers are checked from the step hook, so every thread steps.
+        impl->enableStepping(state, *session);
+        debuggerEnsureStepping(state);
+
+        int* handle = static_cast<int*>(lua_newuserdata(state, sizeof(int)));
+        *handle = timer.id;
+        luaL_getmetatable(state, kRegistrationMeta);
+        lua_setmetatable(state, -2);
+        return 1;
     }
     else if (kindText == "execution")
     {
@@ -3951,6 +4450,22 @@ int lConnect(lua_State* state)
 int lDisconnect(lua_State* state)
 {
     Debugger::Impl* impl = activeImpl();
+    if (impl)
+    {
+        // Timers are process-wide: found from any thread.
+        void* handle = luaL_checkudata(state, 1, kRegistrationMeta);
+        const int timerId = *static_cast<int*>(handle);
+        for (auto it = impl->timers.begin(); it != impl->timers.end(); ++it)
+        {
+            if (it->id != timerId)
+                continue;
+            if (it->callbackRef != LUA_NOREF)
+                debuggerUnref(state, it->callbackRef);
+            impl->timers.erase(it);
+            lua_pushboolean(state, 1);
+            return 1;
+        }
+    }
     Session* session = impl ? impl->existingSession(state) : nullptr;
     if (!session)
         return 0;
@@ -3961,9 +4476,9 @@ int lDisconnect(lua_State* state)
         if (it->id != id)
             continue;
         if (it->callbackRef != LUA_NOREF)
-            lua_unref(state, it->callbackRef);
+            debuggerUnref(state, it->callbackRef);
         if (it->paramsRef != LUA_NOREF)
-            lua_unref(state, it->paramsRef);
+            debuggerUnref(state, it->paramsRef);
         if (it->pending)
             --session->pendingWatches;
         session->watches.erase(it);
@@ -4119,6 +4634,7 @@ int lSetRequestForm(lua_State* state)
 void Debugger::install()
 {
     lua_State* state = impl_->globalState;
+    DebuggerAllocationScope allocation(state);
     luaL_newmetatable(state, kRegistrationMeta);
     lua_pushliteral(state, "The metatable is locked");
     lua_setfield(state, -2, "__metatable");
@@ -4132,6 +4648,10 @@ void Debugger::install()
     };
     set("connect", &lConnect);
     set("disconnect", &lDisconnect);
+    set("end", &lThreadEnd);
+    set("onend", &lThreadEnd);
+    set("fend", &lFullEnd);
+    set("fexit", &lFullExit);
     set("getfenv", &lScriptEnv);
     set("useragent", &lUserAgent);
     set("setrequestform", &lSetRequestForm);
@@ -4140,6 +4660,168 @@ void Debugger::install()
     // that can reach `xdebug` can inspect and disarm the thing watching it, and
     // no real client has that global in the first place.
     lua_setfield(state, LUA_REGISTRYINDEX, kDebuggerApiRegistryKey);
+
+    symbolic::install(state);
+}
+
+void debuggerEnsureStepping(lua_State* state)
+{
+    Debugger::Impl* impl = activeImpl();
+    if (!impl || !state)
+        return;
+    Session& session = impl->sessionFor(state);
+    impl->enableStepping(state, session);
+    lua_singlestep(state, 1);
+    if (impl->globalState && impl->globalState != state)
+        lua_singlestep(impl->globalState, 1);
+}
+
+// *** THE DEBUGGER'S ALLOCATIONS DO NOT PACE THE GUEST'S GARBAGE COLLECTOR. ***
+//
+// Hiding the debugger's objects was not enough: allocating them counted toward
+// the same GC debt as the guest's, so collections ran earlier with a debugger
+// attached -- even an EMPTY setup -- and a script counting its own surviving
+// garbage (getgc, getnilinstances, a weak table) saw 119 fewer closures and 3
+// fewer nil instances than without one. While debugger code runs, GC steps are
+// held off; on leaving, the threshold moves forward by exactly what was
+// allocated, so the guest's next step comes after the same amount of ITS OWN
+// allocation as in a run with no debugger. Only the outermost debugger scope
+// does this (nested scopes would compound it), and a guest-category scope never
+// does: that allocation is the guest's and happens in every run.
+DebuggerAllocationScope::DebuggerAllocationScope(lua_State* state, int category)
+    : state_(state)
+    , previous_(state ? state->activememcat : 0)
+{
+    if (!state_)
+        return;
+    lua_setmemcat(state_, category);
+    global_State* global = state_->global;
+    if (global->mainthread && global->mainthread != state_)
+    {
+        main_ = global->mainthread;
+        previousMain_ = main_->activememcat;
+        lua_setmemcat(main_, category);
+    }
+    if (category == kDebuggerMemoryCategory && global->GCthreshold != SIZE_MAX)
+    {
+        ownsGcPause_ = true;
+        savedThreshold_ = global->GCthreshold;
+        bytesAtEntry_ = global->totalbytes;
+        global->GCthreshold = SIZE_MAX;
+    }
+}
+
+DebuggerAllocationScope::~DebuggerAllocationScope()
+{
+    if (!state_)
+        return;
+    lua_setmemcat(state_, previous_);
+    if (main_)
+        lua_setmemcat(main_, previousMain_);
+    if (ownsGcPause_)
+    {
+        global_State* global = state_->global;
+        const std::size_t now = global->totalbytes;
+        const std::size_t grew = now > bytesAtEntry_ ? now - bytesAtEntry_ : 0;
+        global->GCthreshold = savedThreshold_ + grew;
+    }
+}
+
+bool debuggerOwnsObject(const void* gcobject, const void* exemptProto) noexcept
+{
+    if (!gcobject)
+        return false;
+    const GCObject* object = static_cast<const GCObject*>(gcobject);
+    if (object->gch.memcat == kDebuggerMemoryCategory)
+        return true;
+    // A closure the guest's own allocation made from a debugger prototype: a
+    // hook body that builds a function each time it runs. The prototype is the
+    // debugger's even though this closure object is not.
+    if (object->gch.tt == LUA_TFUNCTION)
+    {
+        const Closure* closure = gco2cl(const_cast<GCObject*>(object));
+        if (!closure->isC && closure->l.p && closure->l.p != exemptProto
+            && closure->l.p->memcat == kDebuggerMemoryCategory)
+            return true;
+    }
+    return false;
+}
+
+bool debuggerOwnsValue(lua_State* state, int index, const void* exemptProto) noexcept
+{
+    const TValue* value = luaA_toobject(state, index);
+    if (!value || !iscollectable(value))
+        return false;
+    return debuggerOwnsObject(gcvalue(value), exemptProto);
+}
+
+namespace
+{
+// The private ref store: one table, allocated in the debugger's category,
+// hung off the registry under a key no script can construct.
+char gPrivateRefsKey;
+std::vector<int> gPrivateRefFree;
+int gPrivateRefNext = 0;
+
+void pushPrivateRefs(lua_State* state)
+{
+    lua_pushlightuserdata(state, &gPrivateRefsKey);
+    lua_rawget(state, LUA_REGISTRYINDEX);
+    if (lua_istable(state, -1))
+        return;
+    lua_pop(state, 1);
+    DebuggerAllocationScope scope(state);
+    lua_newtable(state);
+    lua_pushlightuserdata(state, &gPrivateRefsKey);
+    lua_pushvalue(state, -2);
+    lua_rawset(state, LUA_REGISTRYINDEX);
+}
+} // namespace
+
+int debuggerRef(lua_State* state, int index)
+{
+    index = lua_absindex(state, index);
+    if (lua_isnil(state, index))
+        return LUA_REFNIL;
+    pushPrivateRefs(state);
+    int ref;
+    if (!gPrivateRefFree.empty())
+    {
+        ref = gPrivateRefFree.back();
+        gPrivateRefFree.pop_back();
+    }
+    else
+    {
+        ref = ++gPrivateRefNext;
+    }
+    lua_pushvalue(state, index);
+    lua_rawseti(state, -2, ref);
+    lua_pop(state, 1);
+    return ref;
+}
+
+int debuggerGetRef(lua_State* state, int ref)
+{
+    if (ref <= 0)
+    {
+        lua_pushnil(state);
+        return LUA_TNIL;
+    }
+    pushPrivateRefs(state);
+    lua_rawgeti(state, -1, ref);
+    lua_remove(state, -2);
+    return lua_type(state, -1);
+}
+
+void debuggerUnref(lua_State* state, int ref)
+{
+    if (ref <= 0)
+        return;
+    pushPrivateRefs(state);
+    lua_pushnil(state);
+    lua_rawseti(state, -2, ref);
+    lua_pop(state, 1);
+    gPrivateRefFree.push_back(ref);
 }
 
 void debuggerPushApiTable(lua_State* state) noexcept
@@ -4191,6 +4873,30 @@ void debuggerForwardDebugStep(lua_State* state, lua_Debug* ar)
 {
     if (Debugger::active())
         Debugger::Impl::onDebugStep(state, ar);
+}
+
+// A symbolic engine's callback is a stop like any other: the same context, on
+// the thread that ran the instruction, through fire() -- only its arguments
+// are the engine's (a level's data; for a jcc callback, none).
+bool debuggerCallSymbolic(lua_State* state, const SymbolicCall& call)
+{
+    Debugger::Impl* impl = activeImpl();
+    if (!impl || !state || call.callbackRef == LUA_NOREF || (symbolic::speculating() && !call.duringProbe))
+        return false;
+    Session* session = impl->existingSession(state);
+    // fire() refuses a stop nested this deep; what it would have handed over
+    // waits for the next one
+    if (!session || session->inCallback || session->fireDepth >= 4)
+        return false;
+    Watch watch;
+    watch.id = call.level;
+    watch.kind = Kind::Symbolic;
+    watch.callbackRef = call.callbackRef;
+    watch.name = "L" + std::to_string(call.level);
+    const std::function<int(lua_State*)> none = [](lua_State*) { return 0; };
+    impl->fire(state, *session, watch, call.event, call.decorate, call.pushArguments ? call.pushArguments : none,
+        call.readResult, call.duringProbe);
+    return true;
 }
 
 } // namespace roblox

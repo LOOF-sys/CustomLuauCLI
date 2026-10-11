@@ -98,7 +98,8 @@ a missing comma in the signal set, which is why they resisted the first fix.
 Separately, `game.Loaded` was a boolean PROPERTY shadowing the signal
 `kSignalOwners` already scoped, so `game.Loaded:Wait()` -- an idiom real scripts
 use constantly -- failed with "attempt to index boolean". The boolean belongs on
-`game:IsLoaded()`, which is a separate member and was always correct.
+`game:IsLoaded()`, which is a separate member. (Since 2026-10-11 it is `false`
+until `game.Loaded` fires, 100 ms into the script: ROBLOX_EMULATION.md.)
 
 ### Eleven legacy aliases closed the same way
 

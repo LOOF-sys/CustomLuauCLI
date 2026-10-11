@@ -12,13 +12,26 @@ its event fires, and drives execution with `context.resume()` / `context.step()`
 .\custom-luau.exe --executor --debugger setup.luau target.luau
 ```
 
-`--debugger` requires a setup script. Everything the engine exposes lives on one
-name, `xdebug`, in the debugger's own environment.
+`--debugger` requires a setup script. Everything the engine exposes lives on two
+names in the debugger's own environment: `xdebug` (this page) and `symbolic`,
+the symbolic-execution engine ([Symbolic execution](#symbolic-execution-the-symbolic-table)). The executor surface
+the debugger and the guest both have is listed routine by routine in
+[EXECUTOR_ENVIRONMENT.md](EXECUTOR_ENVIRONMENT.md).
 
 **The guest can never see it, in any mode.** `xdebug` is not a global: the table
-is held in the Lua *registry*, which script code cannot reach, and is placed into
-the debugger's callback environment explicitly. The setup script, its handlers,
-and the hooks they create get it; the program being debugged does not.
+is held in the Lua *registry* and is placed into the debugger's callback
+environment explicitly. The setup script, its handlers, and the hooks they
+create get it; the program being debugged does not.
+
+The registry alone was not enough, and for a long time this section said it
+was. An executor script HAS `debug.getregistry()` and `getgc()`, and with them
+it could read the `xdebug` table -- and call `xdebug.connect` -- in every
+`--executor` run, find the setup script's closures by their source name, and
+count the debugger's objects. Everything the debugger allocates now goes into a
+dedicated Luau memory category; `getgc` skips it and `debug.getregistry()`
+returns a view of the registry without it. See [Invisibility](#invisibility)
+for the whole list, and `tests/debugger_stealth_runtime.cmake` for the attacker
+that checks it.
 
 This was not always true. `xdebug` used to be installed with `lua_setglobal`, and
 under `--executor` the guest shared that environment -- so the whole debugger API
@@ -42,13 +55,16 @@ clears a library does not change what the debugger sees. See
 [Hooking](#hooking).
 
 - [Setup and lifecycle](#setup-and-lifecycle)
-- [connect and disconnect](#connect-and-disconnect)
+- [connect and disconnect](#connect-and-disconnect), and [Timers](#timers)
 - [The context](#the-context)
 - [Control flow](#control-flow)
 - [Threads](#threads)
 - [The environment, hooks, and concealment](#the-scripts-environment-hooks-and-ordering)
-- [The `xdebug` surface](#the-xdebug-surface)
+- [Invisibility](#invisibility)
+- [The `xdebug` surface](#the-xdebug-surface), and
+  [every routine in full](#every-routine-in-the-debugger-environment-in-full)
 - [The `debug` library additions](#the-debug-library-additions)
+- [Symbolic execution: the `symbolic` table](#symbolic-execution-the-symbolic-table) — the devirtualization engine, in full
 
 ## Setup and lifecycle
 
@@ -87,6 +103,7 @@ xdebug.disconnect(registration)   -- returns true if it was found
 | `connect("monitor", cb, "calls"[, ...fns])` | a call to any listed function, or every environment function if none is listed | `"call"` |
 | `connect("monitor", cb, "globals", "invalid"\|"baseglobals"\|"nested"[, ...names])` | a global read: `"invalid"` = reads resolving to nil, `"baseglobals"` = every global read, `"nested"` = also members of global tables | `"read"` |
 | `connect("monitor", cb, "error")` | any error, including one a `pcall` would swallow | `"error"` |
+| `connect("timer", cb, "clock"\|"count", amount)` | every `amount` milliseconds, or every `amount` guest instructions, after everything else for the instruction — see [Timers](#timers) | `"timer"` |
 
 The `watch` and `operation` target may be restricted to a single function (by
 identity) or a stack level; omit it for the whole environment. `monitor calls`
@@ -144,6 +161,67 @@ bytecode-identical to an undebugged one; it is what makes "what did it touch"
 answerable. Constant folding is untouched, so an operation that the compiler
 evaluated outright -- `1 + 2` -- still has no instruction to stop on.
 
+### Timers
+
+```lua
+local registration = xdebug.connect("timer", callback, "clock", milliseconds)
+local registration = xdebug.connect("timer", callback, "count", instructions)
+```
+
+A timer fires on its own schedule rather than on something the program does:
+`"count"` after every `instructions` guest instructions, `"clock"` every
+`milliseconds` of wall time. It exists for runs that would not end on their own
+— an infinite loop, an anti-tamper spin, a VM stuck on a fixed point — so the run
+can be ended and what was collected (a [symbolic](#symbolic-execution-the-symbolic-table)
+listing, a log) still written:
+
+```lua
+xdebug.connect("timer", function(context)
+    context.fexit(string.format("stopped after %d instructions", context.instructions))
+end, "count", 100e6)
+```
+
+When it fires:
+
+- **On the instruction running at that moment**, as a stop like any other: the
+  handler gets a full [context](#the-context) (line, function, registers,
+  locals) and the same [control](#control-flow) methods, `fexit` included.
+- **Last.** A timer is checked only after every other event for that
+  instruction has been delivered and has completed: every registration's
+  handler has run, and any `symbolic.jcc` or `autojcc` exploration of it has
+  finished. A timer handler never interrupts another handler and never sees half
+  of an instruction's events.
+- **On guest instructions only.** Handler code, hook bodies and other debugger
+  code, instructions run on an exploration, and time inside C functions do not
+  count. `"count"` is the guest's own instruction count. A `"clock"` timer reads
+  the clock every 64 guest instructions, so it cannot fire while the guest runs
+  none — asleep in `task.wait`, or inside one long C call — and fires on the
+  first instruction after.
+- **Periodically.** Both kinds restart when they fire: `"count"` counts from
+  zero again, `"clock"` measures from the moment it fired (so the handler's own
+  time counts toward the next period). A timer keeps firing until
+  `xdebug.disconnect(registration)`.
+- **Across every thread.** Unlike every other registration, a timer does not
+  belong to the thread that registered it: every guest thread's instructions
+  count toward it, and it fires on whichever thread is running. Registering one
+  turns single-stepping on for every thread, since it is checked from the step
+  hook.
+
+| context field | meaning |
+|---|---|
+| `event`, `kind` | `"timer"` (also the callback's `reason`) |
+| `mode`, `name` | `"clock"` or `"count"` |
+| `amount` | the period it was registered with |
+| `elapsed` | milliseconds since it last fired, or since it was registered |
+| `instructions` | guest instructions counted over the same span |
+| `hits` | how many times it has fired, this time included |
+
+Arguments are checked: `xdebug.connect timer: expected 'clock' or 'count'`,
+`xdebug.connect timer: the milliseconds must be greater than 0`,
+`xdebug.connect timer: the instruction count must be greater than 0`.
+`tests/symbolic_timer_runtime.cmake` stops an endless guest with each kind and
+checks the symbolic listing is still written.
+
 ## Operation names
 
 The full set `connect("operation", cb, op)` accepts:
@@ -152,7 +230,17 @@ The full set `connect("operation", cb, op)` accepts:
 add  sub  mul  div  idiv  mod  pow  unm  len  concat  not  and  or
 index  newindex  namecall
 eq  lt  le  noteq  notlt  notle  if  ifnot  eqk
+jcc  symjcc
 ```
+
+`jcc` and `symjcc` are not opcodes: `jcc` fires on **every** conditional change
+of control flow — the fifteen jump forms above, `FORNPREP`/`FORNLOOP`,
+`FORGLOOP` and `CMPPROTO` — and `symjcc` only on those whose condition is a value
+the [symbolic engine](#symbolic-execution-the-symbolic-table) is tracking (the virtual program's own
+branches, not the VM's dispatch). Both stops carry `context.jcc =
+{ pc, target, fallthrough, taken, symbolic }`, where `taken` is the outcome the
+jump is about to have (absent when a metamethod or a generator decides it), and
+a handler may call `symbolic.jcc(LX, limit)` to run the other side first.
 
 ### The branch names are inverted relative to the source
 
@@ -187,18 +275,24 @@ changes a live local.
 
 | Field | What |
 |---|---|
-| `line`, `source` | where the stop is, `-1` line when unknown |
-| `name`, `hits`, `id` | the registration that fired |
-| `value`, `old`, `key` | the value being written, the previous one, the member touched (per kind) |
+| `line`, `source`, `func`, `what` | where the stop is, `-1` line when unknown |
+| `event`, `kind`, `name`, `hits`, `id` | the reason, and the registration that fired |
+| `value`, `old`, `key`, `target` | the value being written, the previous one, the member touched, the table (per kind) |
 | `constants` | the stopped prototype's constants (writable) |
 | `instruction` | the raw instruction word |
 | `a`, `b`, `c` | the instruction's A, B and C operand bytes |
 | `aux` | the following AUX word, only on two-word instructions, else `nil` |
 | `env` | the running closure's environment (writable) |
-| `fn`, `stacklevel` | the stopped function, and the level raw `debug.info` needs for it |
+| `fn`, `stacklevel`, `depth` | the stopped function, the level raw `debug.info` needs for it, its absolute depth |
 | `frames`, `locals`, `upvalues`, `registers` | the frame, numbered from the stopped frame |
 | `getlocals(fn)`, `setlocal(fn, i, v)` | read/write locals, live or from a prototype |
-| `globals`, `registry`, `thread`, `traceback` | the surrounding state |
+| `globals`, `registry`, `thread`, `traceback`, `report` | the surrounding state; `report` is what the last `resume(t)` passed |
+| `callee`, `calleename`, `calleepath`, `args`, `namecall` | call stops |
+| `jcc` | `jcc`/`symjcc` operation stops |
+| `mode`, `amount`, `elapsed`, `instructions` | timer stops |
+
+Every field, with its exact meaning, is in
+[The context's fields](#the-contexts-fields).
 
 Child prototypes are reachable as `debug.getprotos(context.fn)`.
 
@@ -324,7 +418,9 @@ xdebug.connect("watch", function(context) audit(context) context.step() end, "cf
 
 The debugger is per-thread. The setup script runs once, on the main thread, and
 the registrations it creates live in that thread's session; a coroutine the
-guest spawns starts clean. Two coroutines are two separate executions, and a
+guest spawns starts clean. Two exceptions: a [timer](#timers) counts and fires
+on every thread, and the [symbolic engine](#symbolic-execution-the-symbolic-table) runs on every thread
+— each with an engine of its own, all writing one output. Two coroutines are two separate executions, and a
 registration follows the thread it was created on. (Extending a registration to
 cover coroutines the guest spawns is a planned refinement.)
 
@@ -607,6 +703,34 @@ alongside.
 Errors raised inside a debugger callback are not caught -- otherwise a mistake
 in the callback would re-enter it.
 
+## Invisibility
+
+An executor script with the full executor surface must not be able to tell that
+a debugger is attached, by any route other than timing.
+`tests/debugger_stealth_runtime.cmake` runs an attacker
+(`tests/fixtures/debugger_stealth_attacker.luau`) with no debugger, with an
+empty setup, and with a setup that registers every callback kind and installs
+concealed hooks, and requires every observation to be identical. What makes
+that hold:
+
+| Route | How it is closed |
+|---|---|
+| `getgc()` | Every object the debugger allocates -- setup prototypes, callback contexts, the `xdebug` table, hook machinery -- is in its own Luau memory category (`kDebuggerMemoryCategory`), and `getgc` skips that category. A closure a hook body builds at guest time is skipped by its prototype's category. |
+| `debug.getregistry()` | Returns one stable table holding every registry entry that is not the debugger's. Guest writes to it are carried into the real registry; the debugger's entries can be neither overwritten nor removed through it. |
+| Registry slot numbers | The debugger keeps its refs in a private table (`debuggerRef`), not the registry's ref slots, so the guest's refs land on the same indices as in a run without it. |
+| `collectgarbage("count")`, `gcinfo()` | Report the heap without the debugger's category. A callback that deepens the guest thread's call chain gives the grown stack back on leaving the stop, since Luau charges stack growth to the thread's -- the guest's -- category. |
+| GC pacing | Debugger allocations do not advance the guest's collector: steps are held off while debugger code runs and the threshold moves forward by exactly what it allocated. |
+| Hooked Lua functions | `debug.info`, `debug.getinfo`, `getfenv`, `setfenv` and `getconstants`/`getupvalues`/`getprotos` all answer for the original, and a frame running the hidden original shows as the hooked function. The trampoline's dispatcher lives in a private environment: there is no `__hook_dispatch` global. |
+| Hook stacking | A guest hooking a function the debugger hooked gets an `original` that runs the debugger's hook; restoring its own hook puts the debugger's back. |
+| Wrapper depth | The stealth `getfenv`/`setfenv`/`debug.info` invoke the stock C function in their own frame, never through a nested call, so they hit the engine's call-depth limit exactly where stock does. A Luraph build probes that limit. |
+| `buffer.*` | Watching buffers swaps the stock closure's C entry point in place: same object, no upvalues. |
+
+**Not closed: GC timing.** The debugger shares the guest's heap, and marking its
+live objects costs the collector work, so how soon a collection *finishes* --
+how many dead objects `getgc` or a weak table still sees at a given moment --
+differs with a debugger attached. Equalising it would mean changing Luau's GC
+pacing itself. It is timing, like wall-clock time, and is out of scope.
+
 ## Costs and limits
 
 - **Most registrations make the VM single-step.** `watch` (table, variable,
@@ -614,7 +738,8 @@ in the callback would re-enter it.
   decode every instruction on the thread. Instance and buffer watches, and
   `monitor error`, do not -- they are reported from their own interception
   points and cost nothing until they fire. A setup that registers only those
-  never turns stepping on at all.
+  never turns stepping on at all. A [timer](#timers) makes **every** thread
+  step, since it is checked from the step hook.
 - **`--debugger` steps the whole program**, including the parts you are not
   watching. That is the price of covering the first frame.
 - **`--debugger` does NOT compile the guest differently.** It used to be
@@ -633,15 +758,20 @@ in the callback would re-enter it.
   and still force real calls, use `--disable-builtins` or `--mutable-globals`.
   Timings below were taken before this was understood.
 
-Measured on a three-million-iteration arithmetic loop, so this is close to the
-worst case — a tight loop is almost all instruction dispatch and almost no real
-work:
+Measured on 2026-10-10 on a three-million-iteration loop (about thirty million
+instructions), so this is close to the worst case — a tight loop is almost all
+instruction dispatch and almost no real work:
 
 | Mode | Time | Relative |
 |---|---|---|
-| No `--debugger` | 0.025s | 1.0x |
-| `--debugger`, no watches armed | 0.110s | 4.4x |
-| `--debugger`, one execution breakpoint | 0.185s | 7.4x |
+| No `--debugger` | 0.09s | 1.0x |
+| `--debugger`, nothing registered | 0.80s | 9x |
+| `--debugger`, `symbolic.accelerate(LX, true)`, history cut at the horizon (`spill = false`) | 11.2s | 124x |
+| `--debugger`, `symbolic.accelerate(LX, true)` (history past half its memory budget goes to disk) | 18.8s | 209x |
+
+The symbolic engine records the history of every instruction from the moment it
+is enabled. This loop's accumulator is live for the whole run, so its entire
+history is kept, and most of it is written to disk (1.5 million records here).
 
 Most of the floor is Luau's own hook machinery rather than anything this engine
 does: for every instruction the VM computes the current line and checks the
@@ -669,14 +799,18 @@ in dispatch pays much less than the table above suggests.
 
 Everything the engine exposes, in one table, available to the setup script and
 to the handlers and hooks it creates -- and to nothing else. The table lives in
-the Lua registry rather than in any globals table, so the program being debugged
-cannot reach it in any mode -- see the opening section for why that is not a
-mode you can turn off.
+the Lua registry rather than in any globals table, and is allocated in the
+debugger's memory category, so neither `getgc` nor the registry view an
+executor script gets can reach it in any mode -- see the opening section for
+why that is not a mode you can turn off.
 
 | Member | Purpose |
 |---|---|
 | `connect(kind, callback, ...)` | Register a handler. Returns a registration. |
 | `disconnect(registration)` | Remove one. `true` if it was found. |
+| `end(cb [, thread])` / `onend(cb [, thread])` | Call `cb(ok, err, thread)` once, when the thread ends. |
+| `fend(cb)` | Call `cb(ok, reason)` once, when the whole run is over. |
+| `fexit([reason])` | End the whole run now: every thread stops where it stands, the `fend` handlers run, then the script is unloaded. |
 | `getfenv()` | Full-access, live, writable view of the **guest's** environment. |
 | `hookfunc(target, hook)` | Hook a function, concealed from the guest. |
 | `restorefunc(target)` | Undo a hook. Always returns `nil`. |
@@ -684,203 +818,391 @@ mode you can turn off.
 | `getaddress(value)` | Bare uppercase hex identity (`000001A3FAE56140`, no `0x`) for anything reference-shaped, `nil` for a scalar. **Debugger-only** — the guest never sees it. |
 | `secure_call(lvl, func, ...)` | Call `func` with `lvl` frames hidden from the guest. |
 | `lock()` / `unlock()` / `islocked()` | Cooperative turn-taking between debugging threads. |
+| `useragent([mode])` / `setrequestform([form])` | The shape of `--online` requests. |
 
-### Every `xdebug` function, in full
+And beside it, `symbolic` — the symbolic-execution engine; see
+[Symbolic execution](#symbolic-execution-the-symbolic-table).
 
-The table above is the index; this is the reference. Fourteen functions, all of
+### Every routine in the debugger environment, in full
+
+The table above is the index; this is the reference. For each routine: what it
+is **for**, what it does **inside**, and its part in keeping the debugger
+**undetectable** to the program it watches. Eighteen `xdebug` functions, all of
 them reachable **only from the debugger's own environment**:
 
 ```
-connect  disconnect  getaddress  getfenv  hookfunc  isdbghooked  ishooked
-islocked  lock  restorefunc  secure_call  setrequestform  unlock  useragent
+connect  disconnect  end  fend  fexit  getaddress  getfenv  hookfunc
+isdbghooked  ishooked  islocked  lock  onend  restorefunc  secure_call
+setrequestform  unlock  useragent
 ```
 
-*** THE GUEST NEVER SEES `xdebug`, IN ANY MODE. *** The table lives in the
-registry, which Lua code cannot address, and is placed into the debugger's
-callback environment explicitly. A guest script reads `nil` for `xdebug` and for
+Nine are the debugger's own (`connect`, `disconnect`, `end`, `onend`, `fend`,
+`fexit`, `getfenv`, `useragent`, `setrequestform`, created by
+`Debugger::install`); nine are added by the
+executor environment onto the same table (`hookfunc`, `restorefunc`,
+`ishooked`, `isdbghooked`, `lock`, `unlock`, `islocked`, `secure_call`,
+`getaddress`). Beside `xdebug` the environment has `symbolic`, the
+symbolic-execution engine — [Symbolic execution](#symbolic-execution-the-symbolic-table) documents
+each of its routines the same way.
+
+*** THE GUEST NEVER SEES `xdebug` OR `symbolic`, IN ANY MODE. *** Both tables
+live in the registry, are allocated in the debugger's memory category (out of
+the reach of `debug.getregistry()` and `getgc()` — see
+[Invisibility](#invisibility)), and are placed into the debugger's callback
+environment explicitly. A guest script reads `nil` for `xdebug` and for
 `getfenv(0).xdebug` under `--executor`, under `--executor --debugger`, and under
-`--roblox --debugger` alike — verified in all three.
+`--roblox --debugger` alike.
 
 This is not incidental tidiness. No real Roblox client has a global named
 `xdebug`, so its presence would be a one-index tamper tell, and a sample that
-could see the debugger API could call it and disarm the observer. The debugger
-is invisible to the program it debugs; `xdebug.getfenv()` is how the debugger
-reaches the guest, and there is no route in the other direction.
+could see the debugger API could call it and disarm the observer.
 
 #### `xdebug.connect(kind, callback, ...)` → registration
 
-Registers a handler and returns an opaque registration object whose metatable is
-locked (`__metatable` is `"The metatable is locked"`). The `kind` decides what
-the remaining arguments mean:
+**Purpose.** Register a handler. The `kind` decides what the remaining
+arguments mean:
 
 | kind | extra arguments | fires on |
 |---|---|---|
-| `"watch"` | a name, then `"read"`, `"write"` or `"access"`, optionally a function or level | a read/write of that variable, table, global or buffer |
+| `"watch"` | a name, then `"read"`, `"write"` or `"access"`, optionally a function or level | a read/write of that variable, table, global, buffer or Instance |
 | `"execution"` | `"instruction"` or `"line"` | every instruction, or every line change |
-| `"operation"` | one or more operation names | the named VM operations |
-| `"monitor"` | `"calls"`, `"globals"` or `"error"` | see below |
+| `"operation"` | an operation name (see [Operation names](#operation-names)), optionally a function or level, then parameters forwarded to the callback | the named VM operation |
+| `"monitor"` | `"calls"` (+ functions), `"globals"` (+ mode, names) or `"error"` | see [connect and disconnect](#connect-and-disconnect) |
+| `"timer"` | `"clock"` or `"count"`, then the milliseconds or the instruction count | every period, on the instruction running then, after all its other events — see [Timers](#timers) |
 
-There are **four** kinds. `"watch"` was missing from this table for a long time
-even though it is the one most setup scripts reach for first, and it appears in
-the index near the top of this file and in the examples further down -- so the
-reference table was the only place that disagreed.
+**Internals.** Registrations belong to the *thread* that registered them (its
+debugger session) — except timers, which count and fire on every thread. The callback is held in the debugger's private reference
+table; a watch on a name that does not exist yet is retried when the line
+changes; every kind except buffer/Instance watches and `monitor error` makes the
+VM single-step, and the debugger's step hook decodes each instruction against
+the thread's registrations. When one matches, the handler runs on the same
+thread, with a freshly built [context](#the-context), before the instruction
+executes. Returns an opaque userdata handle whose metatable is locked
+(`__metatable` is `"The metatable is locked"`).
 
-Argument errors are specific rather than generic, which is worth knowing when
-you are debugging your own setup script:
+Argument errors are specific: `xdebug.connect: unknown kind '<k>'`,
+`xdebug.connect execution: expected 'instruction' or 'line'`,
+`xdebug.connect operation: unknown operation '<name>'; expected one of: ...`,
+`xdebug.connect monitor: expected 'calls', 'globals' or 'error'`,
+`xdebug.connect monitor calls: argument N is not a function`,
+`xdebug.connect monitor calls: debugger-environment functions are disallowed`,
+`xdebug.connect monitor globals: mode must be 'invalid', 'baseglobals' or 'nested'`,
+`xdebug.connect timer: expected 'clock' or 'count'`,
+`xdebug.connect timer: the milliseconds must be greater than 0` (or `the instruction count`).
 
-- `xdebug.connect: unknown kind '<k>'`
-- `xdebug.connect execution: expected 'instruction' or 'line'`
-- `xdebug.connect operation: unknown operation '<name>'; expected one of: ...`
-- `xdebug.connect monitor: expected 'calls', 'globals' or 'error'`
-- `xdebug.connect monitor calls: argument N is not a function`
-- `xdebug.connect monitor calls: debugger-environment functions are disallowed`
-- `xdebug.connect monitor globals: mode must be 'invalid', 'baseglobals' or 'nested'`
-
-That last pair matters: you cannot ask the call monitor to watch a function that
-belongs to the debugger's own environment, because doing so would make the
-debugger observe itself.
+**Undetectability.** Nothing is installed in the guest: calls and global reads
+are decoded from the instruction stream, not by hooking; the handle, the
+callback's closure and every context are in the debugger's memory category; the
+references live in the private table, so the registry's integer slots the guest
+uses are the ones it would get without a debugger. Single-stepping is a VM
+dispatch mode the guest has no API to read.
 
 #### `xdebug.disconnect(registration)` → boolean
 
-Drops a registration and frees its callback. Returns `true` when the
-registration was found, `false` when it was already gone. Safe to call twice.
+**Purpose.** Drop a registration.
+
+**Internals.** Finds the registration by id in the thread's session, releases
+its callback and parameter references; `true` when found, `false` when already
+gone. Safe to call twice, and from inside the registration's own handler.
+
+**Undetectability.** —
 
 #### `xdebug.getfenv()` → table
 
-A live, writable, full-access view of the **guest's** environment — not the
-debugger's. Writes through it are visible to the guest immediately. Iterating it
-(`for key, value in xdebug.getfenv()`) lists the whole environment.
+**Purpose.** A live, writable, full-access view of the **guest's** environment —
+not the debugger's. `for key, value in xdebug.getfenv()` lists every name the
+guest can reach (Roblox globals, the executor surface, the libraries, `_G`);
+`env.name = v` defines or replaces, `env.name = nil` removes.
 
-This is how a debugger reaches guest globals without going through the guest's
-own metatables, which may be hooked or locked against it.
+**Internals.** A proxy table with no keys of its own over the guest thread's
+environment chain: `__index` resolves through the environment exactly as the
+guest's own lookup does; `__newindex` writes, with `rawset`, into whichever table
+in the chain already owns the name — temporarily unfreezing a readonly library
+table — or onto the thread's own environment when nobody does; `__iter` walks a
+flattened snapshot of the chain (Luau's `pairs` consults neither `__iter` nor
+`__pairs`, so iterate with `for k, v in env`). Handing it out retires the
+environment's import cache (`safeenv`), so a removal is seen by call sites
+compiled before it.
+
+**Undetectability.** The proxy is a debugger object. Writes made through it are
+the debugger acting on the guest, and are as visible as any change the guest
+could make to its own environment — that is their purpose.
 
 #### `xdebug.hookfunc(target, hook)` → function
 
-`hookfunction`, but **concealed**. Every debug query that asks about the
-function answers for the *original*: `getproto`, `getconstant`, `getupvalue`,
-`getlocal` and their plural forms. A guest that hooks-checks its own functions
-sees nothing.
+**Purpose.** Hook a function — C or Lua, the guest's or a library's — so that
+every call to it runs `hook`, **without the guest being able to tell**. Returns a
+function that runs the original. This is how the debugger should intercept
+anything: `xdebug.hookfunc(getrawmetatable(game).__newindex, newcclosure(...))`
+sees every property write.
 
-Contrast the guest-visible `hookfunction`, documented in
-[EXECUTOR_API.md](EXECUTOR_API.md#closures-and-hooking) — same mechanism,
-no concealment.
+**Hooking a function while it runs.** The routine worth hooking is often the
+one running right now — the caller a hook on `bit32.bxor` reaches with
+`debug.info(2, "f")`. That is safe: every live frame of the target (on any
+thread, suspended in a coroutine included) carries on in the original body with
+the same upvalues and globals, and only calls made from then on reach the hook.
+
+```lua
+-- from a library call, reach the VM routine that made it, and hook it
+local bxor
+bxor = hookfunction(xdebug.getfenv().bit32.bxor, function(...)
+    local caller = debug.info(2, "f")   -- 1 is this hook, 2 the function that called bxor
+    if caller and not hooked[caller] then
+        hooked[caller] = true
+        local original
+        original = xdebug.hookfunc(caller, function(...)
+            -- the next call into the routine: arguments, then the real body
+            return original(...)
+        end)
+    end
+    return bxor(...)
+end)
+```
+
+Inside a hook body, `debug.info(level)` counts as an executor's hook does:
+level 1 is the hook itself and level 2 the function that called the hooked
+one; only the hook plumbing in between (the dispatcher, the C trampoline) is
+skipped. The guest's own `debug.info` — including from the original body a hook
+calls — never sees the hook at all.
+
+**Internals.** The same mechanism as the guest's `hookfunction`, with the
+concealment flag set. The target closure is mutated **in place**, so every
+reference to it is hooked: a C target's entry point is swapped for a trampoline
+that dispatches to the hook; a Lua target is pointed at a shared trampoline
+prototype, with an environment of its own that holds the dispatcher and falls
+through to the globals it had. Its live frames are pointed at the reference
+that runs the original, and each Lua frame reads its prototype from its
+CallInfo (Luau's `LuauCIProto`, which the host turns on), so a frame that still
+has the target cached — paused in the very C call whose hook installed this —
+runs on unchanged. The original is
+preserved in the private reference table and in a weak original→target map the
+stealth `debug` routines consult. Hook machinery is allocated in the debugger's
+memory category. A guest `hookfunction` on a function the debugger hooked
+stacks on top: its "original" runs the debugger's hook, and its
+`restorefunction` puts the debugger's hook back.
+
+**Undetectability.** This is the routine's reason to exist. To the guest:
+`debug.info`/`debug.getinfo` on the target answer for the original; `getfenv`/
+`setfenv` on it answer for (and change) the original's environment;
+`debug.getconstants`/`getupvalues`/`getprotos` read the original; a frame
+running the hook is skipped by `debug.info(level)`, `debug.traceback` and
+`getfenv(level)`, and the frame running the hidden original reports as the
+target; the stealth wrappers call the stock functions in their own frame, so
+they fail at the same call depth as stock. `restorefunction` from the guest does
+nothing to a debugger hook, and returns `nil` either way. Measured by
+`tests/debugger_stealth_runtime.cmake`.
+
+**Forwarding.** A hook body that calls the original it was handed passes the
+guest's call on, so the original answers it as the guest's own call: a
+concealed hook on `getfenv`, `setfenv`, `debug.info`, `debug.getinfo`,
+`debug.traceback`, `error` or `assert` that does `return orig(...)` gives the
+guest exactly the answers it gets unhooked (level 1 is the function that called
+the hooked one, and an error's position is the guest's line, not the hook
+body's). Anything else the hook body calls, `debug.info(2, "f")` included, still
+counts levels from the hook body. Not covered: an argument error raised by any
+other C function through a forwarding hook (`string.rep` given a table) still
+carries the hook body's position. Measured by `tests/hook_forward_runtime.cmake`.
 
 #### `xdebug.restorefunc(target)` → nil
 
-Undoes a hook. **Always returns nil**, so the return value tells a caller
-nothing about whether a hook was present. Ask `ishooked` instead — the silence
-is deliberate.
+**Purpose.** Undo a hook (`restorefunction`, from the debugger).
 
-#### `xdebug.ishooked(f)` → boolean
+**Internals.** Restores the target's original entry point or prototype and
+environment, and unwinds any hook stacked above it. **Always returns nil**, so a
+return value says nothing about whether a hook was there — ask `ishooked`.
 
-Whether `f` currently carries a hook.
+**Undetectability.** Leaves no trace of the hook.
 
-#### `xdebug.isdbghooked(f)` → boolean
+#### `xdebug.ishooked(f)` → boolean / `xdebug.isdbghooked(f)` → boolean
 
-Whether `f` was hooked **from debugger level** specifically, i.e. via
-`xdebug.hookfunc` rather than the guest's `hookfunction`. This is the pair that
-lets a debugger distinguish its own instrumentation from the guest's.
+**Purpose.** Whether `f` carries a hook at all; whether it was installed from
+debugger level (`xdebug.hookfunc` / a hook made in a handler) rather than by the
+guest. Together they let the debugger tell its instrumentation from the guest's
+— e.g. find the anti-tamper hooks a sample installs.
 
-#### `xdebug.secure_call(lvl, func, ...)` → results of `func`
+**Internals.** Looks up the hook record for `f` (by the closure's identity).
 
-Calls `func` with the `lvl` frames directly below this one **hidden** from the
-guest's own `debug.info` and `traceback` for the duration of the call, then
-revealed again on return.
+**Undetectability.** Debugger-only; the guest has no equivalent and cannot ask.
 
-- Frame 1 is the function that called `secure_call`.
-- `lvl = 2` also hides its caller.
-- `secure_call`'s own `[C]` frame is machinery, so it is invisible too.
+#### `xdebug.secure_call(levels, func, ...)` → results of `func`
 
-The frames are never removed — they are skipped by the stealth walkers. That is
-the same spoof `hookfunction` uses, so it **composes with hooks and cannot
-corrupt the VM**.
+**Purpose.** Call `func` with the `levels` call frames below the call hidden
+from the guest's stack walks — so a function the debugger calls cannot see who
+called it. Frame 1 is the function that called `secure_call`; `levels = 2` also
+hides its caller; `secure_call`'s own frame is always hidden.
 
-It belongs to the debugger API rather than the guest's: a hook created inside a
-debugger callback inherits the debugger environment, so it can reach
-`secure_call` while running stealthed against the guest. The guest never sees
-the function.
+**Internals.** Records the frame range as hidden for the duration of the call,
+calls `func` with the remaining arguments, and clears the range when it returns
+or raises (errors propagate with the frames already revealed). The frames stay
+physically on the stack — it is a spoof read by the stealth walkers, not a stack
+edit — so it cannot corrupt the VM and composes with hooks.
+
+**Undetectability.** That is its purpose. One-sided: a debugger handler still
+sees every frame.
 
 #### `xdebug.getaddress(value)` → string?
 
-A **bare uppercase hex string with no `0x` prefix** — `000001A3FAE56140` — for
-anything reference-shaped, and `nil` for a value with no identity.
-
-Verified by running it:
-
-```lua
-xdebug.getaddress({})      --> 000001A3FAE56140
-xdebug.getaddress(print)   --> 000001A3FAB90D30
-xdebug.getaddress("str")   --> 000001A3FAB9AEB0   -- strings ARE reference-shaped
-xdebug.getaddress(42)      --> nil
-```
-
-Note the third line. Luau interns strings as collectable objects, so a string
-has an address here; only numbers, booleans and nil come back `nil`. If you are
-filtering on "is this a reference", strings will surprise you.
-
-The point is **identity across time**: two tables sampled at different moments
-cannot otherwise be told apart without comparing contents, which is guesswork.
-The format matches the addresses the capture artefacts write — `samples.jsonl`,
-`frames-N.json`, `heap.jsonl` — so a value seen from Lua joins directly against
+**Purpose.** Identity: a bare uppercase hex address (`000001A3FAE56140`, no
+`0x`) for anything reference-shaped — tables, functions, userdata, threads,
+buffers and **strings** (interned objects) — and `nil` for numbers, booleans and
+`nil`. The format matches the addresses in capture artefacts (`samples.jsonl`,
+`frames-N.json`, `heap.jsonl`) and in `symbolic` output, so values join across
 them.
 
-**Debugger-only, and deliberately so.** This used to be three guest-visible
-entry points — `debug.addressof`, `debug.getaddress` and a bare global
-`getaddress` — none of which Roblox has, so each was a surface a script could
-fingerprint the emulator by. See
-[SAMPLING.md](SAMPLING.md) for the artefacts it joins against.
+**Internals.** `lua_topointer`, formatted with `%p`.
+
+**Undetectability.** Debugger-only by design. It used to be three guest-visible
+entry points (`debug.addressof`, `debug.getaddress`, a global `getaddress`) —
+none of which Roblox has, so each was a fingerprint.
 
 #### `xdebug.lock()` / `xdebug.unlock()` / `xdebug.islocked()`
 
-Cooperative turn-taking between debugging threads. Debugger sessions are per
-thread and every thread here is a coroutine on one OS thread, so this **orders
-turns between them rather than guarding memory** from concurrent access. There
-is no data race to prevent; there is an interleaving to control.
+**Purpose.** Turn-taking between debugging threads: a handler on one coroutine
+can make handlers on others wait (`while xdebug.islocked() do task.wait() end`).
 
-`lock()` and `unlock()` both return `true`.
+**Internals.** One owner slot. `lock()` makes the calling thread the owner
+(re-locking is not an error; there is no recursion count) and returns `true`;
+`unlock()` clears it if the caller owns it (`true`), else returns `false`;
+`islocked()` is true only when **another** thread owns it — the holder never
+sees its own lock. Every thread is a coroutine on one OS thread, so this orders
+turns rather than guarding memory.
 
-**`islocked()` does not report your own lock.** Measured on a single thread:
+**Undetectability.** —
+
+#### `xdebug.useragent([mode])` → header, mode
+
+**Purpose.** Which product token `--online` requests carry: `"player"` (the
+default, `Roblox/WinInet RobloxApp/...`) or `"studio"`
+(`RobloxStudio/WinInet ...`). With no argument, reports.
+
+**Internals.** Read when a request is sent, so a change applies to the next
+request. Raises `xdebug.useragent expects "studio" or "player", got "<x>"`. Does
+not touch `RunService:IsStudio()` (always `false`).
+
+**Undetectability.** Lets the request a guest makes look like the client you are
+emulating — a loader that fingerprints its own request sees the expected form.
+
+#### `xdebug.setrequestform([form])` → form
+
+**Purpose.** The overall shape of every `--online` request: `"roblox"` (the
+client's headers) or `"executor"` (an executor's: a different set and order,
+`Host` in the middle, several deliberately empty values, `Connection: close`,
+stable `Exploit-Guid`/`Fingerprint`). The default follows the mode. With no
+argument, reports.
+
+**Internals.** Raises `xdebug.setrequestform expects "roblox" or "executor", got "<x>"`.
+
+**Undetectability.** As `useragent`.
+
+#### `xdebug.end(cb [, thread])` / `xdebug.onend(cb [, thread])` → nothing
+
+**Purpose.** Be told when a thread ends. `cb(ok, err, thread)` runs once: `ok`
+is `true` when the thread returned, and `false` with `err` when it raised, or
+when the run ended with it still suspended (`err` is then `"the run ended
+before the thread finished"`). Without `thread` it is the thread that calls —
+for the setup script, the guest's main thread. `end` is a keyword, so
+`xdebug.end(...)` does not parse; write `xdebug["end"](...)` or use the alias
+`onend`.
 
 ```lua
-xdebug.islocked()   --> false
-xdebug.lock()       --> true
-xdebug.islocked()   --> false     -- still false, from the thread holding it
-xdebug.unlock()     --> true
+-- every coroutine the guest makes, as it dies
+local create
+create = xdebug.hookfunc(xdebug.getfenv().coroutine.create, function(f)
+    local co = create(f)
+    xdebug.onend(function(ok, err) print("coroutine ended", ok, err) end, co)
+    return co
+end)
 ```
 
-It answers "is another thread holding this", which is the question that is
-useful when you are deciding whether to yield. Do not use it to check whether
-you already hold the lock — it will always say no.
+**Internals.** The host reports the main thread and every scheduler-resumed
+thread as it finishes; a coroutine resumed by the guest is polled from the
+interrupt and step hooks (`lua_costatus` finished or errored). What is still
+registered when the run is over is called with `ok = false`, before `fend`.
+The callback runs on the debugger's own thread with the debugger's identity.
 
-#### `xdebug.useragent([mode])` → string
+**Undetectability.** Registration and polling touch nothing the guest can read.
 
-Reads, or with `"studio"` / `"player"` sets, the product token the emulator
-sends on outgoing HTTP.
+#### `xdebug.fend(cb)` → nothing
 
-**It returns the full user-agent string, not the mode name** — this differs from
-`setrequestform`, which returns the mode:
+**Purpose.** The last look at the run: `cb(ok, reason)` runs once, after the
+scheduler has run everything it had (deferred and delayed work included), or —
+under `fexit` — at once, with every thread parked where it stood. `ok` is
+`false` with the error or the `fexit` reason when the run did not end cleanly.
+This is where to write the output:
 
 ```lua
-xdebug.useragent()
---> Roblox/WinInet RobloxApp/0.735.0.7351131 (GlobalDist; RobloxDirectDownload)
-xdebug.setrequestform()
---> executor
+xdebug.fend(function(ok, reason)
+    writefile("devirtualized.lua", symbolic.decompile(1))
+end)
 ```
 
-Raises `xdebug.useragent expects "studio" or "player", got "<x>"` on anything
-else.
+**Internals.** Every registered callback runs, in registration order; a second
+end (an `fexit` from inside a `fend` callback) does not run them again.
 
-#### `xdebug.setrequestform([form])` → string
+#### `xdebug.fexit([reason])` → nothing
 
-Reads, or with `"roblox"` / `"executor"` sets, the overall shape of every
-outgoing request. Returns the form in effect.
+**Purpose.** End the whole run from anywhere in the debugger environment — a
+hook, a `fend`-less timer, a handler with no context at hand. As
+`context.fexit`: every thread is interrupted and suspended, the `fend`
+callbacks run with `ok = false, reason`, and then the script is unloaded and
+the host reports `reason` and exits non-zero.
 
-Raises `xdebug.setrequestform expects "roblox" or "executor", got "<x>"`.
+#### The context's methods
 
-Both of these change what a guest sees when it fingerprints the request it just
-made. See [EXECUTOR_API.md](EXECUTOR_API.md#http) for how `request` behaves
-without `--online` — note that it does **not** fail, it returns a synthetic
-success carrying `"offline":true`.
+Every handler receives `context`; these decide what the stopped thread does
+next. They do not return early from the handler — the decision is applied once
+**every** handler registered for the instruction has run.
+
+| method | purpose | internals |
+|---|---|---|
+| `context.resume([t])` | continue | `t` becomes the next stop's `context.report`; clears the one-shot step unless another handler for this stop asked to step |
+| `context.step([t])` | continue, and re-invoke **this** handler at the next line | sets the session's one-shot step and remembers this handler's callback |
+| `context.skip()` | do not perform the call stopped on | after the handlers, the callee register is replaced by a no-op C function (a step hook cannot move the program counter); raises on a non-call stop |
+| `context.exit([s])` | unwind the stopped thread | after the handlers, prints `s` and raises it on the thread |
+| `context.fexit([s])` | end the whole run | sets the debugger's hard-exit flag; every thread is unwound by the interrupt and step hooks, and the host reports `s` |
+| `context.getlocals([level \| fn])` | locals of the stopped frame (level 0), its callers, or the innermost frame running `fn` | records `{ name, index, level, depth, __value, live }`; for a function with no live frame, its declared names (`live = false`, with `register`) |
+| `context.setlocal(level \| fn, index, value)` | write a local of a live frame | `lua_setlocal`; returns whether a local was written |
+
+**Undetectability.** A handler runs on the guest's own thread. Everything it
+allocates is in the debugger's memory category and paced off the guest's
+collector; a handler that deepens the thread's call stack gives the grown stack
+back on leaving the stop; the stop itself is not observable except as time.
+
+#### The context's fields
+
+Built afresh for each stop (in the debugger's memory category):
+
+| field | what |
+|---|---|
+| `event`, `kind`, `id`, `name`, `hits` | the reason string, the registration's kind and id, its name, how often it fired |
+| `report` | what the previous stop's `resume(t)`/`step(t)` passed |
+| `line`, `source`, `func`, `what` | where the stop is (true lines, seeing through `--spoof-lines`) |
+| `depth`, `level`, `stacklevel` | the stopped frame's absolute depth; 0; the level raw `debug.info` needs for it from inside the handler |
+| `fn` | the stopped function |
+| `thread` | the stopped thread |
+| `frames` | `{ level, source, line, name, what }` per frame, outward from the stopped one |
+| `locals`, `upvalues`, `registers` | records of the stopped frame (`registers[N + 1]` is register `N`); assigning a record's `value` writes the local/upvalue/register |
+| `constants` | the prototype's constants (1-based) |
+| `instruction`, `a`, `b`, `c`, `aux` | the raw instruction word, its operand bytes, its AUX word (two-word instructions only; a double, so bit 31 stays positive) |
+| `env` | the stopped closure's environment, as the same full-access proxy `xdebug.getfenv()` returns |
+| `globals`, `registry`, `traceback` | the thread's globals table, the **real** registry, a traceback string |
+| `key`, `value`, `old`, `target` | watch stops: the member, the value written (writable: assigning it rewrites the pending store), the previous value, the table |
+| `callee`, `calleename`, `calleepath`, `args`, `namecall`, `builtin`, `dispatchedby` | call stops: the function, its name (`new`) and path (`Instance.new`), the arguments (`args.n`; editable, written back before the call), whether written `obj:m()`, whether an inline builtin, which `pcall`/`xpcall` dispatched it |
+| `error`, `protected`, `ok`, `cause`, `parameters`, `operation`, `pc`, `opcode` | error stops: see [Errors](#errors-connectmonitor-cb-error) |
+| `jcc` | `"jcc"`/`"symjcc"` operation stops: `{ pc, target, fallthrough, taken, symbolic }` |
+| `mode`, `amount`, `elapsed`, `instructions` | timer stops: `"clock"`/`"count"`, the period, milliseconds and guest instructions since the timer last fired — see [Timers](#timers) |
+| `getlocals`, `setlocal`, `resume`, `step`, `skip`, `exit`, `fexit` | the methods above |
+
+#### The executor surface, as the debugger sees it
+
+The debugger's environment is a **deep copy** of the guest's (every function
+cloned, every library table copied), so a hook the guest installs never runs
+inside the debugger, and a hook the debugger installs on its own copy cannot be
+seen through the guest's. What differs from what the guest gets is listed in
+[EXECUTOR_ENVIRONMENT.md](EXECUTOR_ENVIRONMENT.md#what-differs-inside-the-debugger):
+`debug.*` behave as stock Luau (the hook frames and the real hooked prototype are
+visible to you), the file routines use real files under `./workspace`, and
+`debug.setproto` needs no `--unsafe`.
 
 ## The `debug` library additions
 
@@ -894,7 +1216,7 @@ These work anywhere in the program, not only inside a callback.
 | `debug.setlocal(level or function, index, value)` | Write a named local. Returns the name written, or `nil` when there is no such local. |
 | `debug.gethook()` | `hook, mask, count`. |
 | `debug.sethook(hook, mask, count)` | Install a hook. No arguments clears it. |
-| `debug.getregistry()` | The Luau registry table. |
+| `debug.getregistry()` | The Luau registry, as a stable view without the debugger's entries; writes the guest makes to it reach the real registry. |
 | `debug.setproto(func, index, replacement)` | Replace a child prototype. **`--unsafe` only.** |
 
 The rest of the twenty, so this list is complete rather than partial:
@@ -918,6 +1240,12 @@ Lua 5.1 one that `getlocal` follows.
 
 Fidelity tags for all of these, and for the other 104 executor globals, are in
 [EXECUTOR_API.md](EXECUTOR_API.md#the-debug-library-additions).
+
+With `symbolic.accelerate(LX, true)`, the symbolic engine models the guest's calls
+to `getlocal`/`getstack`/`getupvalue` (and the plural forms) as reads of the slot
+they name and `setlocal`/`setstack`/`setupvalue` as writes, so a VM cannot move a
+value past the engine through them — see
+[The `debug` library is not a way around it](#the-debug-library-is-not-a-way-around-it).
 
 ### `getlocal` and `getlocals`
 
@@ -1089,3 +1417,1645 @@ is the caller's responsibility.
 
 Inside a debugger callback it is always available, since the callback runs at
 maximum privilege regardless of `--unsafe`.
+
+## Symbolic execution: the `symbolic` table
+
+`symbolic` is the debugger's devirtualization engine. It runs **natively, inside
+the debugger's step hook, on every instruction** of the guest while it is on, and
+turns an obfuscator's virtual machine back into the program it is running: every
+value the VM reads out of its own register file (its *vregs*) is followed,
+transparently, through each Luau instruction that touches it, until it is
+written back into the register file or reaches the outside world — and at that
+moment the whole chain of instructions that produced it is emitted, in execution
+order, as devirtualized output. Every register, table and buffer write is also
+recorded with the instruction that made it, so what an event emits reaches back
+past the virtual values too, to where each value it used began.
+
+```lua
+-- debug_env.luau  (custom-luau --debugger debug_env.luau --executor sample.lua)
+local VM = { sizecode = 3099, params = 0, vararg = true, nups = 11 }
+symbolic.vcontext(1,
+    { "container", register = 10, proto = VM, name = "Stk" },   -- the register file each activation holds
+    { "container", upvalue = 6, proto = VM, name = "Env" },     -- the globals table the VM indexes
+    { "global", "game" }                                        -- a real global, however it is reached
+)
+symbolic.vpc(1, { "register", 4, proto = VM }, { "upvalue", 1, proto = VM })
+symbolic.options(1, { autojcc = 3000 })                            -- explore untaken branches
+symbolic.accelerate(1, true)
+
+xdebug.connect("timer", function(context)                        -- never run forever
+    context.fexit("symbolic: time limit")
+end, "clock", 60000)
+
+xdebug.fend(function(ok, reason)                                 -- the run has ended
+    writefile("devirtualized.lua", symbolic.decompile(1))         -- the virtual program, as Luau
+end)
+```
+
+`symbolic` exists only in the debugger's environment, beside `xdebug`, and is
+invisible to the guest in every mode — see
+[The engine's invisibility](#the-engines-invisibility).
+
+Every routine but `levels`, `profile`, `profiled` and `rh_poison` names a **VM
+level** first, `LX`: 1 is the outermost VM, 2 a VM that VM runs, and so on —
+see [VM levels](#vm-levels-nested-vms). Each level is its own engine; a
+setup with one VM only ever says `1`.
+
+- [The model](#the-model)
+- [VM levels: nested VMs](#vm-levels-nested-vms)
+- [Why it is native](#why-it-is-native)
+- [Workflow: find the VM, bind it, run it, end it](#workflow-find-the-vm-bind-it-run-it-end-it)
+- [Every `symbolic` routine](#every-symbolic-routine)
+- [Locations](#locations)
+- [What becomes symbolic](#what-becomes-symbolic)
+- [Branch exploration](#branch-exploration-symbolicjcc)
+- [Callback inspection](#callback-inspection-symboliccallbacks)
+- [Output](#output)
+- [Decompiled output](#decompiled-output-symbolicdecompile)
+- [Events: `jcc`, `symjcc` and `timer`](#events-jcc-symjcc-and-timer)
+- [Performance](#performance)
+- [Pitfalls](#pitfalls)
+- [The engine's invisibility](#the-engines-invisibility)
+- [Worked example: IronBrew 2](#worked-example-ironbrew-2)
+- [The tests that pin it](#the-tests-that-pin-it)
+
+### The model
+
+**Virtual context (vcontext).** The objects a VM keeps the virtual program's
+state in: its register file (a table, a buffer, or Luau registers), its globals
+table, its upvalue table. You tell the engine where they are; it cannot guess.
+`symbolic.profile` is how you find them.
+
+**vreg.** One slot of the virtual context: `Stk[3]`, `Env.print`, a buffer range,
+an upvalue, a register.
+
+**Transparent symbolization (T-sym).** Every *read* of a vreg creates a node — the
+origin of a T-sym. Every instruction that computes from a T-sym creates a node
+whose operands are the nodes that fed it, and its destination register, table
+slot or upvalue is shadowed with that node. T-sym spreads through ordinary Luau
+registers, through tables the VM uses as scratch (call-result packs, argument
+packs), through upvalues, through calls into Lua functions and their returns, and
+through the `debug` library's reads. The *source* always wins: a register that
+receives a new T-sym takes the new origin. **Nothing transparent is output** —
+its place in the execution order is fixed by its sequence number, so a concrete
+event fifty thousand instructions later still emits it, in order.
+
+**Concrete symbolization (C-sym): the events.** These, and only these, put
+instructions into the output:
+
+| event | why |
+|---|---|
+| a write to the virtual context (vwrite) | the virtual program's own store |
+| a call that reaches a **C closure** with at least one T-sym register (the callee or any argument) | the virtual program touching the world |
+| a conditional jump whose condition is a T-sym | a branch of the virtual program |
+| a return carrying a T-sym (with `symbolic.vpc` declared, only the interpreter's: a helper's return is plumbing) | the virtual function returning |
+| a store into a userdata whose `__newindex` is a C function, with a T-sym register | a native call, under the call rule |
+| `debug.setlocal`/`setstack`/`setupvalue` into a register or upvalue that holds a T-sym or is a vreg | a write the program made without an instruction — see [The `debug` library](#the-debug-library-is-not-a-way-around-it) |
+| `symbolic.symbolize(LX, 1 or 3)` from a handler | you said so |
+
+When one fires, the engine walks the event's operands back — through the T-sym
+nodes to the vreg reads that started them, and through the **history** of every
+concrete operand to where that value began — marks every entry on the way
+concrete, and emits each one once. An entry already concrete stops the walk — it
+was output before, and is not output twice. T-sym decides *what* is an event;
+history decides how far back an event reaches.
+
+**History: every write, not only T-sym.** History is not optional: it is the
+extraction. It runs from the moment the engine is enabled and is cleared when
+the engine is disabled, so enabling it from the hook that captures the vregs
+leaves out whatever ran on the way into the VM. Each register write is an entry
+of that register's history, indexed per activation (`R3[0]`, `R3[1]`, ...): the
+operation, the instruction that did it with its level, activation, function and
+scope, and — for each input — the exact state it read (`R5[2]`). A call is
+`call(callee, R1[4], R2[6])`; a Lua callee's returns carry the callee's history
+back out, and a parameter is index 0 of its register with the history of the
+argument bound to it.
+
+**Every table index and every buffer bit has a history too.**
+
+- **A table slot** is its own line, indexed per slot like a register:
+  `T3[13]: load(R4[1])[0]->load(5)[1]`. The key names the slot; it is not an
+  input. A read links to the write its value came from: `load(T3[13][1])`.
+  Every new entry gets a history, including those the table library writes.
+  `table.insert`, `table.remove` and `table.move` write each slot they shift or
+  copy into, as `load(T3[11][2])` from the slot the value came from.
+  `table.remove` and `table.clear` write `load(nil)` into each slot they empty.
+  `table.sort` writes every slot it sorted, each from the slot its value came
+  from, once it has returned, comparator or not. Each of these entries is the
+  library call's instruction, so it carries the call's level and scope.
+- **A buffer write** is an entry of the slot at the first *bit* it wrote,
+  `operation(bitwidth, value)`: `buffer.writeu16(b, 2, v)` is
+  `B4[16]: load(16, R13[0])`. `buffer.writebits(b, 96, n, v)` is
+  `B4[96]: load(R11[0], R12[0])`, with the count's and the value's registers.
+  `buffer.fill` is `fill(bitwidth, value)`, and `buffer.copy` is
+  `copy(bitwidth, source, the slots it read)`. The bits a write covered keep
+  pointing at it until a later write covers them. A read links to every write
+  whose bits it covers, at whatever offset it reads:
+  `call(buffer.readu8[B4[16][0]], R8[1], R9[1])` reads byte 3 of that `u16`.
+  `call(buffer.readu32[B4[32][0], B4[40][0]], ...)` reads a `u32` with a `u8`
+  written inside it.
+
+So the walk goes back until there is nothing further: a constant (`load(3)`), a
+global (`load(global print)`, or `load(env#1["x"][2])` for one that tracked code
+assigned), a new table or closure, a call with no inputs, or a value written by
+C or by another coroutine. History too old for memory is
+[stored to disk](#history-memory-reference-counts-and-the-disk) and read back
+when a walk reaches it. `symbolic.history` prints it in this form:
+
+```
+R2: add(R1[1], 1)[0]!
+R1: load(3)[0]!->mul(R1[0], 5)[1]!
+T3[13]: load(R7[3])[0]{1}
+T5[4]: load(R19[0])[0]{1}->load(T5[3][0])[1]{1}->load(nil)[2]{0}
+B4[96]: load(R16[0], R17[0])[0]{1}
+```
+
+`{n}` is the number of later entries that read that state. Whatever holds it as
+its current state (a register or a slot) is not counted.
+
+**C-symbolized history is not used again.** Once the walk has emitted an entry,
+its links are dropped: a later walk that reaches it stops there, and the branch
+behind it is let go. Only what a walk actually went through is eliminated.
+`a = 0; b = a; a = 123; V[4] = a` emits `a`'s second state alone; `a`'s first
+state, which `b` was copied from, stays until something uses `b`.
+
+#### History memory: reference counts and the disk
+
+**Reference counts.** Every entry counts what refers to it: later entries that
+read it, and registers, table and buffer slots and upvalues whose *current*
+state it is. When a write replaces a state nothing else refers to, that state is
+destroyed — and the entries it read lose a reference, and so on back until an
+entry still referenced or still current. In
+`rax: load(0)[0]->xor(rax[0])[1]->load(0)[2]`, the write of `[2]` leaves `[1]`
+with no reference, which destroys it, which leaves `[0]` with none: both go. A
+chain of writes nothing used disappears the moment its last reference does.
+Freeing happens at a safe point (every 4096 entries that reach zero), so an
+instruction in flight — a pending call's arguments, a suspended coroutine's call
+— keeps what it holds. The count is one byte; an entry referenced 255 times
+stays until a backup trace (every million entries) finds it unreachable.
+
+**Memory and the disk.** Reference counts free what nothing uses; they cannot
+bound what everything uses. The full history of a value that lives — a loop
+counter, a decryption state, the VM's own pc — is everything that ever fed it,
+and on a real VM that is the whole run: a Luraph build had 12 million live
+entries after a minute, and climbing. So history has a memory budget, `memory`
+(default 1 GB), shared by the live entries and by history read back from disk:
+
+- **Storing.** When live history passes half the budget (measured at each
+  backup trace), the oldest entries are written to disk, oldest first, until it
+  is back to a quarter, in segment files of `spillsegment` bytes (default 50
+  MB). An entry a register, slot or instruction in flight holds directly stays
+  in memory; a stored entry that read one names it by seq, and it is *pinned* —
+  kept, and counted as referenced — until it goes to disk itself. Entries that
+  read a stored one now hold where it is on disk. Nothing is cut.
+- **Loading.** When a C-sym walk or `symbolic.history` reaches a stored entry,
+  its whole segment is read back — 50 MB at a time, as many as the walk needs —
+  and kept within what the budget leaves, the least recently used segment going
+  first. What the walk emits is exactly what it would emit from memory:
+  `tests/symbolic_spill_runtime.cmake` stores 68,687 of a 90,000-entry history
+  in 297 segments under a 2 MB budget, loads them back 594 times, and requires
+  every emitted entry to match a run that kept everything in memory.
+- **Where.** In `spilldir` (default the system temp directory), under
+  `custom-luau-history-<pid>` (`custom-luau-history-<pid>-L<n>` for
+  [VM level](#vm-levels-nested-vms) `n` past the first: each level keeps its
+  own history), removed when the process exits — also after a `fexit`. A
+  process that is killed leaves it behind.
+
+With `spill = false` the budget is not used and history older than `horizon`
+entries (default 250,000) is cut instead: an entry that old keeps itself, its
+inputs become `#seq` text, and what lies beyond is let go. `horizon = 0` with
+`spill = false` keeps everything in memory, however much that is.
+
+**The engine's state.** What a walk runs over:
+
+- **the entries** — one per instruction that wrote a register or object, while
+  something refers to it: T-sym nodes and history entries alike.
+- **the register states** — per thread, per stack slot: the entry for the
+  current value (its T-sym node, if it has one, and its history), its index, and
+  the value itself, to notice an overwrite the engine did not decode.
+- **the object states** — per table slot and upvalue, the write the current
+  value came from and its index. Per buffer, the runs of bits each write still
+  covers, and per buffer slot its last index.
+
+An instruction's inputs are looked up in the states; its entry becomes the state
+of what it wrote. `symbolic.origin(LX, register)` reads a register's T-sym,
+`symbolic.history(LX, register)` its history; `stats()` counts entries created, live
+and freed.
+
+**What a write makes concrete.** A write to anything **declared** — a
+`vcontext` container, a `vregs` slot, a declared register, upvalue or global —
+is a C-sym event whatever is written, a constant included (`Stk[2] = 1`).
+Nothing else a store writes is ever an event. A register, an upvalue or a table
+slot is storage, and so is a table the virtual program holds in a vreg
+(`Stk[3].x = 1`). The store moves the value's T-sym into the slot, and the
+slot's history records it, so whatever reads the value back carries the store
+in its slice (`V[10] = V[9].x` emits `T7["x"]: load(R21[5])`). A store is
+always a store. A *native call* that writes storage is a different thing:
+`rawset`, `table.insert`/`remove`/`move`/`sort`/`clear`, `buffer.write*`,
+`fill` and `copy` are C calls like any other. The call rule decides whether
+the call is an event, and the slots it writes get their history either way.
+The one exception is a call that writes a declared container (`rawset(Stk, i,
+v)`, a `buffer.write*` into a registered buffer): it is the vwrite, and the call
+is how the VM made it.
+
+**The call rule, exactly.** A call is a concrete event when **both** hold:
+
+1. It reaches a C closure: the callee is a C function; or a table or userdata
+   whose `__call` is a C function; or a method a userdata's C `__namecall`
+   dispatches; or a call an [exploration](#branch-exploration-symbolicjcc)
+   replaced with a stub.
+2. At least one of its registers is T-symbolized: the callee register, or any
+   argument register (the receiver of an `obj:m()` call included).
+
+So `print(x)` with `x` symbolic is output; `print("constant")` is not, and never
+appears — it is the VM's own business. A call into a **Lua** closure — a virtual
+function, a VM helper, a function that will itself call C — is never an event
+in its own right: its arguments flow into the callee's parameters, the callee's
+instructions are traced like any others (so the C call it eventually makes is
+the event, with the history that led there), and its returns flow back out. If
+its result feeds something concrete, the call shows up *inside* that statement
+(`V[6] = helper(V[1])`); if its result goes nowhere, it does not appear at all.
+`options({ calls = ... })` changes the rule for debugging the engine itself.
+
+**Output arrives in bulk.** Because concrete events are the only way an
+instruction reaches the output, entries appear in `symbolic.symbolized(LX)` in
+**bursts**: nothing for thousands of instructions while the VM decodes, moves
+and computes, then a vwrite or a C call seals that whole history at once and
+every node it depended on is appended, in execution order. A poll of
+`symbolized(1, from)` between events finds nothing new; one right after an event
+can find dozens of entries. That is normal.
+
+**Each thread has its own engine.** Every coroutine gets its own local engine
+state the first time it runs an instruction: the shadows of its stack, its
+pending results, its frame records, its jump context. What the threads share is
+the declarations (the vcontext, vregs and rules you registered) and the
+**one, unified output**, numbered by a single global sequence — per
+[VM level](#vm-levels-nested-vms): each level has its own of all of these. A new coroutine
+starts with no symbolic state; the VM must load its context there like anywhere
+else, and that load is traced like everything else. A thread that starts, enters
+the VM and gets its engine, but never fires a concrete event, **never happened**
+as far as the output is concerned: all its T-sym history stays transparent and
+is discarded with the thread. When the collector frees a coroutine, its engine
+state is freed with it (a coroutine later allocated at the same address starts
+clean); what it already put into the output stays.
+
+**Call depth and activations.** (Not the [VM levels](#vm-levels-nested-vms):
+those are nested VMs.) Every instruction is attributed to the Luau call depth
+that ran it (`depth`) and the activation (`frame`, a serial per call). A call
+into a Lua function starts a new depth — the call's entry records it as
+`calleeframe` — and every instruction from the callee's first until it returns
+(or calls further, which starts the next depth) is attributed there. A return
+goes back to the caller's depth and activation exactly as they were: the
+callee's registers die with its frame, its return values flow into the
+caller's result registers, and every other caller register still has the
+shadow it had before the call. A frame that has returned is gone: the next one
+at its depth is a new activation even when the host enters the same closure at
+the same place again (a metamethod, a callback C calls in a loop). A frame the
+vpc rule matches that was already running when the engine was enabled — a
+wrapper suspended in the `pcall` that runs its interpreter — gets its serial
+when the rule first meets it.
+
+**Scope.** Each call depth also has its own *scope*: the symbolic jump whose
+outcome led to the instruction. A new depth starts in the scope of the
+instruction that called it (through `pcall`, a metamethod or any C function
+too: the nearest Lua frame below); a symbolic jump it takes changes only its
+own depth's scope; and when it returns, the caller continues in the scope it had
+before the call — the callee's jumps do not leak out. On an explored path the
+scope is the explored jump's other side, and it is rolled back with everything
+else. Each entry records its scope as:
+
+| field | meaning |
+|---|---|
+| `jcc` | the seq of the symbolic jump (its own entry, kind `jcc`) |
+| `branch` | `"taken"` or `"fallthrough"` — the side that led here |
+| `first` | the seq of the first entry made in this scope, at any depth |
+| `jccpc` | the jump's instruction index in its prototype |
+| `scopepc` | the instruction index control went to: the scope's first instruction |
+| `jccdepth`, `jccframe` | the depth and activation the jump ran at — lower than `depth` when the scope was inherited from a caller |
+
+The jump's own entry has its `proto`, `line`, `vpc` and `vfunc`, and its own
+`jcc` is the scope *it* ran in, so scopes chain outward. Order in the output
+does not matter: everything has a sequence number, and `decompile` sorts by it
+and nests each explored side under the jump it came from.
+
+### VM levels: nested VMs
+
+A nested VM is a VM whose interpreter is itself virtualized by the VM around
+it: the outer VM's virtual program is the inner VM's dispatch loop. The engine
+handles it as **levels**, `L1` the outermost and `LX` as deep as the setup goes
+(the owner's design, 2026-10-11). Every routine names its level first.
+
+```lua
+-- L1: vm1's register file is the outer VM's context. The inner VM keeps its
+-- own register file in L1's context (L1's R[2]), so L1's C-symbolic callback
+-- watches for the vwrite that stores it there and declares L2 from it.
+symbolic.vcontext(1, { ["local"] = "R", proto = { name = "vm1" }, name = "R" })
+symbolic.vpc(1, { ["local"] = "ip", proto = { name = "vm1" } })
+symbolic.csymcb(1, function(context, data)
+    if symbolic.levels() > 1 then
+        return
+    end
+    for _, event in data.events do
+        local e = event.entry
+        if e.kind == "vwrite" and e.key == 2 and type(e.rawvalue) == "table" then
+            symbolic.vcontext(2, { "container", e.rawvalue, name = "S" })   -- L2's context
+            symbolic.csymcb(2, nil)                                         -- the deepest: no callback
+        end
+    end
+end)
+symbolic.accelerate(1, true)
+xdebug.fend(function()
+    for lx = 1, symbolic.levels() do
+        writefile("level" .. lx .. ".lua", symbolic.decompile(lx))           -- one program per level
+    end
+end)
+```
+
+- **Making one.** `symbolic.vregs(LX, ...)` / `symbolic.vcontext(LX, ...)` with
+  `LX` one past the deepest level makes that level and turns it on; levels are
+  made in order (`vcontext(3, ...)` with one level is refused). The new level
+  starts with level 1's options and `pure` functions, and nothing else of it.
+  `symbolic.levels()` says how many there are. Level 1 always exists and is
+  turned on by `accelerate(1, true)`, as before.
+- **Each level is a whole engine.** Its own T-sym: a T-symbolized value of L1 is
+  not one of L2, and an L1 vreg never makes an event of L2. Its own events and
+  C-sym output (`symbolized(LX)`, `decompile(LX)`), explorations, real mode
+  (`vmexit(LX)`), options, registrations, `only` set. Nothing from L1's output
+  appears in L2's. The reverse is not true, and is not meant to be: L2's
+  interpreter *is* L1's virtual program, so L1 symbolizes everything L2's VM
+  does with L1's context — the inner VM's dispatch, its decoding, and its
+  register file's traffic as L1 storage.
+- **History is native at every level.** A level's history is the Luau
+  registers, table slots and buffer bits the instructions wrote, exactly as at
+  L1 — L2's vregs are table slots or buffer bytes like any others — so each
+  level's walk follows the exact operations that led to its own vreg's value,
+  just from its own events. Each level keeps that history itself (its own
+  segments on disk, `custom-luau-history-<pid>-L<n>`), from the moment the
+  level is made: make a level early — `vcontext(2)` with no locations — if
+  its walks should reach back before its context is known.
+  `tests/symbolic_spill_runtime.cmake` declares one context at two levels and
+  requires both to C-symbolize exactly the same entries, on disk or not.
+- **Explorations stay in their level.** A jump is explored by the level it is
+  symbolic at (`jcc(LX, ...)`, that level's `autojcc`). While one level's probe
+  runs, the other levels are paused — they neither see its instructions nor are
+  changed by them, and everything is put back before they run again. A jump
+  symbolic at two levels is explored by each, one after the other.
+  `context.jcc.levels` lists the levels a jump is symbolic at.
+- **The C-symbolic callback** (`symbolic.csymcb(LX, cb)`) is how a script reads
+  one level's devirtualized program as it is made, to find the next level's
+  context in it. The hard part is knowing the instructions that mean "the
+  inner VM is setting up its registers and context now"; the outer level's
+  vcontext events are what give it away, because the inner VM's registers and
+  context almost always live inside the outer VM's context. See
+  [`csymcb`](#symboliccsymcblx-callback--previous-callback) for when it is
+  called and what it is handed.
+- **What is not per level.** `profile`/`profiled` profile native table traffic,
+  which is the same at every level (it is L1's profiler). `rh_poison` poisons
+  native history, so every level takes it, each in its own history.
+
+`tests/symbolic_levels_runtime.cmake` runs a VM inside a VM: L1's callback
+finds the inner register file in L1's vwrite `R[2] := {}` — before the store
+runs — and declares L2 from it; L1's output names only L1's register file and
+holds the inner interpreter's 27 dispatch jumps; L2's names only S and holds
+the inner program's one jump and two prints; each callback receives every
+entry of its level, each on exactly one event's pathway; and `decompile(2)` is
+the inner program, which run prints what the guest printed.
+
+### Why it is native
+
+A devirtualizer written as a Python harness, or as Lua handlers on
+`connect("execution", cb, "instruction")`, pays a callback — a context built, a
+Lua function called, values marshalled — on **every** instruction the VM runs,
+and an obfuscated VM runs tens of millions. The engine has no callbacks at all
+on a symbolic event: decoding the instruction, creating a node, shadowing a
+register, committing a result, walking history at a concrete event and appending
+the output entry are C++ inside the step hook the debugger already has. Its
+graph and shadows are C++ memory, not Lua tables. A handler runs only where you
+asked for one (a `jcc` stop, a timer, the end of the run). Branch exploration
+(`autojcc`) is native too: no handler per jump. That is the whole difference
+between minutes and seconds. Recording the full history of every instruction
+costs 14–24x plain `--debugger` in the worst case (see
+[Performance](#performance)). A per-instruction Lua handler would pay a context
+build and a Lua call on top of that, for every one of those instructions.
+
+### Workflow: find the VM, bind it, run it, end it
+
+#### 1. Profile
+
+```lua
+symbolic.profile(true)
+xdebug.connect("monitor", function(context)
+    if context.protected == false then
+        local report = symbolic.profiled(10)
+        for _, p in report.protos do      -- functions, by instructions run
+            print(p.proto, p.instructions, p.tableops, p.fingerprint.sizecode)
+        end
+        for _, t in report.tables do      -- tables, by traffic
+            print(t.reads, t.writes, t.minkey, t.maxkey, t.strkeys,
+                  t.holders[1] and t.holders[1].register,       -- register it was indexed from
+                  t.keyregisters[1] and t.keyregisters[1].register, -- register that held the key
+                  t.upvalues[1] and t.upvalues[1].upvalue)      -- or the upvalue it came from
+        end
+    end
+    context.resume()
+end, "error")
+```
+
+What to look for, in practice:
+
+| you see | it is probably |
+|---|---|
+| the vararg function with the most table operations | the interpreter |
+| a table it holds in a register, keyed 0..n or 1..n, **read and written** | the vreg file |
+| a 1..n table read but almost never written, keyed by one register that steps by 1 | the instruction array; that key register is the **vpc** |
+| a table reached through an upvalue and read with **string** keys | the globals (`Env`) |
+| a small table reached through an upvalue, keyed 0..k | the virtual upvalues |
+
+Copy the interpreter's `fingerprint` — `{sizecode=, params=, vararg=, nups=, ...}`
+— into the next run's rules. Addresses change on every run; the fingerprint does
+not.
+
+#### 2. Bind and run
+
+Name the context with `symbolic.vcontext` / `symbolic.vregs`, the virtual pc
+with `symbolic.vpc`, turn on `autojcc` if you want the branches the run does not
+take, and `symbolic.accelerate(LX, true)`. Rules given with a `proto` fingerprint
+apply to every activation of every matching function from the moment it first
+runs; per-activation tables (a register file created per call) are recognised in
+each activation.
+
+#### 3. End it
+
+The output is collected when the run ends. However it ends — cleanly, by an
+uncaught error, or by `fexit` — every [`xdebug.fend`](#xdebugfendcb--nothing)
+callback runs once, after the scheduler has run everything it had; that is
+where to write the listing. Every `monitor error` registration also gets one
+final stop with `context.protected == false`: `context.ok` is `true` for a
+clean end, and otherwise `context.error` holds the message (an error a `pcall`
+will catch stops with `protected == true`). A sample that never ends on its own — a server loop, an anti-tamper
+spin, a VM stuck in a fixed point — is ended by a **timer**:
+
+```lua
+-- stop after 50 million guest instructions or 2 minutes, whichever is first
+xdebug.connect("timer", function(context) context.fexit("instruction budget") end, "count", 50e6)
+xdebug.connect("timer", function(context) context.fexit("time budget") end, "clock", 120000)
+```
+
+A timer can also report progress without ending anything — output arrives in
+bulk, so "how much is there so far" is the useful question:
+
+```lua
+local seen = 0
+xdebug.connect("timer", function(context)
+    local new = symbolic.symbolized(1, 1, seen + 1)
+    seen += #new
+    print(string.format("[%.0f ms] +%d entries, %d total", context.elapsed, #new, seen))
+    context.resume()
+end, "clock", 5000)
+```
+
+See [`connect("timer", ...)`](#timers) for exactly
+when a timer fires.
+
+#### 4. Read
+
+`symbolic.decompile(LX)` is the virtual program as Luau (see
+[Decompiled output](#decompiled-output-symbolicdecompile));
+`symbolic.symbolized(LX)` and `symbolic.explored(LX)` are the data, for a
+devirtualizer of your own.
+
+### Every `symbolic` routine
+
+Each entry: what it is for, what it does inside, and its part in staying
+undetectable. All of them live only in the debugger environment.
+
+#### `symbolic.levels()` → count
+
+How many VM levels there are: 1 until `vregs`/`vcontext` make the next (see
+[VM levels](#vm-levels-nested-vms)).
+
+#### `symbolic.accelerate(LX [, on])` → previous
+
+**Purpose.** Turns level `LX`'s engine on or off; with no argument, reports. A
+level `vregs`/`vcontext` make is on from the start.
+
+**Internals.** Sets the engine's enabled flag, builds the builtin catalogue
+(below) from the guest's environment, and makes sure the debugger's step hook and
+single-step dispatch are on for this thread and for threads created later (they
+inherit it). From then on every instruction is tracked and its history
+recorded. Enable it from the hook that captures the vregs, so the run's
+entry into the VM is not part of the history. Turning it off clears the
+history: every register, table slot, buffer and upvalue lets go of its
+history, the segments on disk are deleted, and the memory is freed. The output
+stays, as do the registrations and any T-sym a register still holds. Turning it
+on again starts history at the next instruction.
+
+**Undetectability.** The step hook is already the debugger's. The engine
+allocates nothing the guest can see: its graph and shadows are C++ memory, and
+the few Lua objects it creates (container identity tables, the call stub) are in
+the debugger's memory category. One change is made to guest state: an
+environment table executing a `FASTCALL` has its `safeenv` flag cleared, so the
+builtin call goes through an ordinary `CALL` the engine can decode — the same
+change the debugger already makes when it builds a stop context, and not
+observable through any API.
+
+#### `symbolic.profile([on])` → previous / `symbolic.profiled([limit])` → report
+
+**Purpose.** Find the VM without knowing the obfuscator: which functions run the
+most instructions, which tables get the most traffic, from which registers.
+
+**Internals.** Per instruction: a counter per prototype; per table access
+(`GETTABLE*`/`SETTABLE*`), per table: reads, writes, numeric/string key counts,
+numeric key range, the `(proto, register)` the table was indexed from, the
+`(proto, register)` that held a register key, and the upvalue of the running
+closure that holds the table, if any. `profiled(limit)` returns
+`{ protos = {...}, tables = {...} }`, each sorted by traffic, `limit` of each
+(default 40). A `protos` entry has `proto` (address), `name`, `linedefined`,
+`params`, `instructions`, `tableops` and `fingerprint`; a `tables` entry has
+`table` (the table itself, while it is alive), `address`, `reads`, `writes`,
+`numkeys`, `strkeys`, `minkey`, `maxkey`, `holders`, `keyregisters`, `upvalues`.
+Profile addresses can be passed back as `proto = "<address>"` within the same
+run.
+
+**Undetectability.** Reads only; the tables of profiled objects are held weakly
+in the debugger's memory category.
+
+#### `symbolic.vcontext(LX, descriptor, ...)` → id, ...
+
+**Purpose.** Declare virtual context of level `LX`: reads of it are T-sym
+origins there, writes to it are concrete events there. `LX` one past the
+deepest level makes that level (see [VM levels](#vm-levels-nested-vms)); with
+no descriptors that is all it does. Each argument after `LX` is a **typed
+descriptor**
+`{ type, value [, proto = P] [, name = s] }`:
+
+| type | value | declares |
+|---|---|---|
+| `"container"` | a table, a buffer, or a Lua function | every slot of that object (a function: each of its upvalues), by identity |
+| `"container"` | none; `register = n`, `upvalue = n` or `local = "x"` instead | the object held there, in every activation of `P` |
+| `"register"` | a register number, or a local's name | that register itself, in every activation of `P` |
+| `"upvalue"` | an upvalue number (1-based), or `{fn, index}` | that upvalue itself |
+| `"tableslot"` | `{table, key}`, or `{buffer, offset, width}` | one slot, or one byte range |
+| `"global"` | the global's name | that global variable, however the code reaches it (see [Globals](#what-becomes-symbolic)) |
+| `"code"` | as `"container"` (the object, or `register`/`upvalue`/`local = ...`) | the VM's own code: an instruction or operand array. A read of it is a **constant** — no T-sym, no history behind it — whatever was stored there; a store into it is a patch, kept as no symbol. Not virtual context: a read is no vread and a write no vwrite |
+
+`"code"` is for a VM whose virtual program patches its own code — Luraph 14.7
+computes some opcodes and constants at run time and stores them into its
+instruction arrays. Undeclared, a patched opcode carries the symbol of the
+register it was computed in, and the interpreter's dispatch on it turns
+symbolic; a patched constant reads as that register rather than as itself.
+`tests/symbolic_luraphshape_runtime.cmake` runs a toy VM that does both, with
+and without `"code"`.
+
+```lua
+symbolic.vcontext(1,
+    { "container", register = 10, proto = VM, name = "Stk" },
+    { "register", "acc", proto = VM },
+    { "tableslot", { Env, "print" } },
+    { "global", "game" }
+)
+```
+
+The untyped [locations](#locations) of earlier versions are still accepted.
+
+A container takes `shared = true | false`: whether it is one table every
+activation shares or each activation's own register file. It decides how
+[`decompile`](#decompiled-output-symbolicdecompile) writes its slots: shared
+ones stay indexed (`Up[0]`), and a register file's slots are registers (`Stk3`)
+-- the locals of the one place the listing prints that register file, or
+globals when it prints it in several. By default a container held in an upvalue is
+shared (the globals, the virtual upvalues), and anything else is not. Override
+it when a VM keeps a per-call register file in an upvalue of its interpreter
+closure: `{ "container", upvalue = 5, proto = VM, name = "Stk", shared = false }`.
+
+**Internals.** A table or buffer value is registered by identity in a
+weak-keyed table (so a dropped table cannot be confused with a new one at its
+address). A container held in a register or upvalue is a rule bound to a
+prototype: whenever a frame of it touches the table held there, that table is
+registered — a fresh id per activation, with the rule's label, and remembering
+which virtual function's activation owns it. A local's name resolves to its
+register from the prototype's debug info (needs `-g2`; `--executor` compiles
+with it). A global is kept by name, and the instructions that can reach a
+global check the name only while some are declared. Returns the id of each.
+
+**Undetectability.** Nothing in the guest changes.
+
+#### `symbolic.vregs(LX, descriptor, ...)` → id, ...
+
+**Purpose.** The same descriptors as `vcontext` — the type says what each is.
+Untyped, it declares individual vregs: a slot `{t, key}`, a buffer range
+`{b, offset, width}`, a closure upvalue `{fn, index}`, or a register
+(`n` / `{register = n}` / `{local = "x"}`) that is itself a vreg — every read of
+it is an origin and every write an event, by any instruction (and by
+`debug.getlocal`/`setlocal`, and `rawget`/`rawset` for a slot). `LX` one past
+the deepest level makes that level, as with `vcontext`.
+
+#### `symbolic.csymcb(LX, callback)` → previous callback
+
+**Purpose.** The callback for every C-symbolic event of level `LX`, mainly for
+[nested VMs](#vm-levels-nested-vms): the next level's registers and context
+almost always live inside this level's context, so this level's vcontext
+events say exactly where — which slot, of which container, from which
+function and instruction. `nil` (or `false`) removes it, at any time. Returns
+the callback it replaces. (Until 2026-10-11 `vregs`/`vcontext` took the
+callback as their second argument; the owner moved it here so that neither
+they nor `vregs_update`/`vcontext_update` carry it.)
+
+**When.** Once an instruction's C-sym walks at that level are done — the
+event's instructions all C-symbolized — and **before the history they used up
+is let go**: while the callback runs, every walk's history is still linked
+(`symbolic.history` shows all of it, what a poison voided included, as `~`).
+Then the engine goes on as normal. In practice that is the end of the level's
+work on the instruction: after the engine decoded it (before the debugger's
+registrations for it), and again after its explorations and callback probes
+(on a probe, once the probe is over — never inside it). The instruction itself
+has not run yet: a vwrite's value is about to be stored, which is what makes
+"where it is going to write" readable (`rawvalue`). The callback is called as
+`callback(context, symbolic_data)`, with the [standard context](#the-context) of
+that instruction (`context.event` and `context.kind` are `"symbolic"`,
+`context.id` the level). `ctx.step()` re-invokes it at the next line as any
+handler, as `callback(context, "step")`.
+
+**What it is handed.** Everything the level C-symbolized since the last call,
+nothing skipped or repeated:
+
+| field | meaning |
+|---|---|
+| `level` | `LX` |
+| `first`, `last`, `count` | where the new entries are in `symbolized(LX)`, and how many |
+| `strings` | each new entry as text — `symbolized(LX, 1)`'s payload |
+| `bytes` | each new entry's instruction bytes — `symbolized(LX, 0)`'s payload (4, or 8 with an aux word) |
+| `code` | all of those bytes back to back, as one buffer |
+| `entries` | each new entry's info table, as [Output](#output) describes, plus `text`, `codeoffset` and `codesize` (where its bytes are in `code`) and, for a vread or vwrite this instruction made, `rawvalue`: the value itself, not its rendering — for a vwrite, the value about to be stored |
+| `events` | each C-symbolic event, in order: `seq`, `entry` (the event's own info table, `event = true`), `index` (its place in `entries`, when it surfaced) and `pathway` |
+| `dropped` | entries made past `maxoutput` since the last call (made, not kept) |
+
+`pathway` is the exact history chain the event's walk took: every entry it
+went through, in walk order — the event first — each with `status`:
+`"surfaced"` (it is in the output; the same table as in `entries`),
+`"voided"` (walked and used up, but kept from the output by a
+[poison](#symbolicrh_poisonlocation-from-to--void--count)), `"poisoned"` (the
+poisoned write itself) or `"dropped"` (surfaced past `maxoutput`). An entry's
+`operands` say which earlier states it read (`register`/`version`, `slot`,
+`history`, `seq`), so the pathway is the chain itself, step by step. A vread or
+vwrite entry also has `object` (the table or buffer itself, while it lives) and
+`key` (the slot: a number, string or boolean) — what declaring that slot or its
+value at the next level needs.
+
+```lua
+symbolic.csymcb(1, function(context, data)
+    for _, event in data.events do
+        local e = event.entry
+        print(e.kind, e.vreg or e.label, e.proto, e.pc, e.line, e.vpc, #event.pathway)
+    end
+end)
+```
+
+`tests/symbolic_levels_runtime.cmake` declares L2 from inside L1's callback, and
+checks that each level's callback got every entry once, each on exactly one
+event's pathway; `tests/symbolic_poison_runtime.cmake` checks the pathway of a
+poisoned walk, step by step.
+
+#### `symbolic.vcontext_update(LX, type, old, new)` → id
+
+**Purpose.** A VM that moves its context — reallocates its register file,
+renames a global, swaps two slots — tells the engine here: the registration at
+`old` is now at `new`, keeping its id and label. `type` is one of the descriptor
+types and `old`/`new` are the values a descriptor of that type takes (a
+register or upvalue may be `{ n, proto = P }`). **`new = nil` voids the
+registration**: from then on reads and writes of `old` are ordinary.
+
+```lua
+symbolic.vcontext_update(1, "container", oldStk, newStk)
+symbolic.vcontext_update(1, "tableslot", { t, "a" }, { t, "b" })
+symbolic.vcontext_update(1, "global", "counter", "other")
+symbolic.vcontext_update(1, "register", 3, nil)              -- void it
+```
+
+Raises `symbolic.vcontext_update: the old location is not registered` when `old`
+is not. Values already read from `old` keep their history; only what happens
+from now on changes. A global whose label was its own name is relabelled with
+the new name.
+
+#### `symbolic.vregs_update(LX, old, new)` → id
+
+**Purpose.** The same, with whole descriptors (or untyped locations) for `old`
+and `new`: `vregs_update(1, { "global", "x" }, { "global", "y" })`.
+**`new = nil` voids the registration**, as above.
+
+#### `symbolic.forget(LX, location, ...)` → count
+
+Removes registrations — fingerprinted rules included, from every prototype they
+were installed on.
+
+#### `symbolic.tsym_remove(LX, location, ...)` → count
+
+**Purpose.** Take a location out of level `LX`'s T-sym — junk a VM routes
+through its context (a decoy counter it formats, an operation table it loads
+from a vreg) stops making events there. A location is a register of the stopped
+frame (its number, or a local's name), `{table, key}`, `{buffer, offset,
+width}` or `{function, upvalue}`.
+
+- **The value it holds now** is concrete at that level (its shadow goes).
+- **If it is that level's virtual context** — a register declared a vreg, a
+  declared `{t, key}` slot or global, a slot of a declared container, bytes of
+  a declared buffer — it stops being so: reading it starts no T-sym, writing it
+  is no event; it is read and written like any other slot. The rest of a
+  container's declaration stays (its other slots are still context).
+- **Other levels are not touched**: a T-sym of L1 is not one of L2.
+
+Returns how many of the locations were T-sym or context at that level (0 when
+nothing changed). A value already **in flight** is not reached: if the
+instruction the handler is stopped on has read the slot — the engine decodes an
+instruction before its handlers run — that T-sym is in a register now, and if
+the program stores it back into the slot it is T-sym there again, as storage.
+Remove a slot before the first instruction that reads it, and a register once
+it holds the value (`tests/symbolic_poison_runtime.cmake`). Where removing the
+T-sym is not enough, [`rh_poison`](#symbolicrh_poisonlocation-from-to--void--count)
+takes the junk out of the walks instead.
+
+#### `symbolic.rh_poison(location, from, to [, void])` → count
+
+**Purpose.** Poison history indices `from`..`to` of a location — its writes
+numbered as `symbolic.history` numbers them, `to` may be `math.huge`, and
+indices not written yet are poisoned too: a register of the stopped frame (its
+number or a local's name; its writes in this activation), `{table, key}`, or
+`{buffer, offset, width}` (the writes whose first bit lies in those bytes).
+
+When a C-sym walk reaches a poisoned write it still walks everything behind it
+to the end and uses it up — a later walk stops there, as at anything
+C-symbolized — but what it surfaces is split there. The **before** side is what
+the walk reached before the poisoned write: nearer the event. The **after**
+side is what it reached only past it: computed farther back in history.
+
+| `void` | surfaced |
+|---|---|
+| `0` (the default) | nothing of the walk: the event is gone from the output |
+| `1` | the before side only |
+| `2` | the after side only |
+
+The poisoned write itself never is. A side met by several poisons surfaces only
+if all of them let it: the before side when every poison it meets has void 1,
+a poison's after side when that poison has void 2 and every poison met behind
+it void 1. History is native, so **every level takes the poison**, each in its
+own history (a register needs the level to be tracking its activation); it
+returns how many levels did. `stats(LX).voided` counts the entries walks used up
+without surfacing, `stats(LX).poisons` the poisons; the level's
+[callback](#symboliccsymcblx-callback--previous-callback) sees every step of a
+walk with its status.
+
+```lua
+-- the walk of whatever reads scratch.t: show what led to the store, not
+-- the junk computed before it
+symbolic.rh_poison({ scratch, "t" }, 0, math.huge, 1)
+```
+
+`tests/symbolic_poison_runtime.cmake` poisons a table slot with each `void` and
+a register by name, and checks what each walk surfaced and what it voided.
+
+#### `symbolic.vpc(LX, location [, vfunction])` → true
+
+**Purpose.** The virtual program counter. With it, every emitted instruction is
+attributed to the virtual instruction it implements and to the virtual function
+running it (the closure the interpreter runs as, or the value at `vfunction`):
+`vpc`, `vfunc` and `vframe` in each entry, and the `V<n>` a closure the VM
+builds is named by in `decompile`. `decompile` does not make functions of them:
+it finds functions in the log ([Decompiled output](#decompiled-output-symbolicdecompile)).
+
+**Internals.** `location` is a register or upvalue of the interpreter function
+(`n` from a handler, or `{register = n, proto = ...}` / `{upvalue = n, ...}` /
+`{local = "pc", ...}`). On each node, the engine finds the nearest frame running
+a prototype with a vpc rule — so a helper function the VM calls is attributed to
+the VM's current virtual instruction — and reads it there. `vfunction` names
+what identifies the *virtual* function: by default the interpreter closure; give
+the location holding the virtual function's code (an instruction array) so two
+closures of one virtual function share an identity — use an **upvalue**
+location, because then closure *values* resolve too (`closure(F7)` in
+`compile`), while a register is only readable while its frame runs.
+
+#### `symbolic.options(LX [, table])` → current options
+
+| option | default | meaning |
+|---|---|---|
+| `calls` | `"c"` | which calls are concrete events. `"c"`: [the call rule](#the-model) — a C closure reached with a T-sym register. `"symbolic"`: any call with a T-sym register, Lua callees included (each Lua call is then its own statement). `"all"`: every C call, symbolic or not, plus every symbolic call — a trace of the VM's world, for debugging a binding |
+| `moves` | `true` | MOVE/GETUPVAL/GETVARARGS (and `debug` reads) of a T-sym make nodes (the raw slice is complete); `false` passes the symbol through instead |
+| `returns` | `true` | a return carrying a T-sym from the VM function is a concrete event |
+| `autojcc` | `0` | explore every symbolic jump's untaken side, this many instructions each (`true` = 2000) |
+| `jccnest` | `0` | how many levels of jumps met on explored paths are explored in turn: `0` only the run's own jumps (`symbolic.jcc(LX, count, nested_max)`) |
+| `callbacks` | `0` | run every Lua function handed to a C function, this many instructions each (`symbolic.callbacks(LX, count, ...)`); `0` is off |
+| `callbacknest` | `0` | how many levels of callbacks registered inside probes are probed in turn: `0` only the ones the run registers |
+| `maxexplorations` | `0` | stop exploring after this many (0 = no limit) |
+| `tracepaths` | `0` | record each exploration's first N instructions (`pc OPCODE depth=d -> callee`) in `explored()[i].trace` (`true` = 256) |
+| `skipimpure` | `true` | on an exploration, an impure call is replaced by a stub returning nothing; `false` ends the path there instead |
+| `userdatareads` | `true` | an exploration may index userdata; `false` ends the path at the first one |
+| `pure` | — | a list of C functions to treat as pure on explorations |
+| `maxoutput` | 4,000,000 | entries kept; later ones are counted in `stats().dropped`. Every entry keeps its rendered operands (a string up to 4,000 characters each), so a VM that builds long strings a character at a time can fill memory long before this |
+| `rendermax` | 4,000 | how many characters of a string a rendered value keeps (`"..."..` past it). Every entry keeps its operands' renderings and a non-printable byte renders as four characters, so a program that grinds through binary strings (a decoder, a decompressor) needs a small one; a string literal in `decompile` is cut at it too |
+| `only` | — | a list of virtual functions — the values the `symbolic.vpc` vfunction location holds (an opcode array, say) — and only activations of these make events. Every other activation is tracked as usual (T-sym, history), so an event that depends on it still reaches into it, but none of its own instructions is an event. For an obfuscator's runtime helpers (Luraph's constant decryptor) that run thousands of statements per string. `false` or `{}` clears it; reported as a count |
+| `memory` | 1 GB | bytes of history in memory — live entries plus segments read back; past half of it the oldest history goes to disk |
+| `spill` | `true` | store old history to disk; `false`: cut it at `horizon` instead |
+| `spillsegment` | 50 MB | the size of a segment file, and of what a walk reads back at a time |
+| `spilldir` | system temp | where the segments go (in a `custom-luau-history-<pid>` directory, `-L<n>` for level `n` past the first, removed at exit) |
+| `horizon` | 250,000 | with `spill = false`: history older than this many entries is cut (`#seq`); `0` keeps it all |
+| `maxhistory` | 100,000 | a chain deeper than this (counting only what is not yet emitted) is cut, its tail becoming an origin; `0`: no limit |
+
+Options are a level's own. A level `vregs`/`vcontext` make starts with level
+1's options (and its `pure` functions); `only` is never carried over — its
+virtual functions are level 1's. `memory` is per level, so two levels may hold
+twice as much history. An unknown `calls` value raises
+`symbolic.options: calls must be "c", "symbolic" or "all"`. There is no
+`dedupe`: every symbolic jump is explored every time it runs. A VM runs every
+virtual instruction through the same few handlers, so "once per address" would
+explore the first virtual branch each handler meets and skip all the others.
+The log keeps every iteration exactly as it ran; `decompile` fuses a loop only
+afterwards, from its repeated blocks. History cannot be
+turned off: `history = false` raises `symbolic.options: history cannot be
+turned off -- it is the extraction; ...`.
+
+#### `symbolic.symbolize(LX, mode)` → seq
+
+**Purpose.** From a handler: make the instruction the thread is stopped on part
+of the symbolic graph, whether or not anything symbolic reached it.
+
+| mode | the instruction becomes | its register operands |
+|---|---|---|
+| `0` | transparent (an origin its destination carries) | keep whatever they had |
+| `1` | concrete, now (with whatever history it has) | keep whatever they had |
+| `2` | transparent | each becomes a fresh origin first |
+| `3` (or `4`) | concrete, now | each becomes a fresh origin first |
+
+Returns the node's sequence number.
+
+#### `symbolic.jcc(LX [, count [, nested_max [, cb]]])` → true | false, reason
+
+**Purpose.** Two forms.
+
+- `symbolic.jcc(LX, count)`, from a handler stopped on a conditional jump (any; it
+  need not be symbolic): run the side the program will not take, for at most
+  `count` instructions (default 2000), then put everything back and let the
+  program take its real side. Returns `false, reason` when not stopped on a
+  jump.
+- `symbolic.jcc(LX, count, nested_max)`, anywhere: explore **every** symbolic jump
+  from now on (the `autojcc` and `jccnest` options), `count` instructions a
+  path. `nested_max` counts the levels of jumps met **on explored paths** that
+  are explored in turn, inside them: `0` explores the run's own jumps only, `1`
+  also the jumps on those paths, and so on. Past it a path takes its jumps as
+  they fall until its `count` runs out. Stopped on a jump, it also explores
+  that one. (Until 2026-10-11 the count included the first level: today's `0`
+  was `1`.) `cb`, optional, is the **jcc callback** (below); leaving it out
+  removes the one the level had.
+
+See [Branch exploration](#branch-exploration-symbolicjcc).
+
+**The jcc callback.** Whenever the jcc handler is about to explore a symbolic
+jump's other side — a jump of the run, or one met on an explored path that the
+nesting allows — it asks `cb(context)` first, with the
+[standard context](#the-context) of the jump (`context.event` is `"jcc"`,
+`context.kind` `"symbolic"`) and `context.jcc`: `pc`, `target`, `fallthrough`,
+`taken` (the side the program will take), `explore` (the side that would be
+explored), `seq` (the jump's entry), `limit` and `nested_max` (what it would be
+explored with), `level` (0 for a jump of the run, n for one on a path n
+explorations deep) and `vmlevel`. What it returns decides:
+
+| returns | the other side is |
+|---|---|
+| `true` (or nothing) | explored as configured |
+| `false` | not explored |
+| `{limit, nested_max}` (or `{limit = n, nested_max = m}`) | explored for `limit` instructions, and the jumps met on that path explored `nested_max` levels deep, with the same limit — whatever the options say |
+| `"!"` | **inverted**: the program itself goes the other way — it runs the side it was not going to take, for real — and neither side is explored |
+
+`"!"` changes what the program does: the run continues down the side the
+check would have refused (on an explored path, the path does). The jump's entry
+is marked `inverted` (its `taken` is the side that ran), and the listing says
+`-- jcc: inverted by the jcc callback: the run went where <what held>`. It
+works by rewriting the jump's own instruction for that one execution — a step
+hook cannot move the program counter, but the VM fetches the instruction after
+the hook returns — and the word is put back at the next step: to an
+unconditional jump to the other side when the outcome is known ahead (any
+conditional jump, loops included: a numeric `for` then skips that turn's index
+update, a generic one that turn's iterator call), or to the negated comparison
+when a metamethod decides it (`EQ`/`LE`/`LT` and their `NOT` forms, the
+`JUMPXEQK*` NOT bit), so the metamethod still runs and its answer is flipped. A
+jump nothing decides ahead and that has no negated form (a generic `for` over a
+Lua iterator) cannot be inverted; `"!"` is then taken as `true`.
+
+A path explored with its own limits hands them to everything inside it: there,
+`true` means those. With a callback, it is asked even when `count` is 0, so a
+setup can explore nothing but the jumps it picks. The typical case is a check
+the run fails — an invalid key, which it usually is — whose other side is the
+whole program: the callback reads what was just C-symbolized
+([`csymlist`](#symboliccsymlistlx-from-to--last--entries)), recognises the key
+being fetched and compared, and explores that side deeper and longer than the
+rest. On a path, the callback runs on the path's state (which is put back
+afterwards); its own code is not part of the path.
+
+```lua
+symbolic.jcc(1, 2000, 1, function(context)
+    for i, entry in symbolic.csymlist(1, 8) do       -- the last 8, oldest first, from 0
+        if entry.extra.vreg == "Env.key" then
+            return { 200000, 5 }                      -- the program behind the check
+        end
+    end
+    return true
+end)
+```
+
+`tests/symbolic_jcccb_runtime.cmake` pins it: `true` explores as configured,
+`false` nothing, `{5000, 1}` for a failed key check runs the program behind it
+to its end, its own jump explored inside, and `"!"` makes the run itself take
+the program's side (and, on a comparison only `__lt` decides, the negated
+comparison).
+
+**Internals.** Only schedules: the exploration runs once every handler for the
+instruction has returned and the guest frame is on top again (and before any
+timer for that instruction is checked). A nested exploration snapshots the
+state of the path it is on, and restores to it.
+
+#### `symbolic.csymlist(LX, {from, to} | last)` → entries
+
+**Purpose.** Exactly what level `LX` C-symbolized, in the order it was:
+`{from, to}` gives the instructions at positions `from` to `to` of that order
+(0 is the first C-symbolized instruction; both ends included), `last` the last
+`last` of them, oldest first. The result counts from **0**. Each entry is
+`{ address, string, bytearray, extra }` — by index 1 to 4 and by those names:
+the instruction's address (where it was in its prototype's code, as hex), its
+text (as `symbolized(LX)` gives it), its bytes (4, or 8 with an aux word) and
+its symbolic data (the info table, as [Output](#output) describes, plus
+`text` and `position`). For a callback that has to see what an event just
+C-symbolized — a jcc callback deciding on a jump, a
+[`csymcb`](#symboliccsymcblx-callback--previous-callback) callback. Register
+history is not in it: what a walk used up is let go.
+
+#### `symbolic.callbacks(LX, count [, nesting_max])` → previous count
+
+**Purpose.** Callback inspection: every Lua function the program hands to a C
+function — `hookfunction(f, hook)`, `coroutine.wrap(f)`, `task.spawn(f)`,
+`signal:Connect(f)`, a `__newindex` callback, any of them — is run at once,
+with no arguments, as an exploration, for at most `count` instructions. See
+[Callback inspection](#callback-inspection-symboliccallbacks). `0` turns it
+off. `nesting_max` counts the levels of callbacks registered **inside probes**
+that are probed in turn (`0`: only the ones the run registers), as
+`nested_max` does for jumps.
+
+#### `symbolic.vmexit(LX)` → was it already / `symbolic.vmenter(LX)` → was it
+
+**Purpose.** Real mode. Call `vmexit()` when an analyzer knows the VM has left
+virtual operation — it is running code of its own that is not virtualized
+(obfuscated host code, a native helper, a decoder) — and `vmenter()` when it
+comes back. Both return whether real mode was on.
+
+From the guest's next instruction after `vmexit()` returns (the debugger's own
+code never counts):
+
+- **Every instruction is a concrete event as it runs** — a `history` entry with
+  `real = true`, its operation, its inputs and the register it wrote, emitted
+  at once with the history its inputs had (so a walk back can still reach what
+  ran before `vmexit`). An instruction that writes no register — a store, a
+  jump, a return — is an entry of its own with the registers it reads.
+- **Nothing it writes is linked into history.** A register, table slot, buffer
+  run or upvalue it writes moves on to its **next index** as usual — `a[0]`
+  before, `a[1]`, `a[2]` in real mode, `a[3]` after: the indices stay
+  continuous — but that state leads nowhere. A later entry that reads it
+  (`sub(R3[2], 5)`) has no history behind it, so a C-sym walk ends there.
+- **There is no T-sym.** No symbol is read, no vcontext location is
+  recognised, and no other event, exploration or callback probe fires: the
+  instructions are the output. A register real mode writes loses any symbol it
+  held.
+
+`vmenter()` turns automatic C-symbolization off again: T-sym, events and
+history commits as before. `stats()` reports `realmode` and
+`realinstructions`. In [`decompile`](#decompiled-output-symbolicdecompile)
+each real-mode instruction is a comment where it ran:
+`-- [real] ADD R4 R5 R6 ; add 37, 30`.
+
+```lua
+-- the analyzer knows this routine runs unvirtualized: real mode while it runs
+local helper
+helper = xdebug.hookfunc(nativeHelper, function(...)
+    symbolic.vmexit(1)
+    local result = helper(...)
+    symbolic.vmenter(1)
+    return result
+end)
+```
+
+`tests/symbolic_realmode_runtime.cmake` pins it: a whole call in real mode, and
+a switch in the middle of one function with the indices checked across it.
+
+#### `symbolic.origin(LX, register)` → info | nil
+
+From a handler: the symbol a register of the stopped frame holds —
+`{ seq, kind, label, value, concrete, history }` — or `nil` when it is concrete.
+The probe for "is this a vreg read?".
+
+#### `symbolic.history(LX, register | local [, limit])` → string
+#### `symbolic.history(LX, table | buffer [, key | bit [, limit]])` → string
+
+From a handler: the history of a register of the stopped frame (by number, or
+by the name of a local live there) and of everything it came from. Given a
+table or a buffer, the same is printed for each of its slots that has a
+history, or for the one named (a buffer by any bit a write covers). The output
+has one line per register, table slot and buffer slot, each write as
+`operation(inputs)[index]{references}`. That is the walk C-sym would take, up
+to `limit` entries (default 256):
+
+```
+R5: load(global buffer.readu8)[3]{1}->call(buffer.readu8[B4[16][0]], R6[3], R7[2])[4]{1}
+B4[16]: load(16, R8[0])[0]{1}
+T5[1]: load(R16[4])[0]{1}->load(T5[4][0])[1]{2}
+R3/17: load(global tostring)[1]!->call(tostring, R4/17[1])[2]!
+```
+
+`{n}` counts the later entries that read a state; what holds it as its current
+state (a register, a slot, a buffer run) is not counted. It is shown while the
+entry is in memory. `*` marks a T-sym entry (a value of the virtual program),
+`!` one already C-symbolized (where a walk now stops), `~` one a walk used up
+but a [poison](#symbolicrh_poisonlocation-from-to--void--count) kept from the
+output (shown with what lies behind it until the level's
+[callback](#symboliccsymcblx-callback--previous-callback) has seen the walk),
+and `[?]` a state written by something the engine did not see. A register of an activation other than the
+one the walk started in also says which: `R3/17` is register 3 of activation
+17. Registers do not say a call depth: they did (`R5@2`, the entry fields
+`level`/`vlevel`/`destlevel`, `; level 3, virtual level 2` in the text) until
+2026-10-11, when the owner withdrew it — inside a VM there is no depth, a
+virtual call only moves the virtual pc. A table is `T<n>`, a buffer `B<n>`, a declared
+container `Stk#<n>`, and a function environment `env#<n>`. A slot is
+`T3[13]` or `T3["name"]`, a buffer slot is its first bit (`B4[96]`), and a
+library callee is named by its library (`buffer.readu8`, `table.remove`).
+
+#### `symbolic.symbolized(LX [, format [, from]])` → entries
+
+All emitted entries (from index `from`), each `{ info, payload }`; `format` 1
+(default) gives the annotated assembly text, 0 the instruction bytes. See
+[Output](#output). Entries are appended in bursts, one burst per concrete event.
+
+#### `symbolic.decompile(LX [, { minblock = n }])` → string
+
+The virtual program as Luau, rebuilt from the log alone: every concrete event a
+statement in execution order; a block of `minblock` (default 20) or more
+instructions that occurs twice or more is a function its copies call; the same
+block back to back, split by a jcc, is a loop on that jcc; the run's side of a
+jcc just goes on, and the side it did not take, when explored, is
+`if not (<what the jcc evaluated to>) then ... end` there. Then the
+decompiler's declaration pass. See
+[Decompiled output](#decompiled-output-symbolicdecompile).
+`symbolic.compile(LX)` is the same routine (its earlier name). Write it with
+`writefile` from an [`xdebug.fend`](#xdebugfendcb--nothing) callback. There is no
+`symbolic.assemble()` any more: `symbolized()` is the data.
+
+#### `symbolic.explored(LX)` → list
+
+One record per exploration: `id`, `kind` (`"jcc"` or `"callback"`), `level`
+(how deep it ran inside other explorations: 1 is a jump or a callback of the
+real run), `parent` (the exploration it ran inside, if any), `jcc` (the jump's
+seq), `call` and `argument` (for a callback: the call that received it and
+which argument it was), `proto`, `pc`, `vpc`, `explored`
+(`"taken"`/`"fallthrough"`/`"callback"`), `ended`, `error`, `instructions`,
+`symbolized`, `endpc`, `endopcode`, `endline`, `endproto`, `trace`.
+
+#### `symbolic.stats(LX)` / `symbolic.clear(LX)`
+
+`stats(LX)` → `{ level, enabled, voided, poisons, removed, instructions, nodes, live, symbolized, dropped,
+heapshadows, containers, explorations, threads, historynodes, rcfreed,
+reclaims, held, gctime, livebytes, spilled, spilledbytes, segments,
+segmentloads, loadedbytes, slots, buffers, bufferruns }`: entries created
+(`nodes`, of which `historynodes` were history), live after the last trace and
+their bytes, freed by count (`rcfreed`, over `reclaims` safe points, `held` kept
+by an instruction in flight at the last), and seconds spent tracing (`gctime`).
+Then the disk store: records and bytes written, segment files, segments read
+back, and bytes of them in memory now. Last, the table slots with a history,
+and the buffers with one and their runs of bits. `voided` counts the entries
+walks used up without surfacing ([`rh_poison`](#symbolicrh_poisonlocation-from-to--void--count)),
+`poisons` the poisons the level holds, `removed` the slots and buffers
+[`tsym_remove`](#symbolictsym_removelx-location---count) took out of its context.
+`clear(LX)` drops the level's output and its exploration records
+(registrations and live symbols stay); its callback starts again from nothing.
+
+### Locations
+
+The typed descriptors are listed under
+[`vcontext`](#symbolicvcontextlx-descriptor---id-). These untyped forms are still
+accepted; in `vcontext` a register or upvalue form means the **container held
+there**, in `vregs` the register or upvalue **itself** — the ambiguity the typed
+form removes.
+
+| form | means | accepted by |
+|---|---|---|
+| `n` | register `n` of the frame a handler is stopped in (its prototype, every activation) | vcontext, vregs, vpc |
+| `{register = n [, proto = P] [, name = s]}` | register `n` of every activation of `P` | vcontext, vregs, vpc |
+| `{upvalue = n [, proto = P] [, name = s]}` | upvalue `n` (1-based) of every closure of `P` | vcontext, vregs, vpc |
+| `{local = "x" [, proto = P] [, name = s]}` | the register of local `x` in `P` (needs `-g2`), **while `x` is live**: before the local's scope starts its register holds a call's temporaries or what an earlier frame left there, so a container rule matches nothing there, and a register vreg is read and written only in scope — and by the instruction that initializes it | vcontext, vregs, vpc |
+| a table or buffer, or `{t, name = s}` | that object, by identity | vcontext |
+| `{t, key [, name = s]}` | one table slot | vregs, vcontext |
+| `{b, offset, width [, name = s]}` | a byte range of a buffer | vregs |
+| `{fn, index}` | upvalue `index` of closure `fn` | vregs |
+| a function | each of its upvalues | vcontext |
+
+`P` is a Lua function, a profile address string (`"000001F3A2B0C8D0"`, this run
+only), or a **fingerprint** table — `{sizecode=, maxstack=, params=, vararg=,
+nups=, sizek=, sizep=, name=}`, any subset — matched against every prototype as
+it first runs. Without `P`, the location refers to the prototype a handler is
+stopped in.
+
+### What becomes symbolic
+
+Per instruction, before it executes (its results are committed with their real
+values at the next step at the same call depth):
+
+- **Registers.** `MOVE`, arithmetic, `CONCAT`, `NOT`/`MINUS`/`LENGTH`,
+  `AND`/`OR`, the K forms: a node when any input is T-sym.
+- **Tables.** A load from a context table is a vread; from any other table, a load
+  node whose inputs are the table, the key and — if a T-sym was stored at that
+  slot — the stored node (so values pass through the VM's scratch tables), and
+  the write the slot's value came from. A store into a context table is a
+  vwrite; into any other table (one that came out of a vreg included), the slot
+  is shadowed and its history records the write.
+  A `__index`/`__newindex` written in Lua runs as traced code and receives its
+  operands' symbols as parameters; its return is the load's value.
+- **Upvalues.** Shadowed whether open (the stack slot) or closed (the upvalue
+  itself); values captured by `CAPTURE VAL` are shadowed on the new closure.
+- **Globals.** A declared global is matched by name wherever code reads or
+  writes it: `GETGLOBAL`/`SETGLOBAL`; `GETIMPORT` (`a.b.c` with `a` declared is
+  a vread of `a` and one load per further name); an index of an **environment
+  table** — the running closure's environment, the thread's globals, or a table
+  either reaches through `__index` — so `getfenv().x` and `getgenv().x` are
+  reads of `x`; and `rawget`/`rawset` on such a table. A field of the same name
+  in any other table is not the global.
+- **Declared slots through the raw functions.** `rawget(t, k)`/`rawset(t, k, v)`
+  on a declared `{t, k}` slot are a vread/vwrite, the same as `t[k]`.
+- **Calls.** [The call rule](#the-model) decides whether a call is an event. A
+  concrete call is a boundary: its results are the call (`r37_2526` in the
+  listing). A Lua call is transparent: arguments flow into the callee's
+  parameters (varargs too), the callee is traced, and its return symbols flow
+  back — joined to a call node, so a statement using the result shows the call.
+  A result the callee returned **concrete** stays concrete, with the callee's
+  history behind it: a VM helper's `return select("#", ...), {...}` hands back
+  a count the interpreter loops on, and that loop is not a symbolic jump.
+  For the VM's own use of a builtin — a callee that is concrete — the engine
+  models `unpack`/`table.unpack`, `select`, `rawget`, `setmetatable`, `assert`,
+  `pcall`/`xpcall`, and `rawset`, `table.insert` and the `buffer.read*`/`write*`
+  accessors on a declared container or a registered buffer or range: they move
+  vregs (*plumbing*), so their effect is in the vreads and vwrites they produce
+  rather than in a call statement. `rawset` and `table.insert` into anything
+  else are ordinary native calls. `select("#", ...)` is a count, never
+  symbolic. When the *virtual program* calls the same builtin (the callee is a
+  T-sym), it is an ordinary call.
+- **The `debug` library.** See the next section.
+- **Branches.** A conditional jump with a T-sym condition is a concrete event;
+  the instructions after it are attributed to it until the next one.
+- **Everything else** writes concrete values and clears its destinations' shadows.
+
+Every shadow remembers the value it was made for. A slot overwritten by anything
+the engine did not decode — a C function, an error unwind, a handler editing a
+register — no longer holds that value, and is concrete again.
+
+#### The `debug` library is not a way around it
+
+`debug.setlocal` and `debug.setupvalue` change a register or an upvalue without
+any instruction writing it, and `debug.getlocal`/`getupvalue` read one without
+any instruction reading it. Untracked, a VM could move a vreg's value through
+them and the engine would see neither the read nor the write. So the engine
+models them (the guest's own calls; a handler's calls are the operator's and are
+not traced):
+
+| call | when the slot it names... | becomes |
+|---|---|---|
+| `debug.getlocal(level \| fn, n)`, `debug.getstack(level, i)` | holds a T-sym | a T-sym: the value returned carries the slot's symbol (through a `debug.getlocal(name)` move node when `moves` is on) |
+| | is a declared vreg | a vread of it |
+| `debug.getupvalue(f, i)` | holds a T-sym / is a declared vreg | a T-sym / a vread, as above |
+| `debug.getlocals(level \| fn)`, `debug.getupvalues(f)` | per local / upvalue | the table's entries carry each slot's symbol |
+| `debug.setlocal(level \| fn, n, v)`, `debug.setstack(level, i, v)`, `debug.setupvalue(f, i, v)` | holds a T-sym | a **concrete event**: a statement `debug.setlocal(name) = <v>` is output, with `v`'s history |
+| | is a declared vreg | a vwrite of it |
+| | holds nothing symbolic | transparent: the slot takes `v`'s symbol, as a `MOVE` into it would |
+
+The slot is found as the VM finds it: the frame a level names or the innermost
+frame running `fn`, the local live at that frame's pc (`luaF_getlocal`), the
+upvalue's open stack slot or its closed value. `debug.getupvalue` follows the
+executor convention — one result, the value — so the symbol is that result;
+`debug.getlocal`'s is the second (`name, value`).
+
+### Branch exploration (`symbolic.jcc`)
+
+The not-taken side of a jump is run **for real, in place**: the engine snapshots
+the thread, points the jump's frame at the other target, runs the interpreter
+re-entrantly from inside the step hook, and when the path ends puts everything
+back exactly — then the program takes its real side. What the path symbolized is
+kept, marked `speculative` with its exploration id, and attributed to the jump.
+
+**What is restored.** The thread's whole stack, every CallInfo, `top`/`base`, the
+C-call counters, status, `namecall`; every table the path wrote — through any
+instruction, any `__newindex` chain, or a mutating builtin (`table.insert`,
+`remove`, `sort`, `move`, `clear`, `freeze`, `rawset`, `setmetatable`) — restored
+to its exact **layout** (array and hash sizes, node order, free pointer,
+metatable, readonly flag), so `#t` and `pairs` order are unchanged; every buffer
+the path wrote; every closed upvalue it wrote, and open upvalues on other
+threads' stacks; upvalues it opened are closed and unlinked, and ones it closed
+are reopened. The engine's own shadows are journaled and rolled back too. The GC
+does not run during the path, the interrupt (the scheduler, deadlines) is held
+off, and timers neither count the path's instructions nor fire on it.
+
+**What a path may not do.** Anything whose effect lives outside that state:
+
+| the path... | outcome |
+|---|---|
+| calls a C function not known to be pure or mutating-and-restorable | replaced by a stub returning nothing, the call recorded as `skipped` (or the path ends, with `skipimpure = false`) |
+| calls `print`, `task.*`, coroutines, Instance methods, `math.random`, hooked functions... | as above |
+| enters debugger code (a hook body) | ends: `debugger-code` |
+| stores into userdata/strings/vectors/buffers by index, or into a table whose `__newindex` is a C function | ends: `userdata-store` / `c-newindex` |
+| returns from the frame of the jump | ends: `return` (after symbolizing the return) |
+| raises | ends: `error`, with the message |
+| runs `limit` instructions | ends: `limit` |
+| (the jump's outcome needs a metamethod or a generator to decide) | not explored: `undecidable` |
+
+Pure builtins are all of `string`, `math` (except `random`/`randomseed`),
+`bit32`, `utf8`, `vector`, the `buffer` reads, `table.concat`/`pack`/`unpack`/
+`find`/`create`/`clone`/`maxn`/`getn`/`isfrozen`, and `type`, `typeof`,
+`tostring`, `tonumber`, `rawequal`, `rawlen`, `rawget`, `next`, `ipairs`,
+`pairs`, `select`, `getmetatable`, `getfenv`, `newproxy`, `error`, `assert`;
+add more with `options({ pure = {...} })`.
+
+**Nested exploration.** With `symbolic.jcc(LX, count, nested_max)` a symbolic jump
+met on an explored path is explored too, from that path's state: the explored
+side of the explored side. `nested_max` is how many such levels: `0` explores
+the run's own jumps only. Each nested path snapshots the path it is on and puts
+it back when it ends, so the outer path carries on exactly where it was. Past
+`nested_max` a path takes its jumps as they fall, until its `count` runs out —
+in `decompile` such a jump is `-- jcc: the run went where ... (the other side
+was not explored)`. `explored()` says where each one ran (`level`, `parent`),
+and `symbolic.decompile(LX)` nests the `if` blocks of the sides not taken the same
+way — so three levels of branches reached only down untaken sides come out as
+three nested blocks. `tests/symbolic_jccnest_runtime.cmake` runs one program at
+`nested_max` 0, 1 and 2 and requires each to see exactly as deep as it may.
+
+**An error ends a path, not the run.** Whatever a path raises — a stubbed call's
+missing result, arithmetic on a register the real run never filled — ends that
+exploration (`ended = "error"`, with the message) and the program goes on as it
+would have. A path that stops part-way still shows the shape of what it reached.
+
+`tests/symbolic_rollback_runtime.cmake` explores every branch of a guest whose
+untaken sides reshape tables, write globals, upvalues and buffers, swap
+metatables, create closures, call `print`/`math.random`/`task.spawn`/coroutines,
+and fail — and requires its output to be byte-identical to a run with no
+debugger. It found that `table.move` with an explicit `nil` destination writes
+argument 1; every table and buffer argument of a mutating builtin is saved now.
+
+### Callback inspection (`symbolic.callbacks`)
+
+A VM that hands a virtual function to the host — an event handler, a hook, a
+deferred task — leaves the VM there: when the host calls it, the VM is entered
+again with new state, and context crosses with the arguments. A run that never
+fires the event never shows that code. So with `symbolic.callbacks(LX, count,
+nesting_max)`, every Lua function passed to a C function is **run as soon as
+it is handed over**: with no arguments, as an exploration of up to `count`
+instructions, with exactly the rollback a branch exploration has. What it
+symbolizes is kept and attributed to the call that received it; then
+everything is put back and the program goes on — the program's output is
+byte-identical to a run without it.
+
+- **Which calls.** Any C function the program calls with a Lua function among
+  its arguments — `hookfunction`, `coroutine.wrap`, `task.spawn`/`delay`,
+  `signal:Connect`, `setmetatable` with a method, anything. Builtins that call
+  the function right away anyway (`pcall`, `xpcall`, `table.sort`, the pure
+  library) are left out: it runs for real. Debugger functions are never probed.
+- **Nesting.** A callback registered inside a probe is probed in turn, inside
+  it, `nesting_max` levels deep (`0`: only the ones the run registers); past
+  that it is left alone.
+  Jumps inside a probe are explored under the `jcc` rules, so a handler's
+  branches come out too.
+- **Errors.** A probe that raises ends there — `explored()` says `ended =
+  "error"` with the message — and the program carries on as it would have.
+  What the probe reached before the error is still output.
+- **Output.** A callback that symbolized something is written into the call
+  that received it, as a function: `R8 = R7(function(...) ... end)`. One that
+  symbolized nothing is `function(...) end`. A call that is no event by itself
+  is output only when its callback symbolized something.
+
+`tests/symbolic_callbacks_runtime.cmake` hands a toy VM's virtual functions to
+`coroutine.wrap`, which never calls them, with `callbacks(count, 1)`: a level-1
+handler with a branch of its own (explored inside the probe), a level-2 handler
+it registers, a level-3 one past `nesting_max` (never run), a handler that
+raises, and a plain function with nothing symbolic in it.
+
+### Output
+
+`symbolic.symbolized(LX)` returns entries `{ info, payload }`:
+
+| `info` field | meaning |
+|---|---|
+| `seq` | execution order (global, all threads) |
+| `kind` | `vread`, `vwrite`, `op`, `load`, `store`, `call`, `jcc`, `return`, `origin`, `move`, or `history` (with the operation in `label`: `load`, `add`, `index`, `call`, ...) |
+| `virtual` | `true` for a T-sym entry, `false` for a history entry |
+| `dest`, `version` | the register it wrote and which write of it (`"R3"`, `2`) |
+| `object`, `slot`, `slotversion` | the table or buffer it wrote (`"T3"`, `"B4"`, `"Stk#5"`), the slot (`"T3[13]"`, `"T3[\"name\"]"`; a buffer's is the first bit it wrote, `"B4[96]"`) and its index in that slot's history |
+| `opcode`, `pc`, `line`, `proto`, `address` | the Luau instruction, and its address in its prototype's code |
+| `closure`, `depth`, `frame`, `thread` | where it ran: closure address, the Luau call depth, activation serial, thread |
+| `vpc`, `vfunc` | the virtual pc and virtual function (with `symbolic.vpc`) |
+| `vframe` | the activation of the frame the vpc rule matched (its frame serial) |
+| `deps` | the seqs of the entries it consumed, history included |
+| `operands` | in order: `{ seq = n [, result = k] }` for a symbolic operand (`result` = which return of a call), `{ value = "..." }` for a concrete one; either with `register`/`version` (the state read, `R5`/`2`), `history` (the entry that state came from) or `slot` (an object slot read, `T3[13]`, at `version`) |
+| `vreg`, `container` | for a vread/vwrite: its label (`Stk[3]`, `Env.print`, `Mem[4]:u32`, `debug.setlocal(b)`) and container id |
+| `value` | the value read, written, loaded or returned |
+| `label` | callee / operation / method name, for other kinds |
+| `object`, `key` | for a vread/vwrite: the table or buffer itself (while it lives) and the slot's key (a number, string or boolean) |
+| `event` | `true` on the C-symbolic event itself — the entry its walk started from; the others are its history |
+| `jcc`, `branch`, `first` | the symbolic jump this was reached from, `"taken"`/`"fallthrough"`, and the first entry made in that scope |
+| `jccpc`, `scopepc`, `jccdepth`, `jccframe` | the [scope](#the-model) in Luau's terms: the jump's instruction, the instruction control went to, and the level and activation the jump ran at |
+| `taken`, `target`, `fallthrough` | for a jcc: the outcome and both targets (instruction indices) |
+| `calleeframe` | for a call into Lua: the activation it created |
+| `speculative`, `exploration` | produced on an explored path |
+| `real` | an instruction run in real mode ([`vmexit`](#symbolicvmexitlx--was-it-already--symbolicvmenterlx--was-it)) |
+| `skipped`, `plumbing`, `hoststore` | a stubbed call; a builtin the VM moved vregs with; a store a C `__newindex` received |
+| `inverted` | for a jcc: the jcc callback inverted it (`"!"`), so `taken` is the side the program was not going to take |
+
+`payload` is the instruction as annotated assembly
+(`ADD R8 R9 R10 ; + #3, #4`) or, with format 0, its bytes (4, or 8 for a
+two-word instruction).
+
+### Decompiled output (`symbolic.decompile`)
+
+`symbolic.decompile(LX [, { minblock = n }])` turns those entries into Luau, through
+the same AST and declaration pass as [`--decompile`](../README.md). **It does not
+use the call depth.** Inside a VM there is none: everything is one dispatch
+loop, and a virtual call only moves the virtual pc to the start of the callee.
+So the structure is rebuilt after the run from the log alone (the owner's
+design, 2026-10-11):
+
+- **The log.** Every emitted entry is an instruction (a `history` entry is not,
+  unless real mode made it one). A statement — a vwrite, a call, a jcc, a
+  return, a store a C `__newindex` received — with the instructions made for it
+  since the statement before it is one step, weighing that many instructions.
+  The statements of the run, and of each explored path, are in execution
+  order.
+- **Functions.** A block of `minblock` (default 20) or more instructions that
+  occurs two or more times in the run **exactly the same** — the same
+  operations on the same virtual registers and constants; the values flowing
+  in may differ, and which table instance a register file or an argument pack
+  is does not count — is a function, `F<n>`, numbered by when the run first did
+  it. It is printed once; every copy, the printed one included, becomes a call.
+  What the block reads from before it are its parameters (`arg1, ...`, passed
+  as each copy had them, and a constant that differs between copies is one
+  too); what the code after a copy reads from inside it are its results
+  (`local F3_2, F3_2_2 = F3(...)`, the function ending in `return`). A block
+  never starts with a jcc: a jcc just before the function's code stays above
+  the call. Only the run's own log decides what repeats — an explored path
+  re-runs the code after its jcc, so a block the run did once would look
+  repeated — but a copy on an explored path is a call all the same. Longest
+  blocks are taken first; a shorter one repeated inside the printed copy of a
+  longer one becomes a call inside it.
+- **Loops.** The same block back to back, each copy split from the next by the
+  same jcc, is one loop on that jcc's registers:
+  `repeat <one iteration> until not (<what held at the jcc>)`, with a comment
+  giving the iteration count. An iteration shorter than `minblock` still makes
+  a loop when enough of them run back to back to make two blocks of
+  `minblock`. Copies back to back with no jcc between are calls, not a loop.
+  Loops are found first, inner ones before the loops around them.
+- **JCCs.** A symbolic jump may be the VM's own (an opaque predicate) or the
+  virtual program's, and nothing tells the two apart, so the run's own side is
+  not wrapped in an `if`: the listing simply goes on the way the run went. When
+  the other side was explored, that path is
+  `if not (<what the jcc evaluated to>) then <the code that ran there> end`,
+  after a comment saying it is a jcc evaluation up to the probe's limit, and
+  nested as the explorations nested (a double negation is folded):
+
+  ```lua
+  -- jcc evaluation, up to the limit: the side not taken; ended: return after 22 instruction(s)
+  if Stk0 < 2 then
+  	return Stk0
+  end
+  ```
+
+  One that was not explored is
+  `-- jcc: the run went where R1 < R2 (the other side was not explored)`.
+- **Registers.** A register file printed in one place only — a Luraph
+  activation's own, inside the function it ran — is that place's locals
+  (`local Stk3`). One printed in several places — a flat VM's single register
+  file, or a caller's that a function's block writes and the code after the
+  call reads — is the VM's state, so its registers are globals (`R10`).
+- **Containers.** A slot of a container reached through an upvalue — shared by
+  every activation, like the virtual upvalues or the globals — stays indexed
+  (`Up[0]`, `Env.print`); a declared global is itself (`counter`); a buffer vreg
+  is a local named after its range (`Mem_4_u32`).
+- **Calls.** A C call used once is written where it is used (`print(V1)`),
+  otherwise named by its site with all its results
+  (`local r37_2526, r37_2526_2 = Stk6(Stk7, Stk8)`) — and so is one a function
+  takes or returns, so that it runs where it ran. A call a path did not perform
+  is followed by `-- (probe: not performed)`; a closure the VM built is `V<n>`
+  (the virtual function, by first appearance); a `debug` write is the call it
+  was (`debug.setlocal(b, V1 + 1)`).
+- **Returns.** The virtual program's own return is a comment where the run went
+  on past it (`-- returns Stk1`); at the end of an explored path or a callback
+  it is the `return` it was.
+- **Callbacks** are functions in the call that received them
+  ([Callback inspection](#callback-inspection-symboliccallbacks)).
+
+The header says how much was found:
+`-- symbolic.decompile(LX): 740 entries, 60 statements; 1 function(s) and 1 loop(s) rebuilt from blocks of 20+ instructions repeated; 0 probe(s)`.
+The result parses: every test that writes one runs it back through
+`--decompile`, and `tests/symbolic_repeat_runtime.cmake` runs one — a flat VM's
+— and requires it to print what the program printed.
+
+### Events: `jcc`, `symjcc` and `timer`
+
+`xdebug.connect("operation", cb, "jcc")` fires on every conditional change of
+control flow (the fifteen jump forms, both numeric for-loop tests, the generic
+for-loop test, `CMPPROTO`); `"symjcc"` only on those whose condition is a T-sym.
+Both put a `context.jcc` table on the context: `pc`, `target`, `fallthrough`,
+`taken` (predicted, absent when a metamethod or generator decides it),
+`symbolic`, and `levels` — the [VM levels](#vm-levels-nested-vms) it is
+symbolic at (`{1}`, `{2}`, `{1, 2}`; `symbolic` is true when any is). Call
+`symbolic.jcc(LX, limit)` there to explore it at level `LX`. For whole-program
+exploration prefer the `autojcc` option: it explores natively, with no handler
+per jump.
+
+`xdebug.connect("timer", cb, "clock" | "count", amount)` is the way to bound a
+run; it is described with the other connect kinds in
+[`connect("timer", ...)`](#timers). For symbolic
+execution what matters is the order: a timer for an instruction is checked only
+after every registration's handler for it has run **and** any exploration
+scheduled for it has finished, so a timer handler sees the output complete up to
+that instruction, and `fexit` from it ends the run with nothing half-done.
+
+### Performance
+
+Measured 2026-10-10 on a 27-million-instruction loop whose accumulator is
+live for the whole run. This is the worst case: every instruction is a write,
+and none of the history can be let go.
+
+| mode | time | vs `--debugger` |
+|---|---|---|
+| no debugger | 0.09 s | — |
+| `--debugger`, nothing registered | 0.80 s | 1.0x |
+| `accelerate`, history cut at the horizon (`spill = false`) | 11.2 s | 14x |
+| `accelerate` (the default: past half its memory, history goes to disk) | 18.8 s | 24x |
+
+In the default run, 24 million entries were freed by count and 1.5 million were
+written to disk. The IronBrew fixture devirtualizes in 0.24 s. The
+history is the extraction, so there is no cheaper mode that still recovers
+anything. To keep the cost to the VM, enable the engine from the hook that
+captures the vregs rather than at the start of the run. A *wrong* context guess
+that makes the VM's dispatch symbolic is the other expensive case, because every
+instruction then makes a T-sym node. Profile first (the profiler does not need
+the engine enabled), and put a timer on any run you are not sure ends.
+
+### Pitfalls
+
+- **Inlining.** At `-O2` (the default, as on Roblox) Luau inlines small local
+  functions into their callers; an inlined function's prototype never runs, so no
+  rule naming it matches. Obfuscated VMs are rarely small enough; your own test
+  programs are. Call them through a table, or run with `-O1`.
+- **Addresses change every run.** Use fingerprints across runs.
+- **A rule names a register, not a local.** If the VM reuses the register for
+  something else, the rule follows the register. `{local = ...}` resolves to the
+  register live at the stopped pc.
+- **Super-operators.** An obfuscator that fuses several virtual instructions
+  into one handler advances its pc inside the handler; attribution follows the
+  pc value at each node, so a fused handler's statements spread over consecutive
+  vpcs as they should.
+- **`-O2` folds.** A constant upvalue or local may be folded into the code that
+  uses it; writing it then changes nothing (the same effect as for
+  `debug.setlocal`).
+- **Explorations are paths, not proofs.** A path runs with the real state of the
+  moment; a stubbed impure call returns nothing, so a path that depends on its
+  result usually ends in an error. That is expected.
+- **An empty output is not "nothing ran".** Output only exists at concrete
+  events. A binding that never makes a vwrite, a C call with a symbolic
+  register, or a symbolic jump produces nothing however much it tracked; check
+  `stats().nodes` (tracked) against `stats().symbolized` (output) before
+  concluding the context is wrong.
+- **A timer cannot interrupt C.** Timers are checked on guest instructions. A
+  guest sleeping in `task.wait` or inside one long C call runs none, so a clock
+  timer fires on its first instruction afterwards, not at the deadline.
+- **Where history stops.** It stops at a value written by a C function other
+  than the table and buffer library, and at a value passed between coroutines.
+  It stops at a buffer written by `buffer.writestring` with a number instead of
+  a string, and past 4,096 slots in one `table.insert`/`remove`/`move`/`sort`/
+  `clear`. With `spill = false` it also stops at anything past the horizon
+  (`#seq`). The 65,536 most recent table slot writes and closed upvalues are
+  kept as roots, and older ones lose their link. When more than 65,536 runs of
+  buffer bits are live, the buffers written longest ago lose theirs.
+- **The disk store grows with the run.** Stored history is never rewritten:
+  what a long run stores stays on disk until the process exits. A walk deep
+  into stored history reads segments back one at a time, which is disk-bound;
+  `stats().segmentloads` says how often it happened.
+- **History starts when the engine is enabled.** `accelerate(true)` records
+  every write from that instruction on, bound or not. Enabled at the start of
+  the run, it also records the way into the VM. Enabled from the hook that
+  captures the vregs, it does not. `accelerate(false)` clears it.
+- **Every level is a whole engine.** Each [VM level](#vm-levels-nested-vms)
+  runs on every instruction and keeps its own history: two levels cost about
+  twice one, in time and in memory (`memory` is per level). A level's callback
+  builds a full context each time it is called — once per instruction that
+  C-symbolized something there — so on a level with a lot of output it is the
+  callback, not the engine, that dominates. Remove it (`csymcb(LX, nil)`) once
+  it has found what it was looking for.
+
+### The engine's invisibility
+
+`symbolic` is held in the registry, in the debugger's memory category, and placed
+into the debugger's environment explicitly, exactly like `xdebug`; the guest
+cannot name it, enumerate it, find it with `getgc`, or reach it through
+`debug.getregistry()`. `tests/debugger_stealth_runtime.cmake` runs its attacker
+a fourth time with the engine accelerating, profiling and exploring, and requires
+all 338 observations to match a run with no debugger. An exploration leaves no
+trace in program state — the rollback test proves that — but it does take time,
+and strings it interns are allocated in the debugger's category (timing and GC
+accounting, outside the threat model, as for the debugger itself). Modelling the
+`debug` library reads the guest's calls; it never changes what they return or
+write.
+
+### Worked example: IronBrew 2
+
+`tests/fixtures/symbolic_ironbrew_obfuscated.lua` is IronBrew 2.7.0's output for
+`symbolic_ironbrew_source.lua`; `symbolic_ironbrew_setup.luau` devirtualizes it
+using only what a profile run reported (see its header), and
+`tests/symbolic_ironbrew_runtime.cmake` checks the listing, which the setup
+writes with `writefile` from `xdebug.fend`. Parts of it, next to the source:
+
+```lua
+-- source                               -- symbolic.decompile(1)
+repeat                                  -- loop: 15 iterations of the same 5 instructions, split by a jcc; it went on while not (Stk13 < 20)
+  acc2 = acc2 - 3                       repeat
+until acc2 < 20                             Stk13 = Stk13 - 3
+                                        until Stk13 < 20
+
+local c = 0                             -- F11: 20 instructions, called 2 times
+return function(step)                   function F11()
+  c = c + (step or 1)                       local Stk0 = Stk10
+  return c                                  local Stk1 = Up[0]
+end                                         -- jcc evaluation, up to the limit: the side not taken; ...
+                                            if not Stk0 then
+                                                Stk2 = 1
+                                                Stk1 += Stk2
+                                                Up[0] = Stk1
+                                                V6_Stk_0 = Stk1
+                                                Stk1 = Up[0]
+                                                return Stk1
+                                            end
+                                            Stk2 = Stk0
+                                            Stk1 += Stk2
+                                            Up[0] = Stk1
+                                            V6_Stk_0 = Stk1
+                                            Stk1 = Up[0]
+                                            -- returns Stk1
+                                        end
+```
+
+The loop came from an explored path, where it ran 15 times; on the run it ran
+five times, short of two blocks of 20 instructions, so it stays unrolled there.
+`Up[0]` is the virtual upvalue `c`, shared by every activation; `V6_Stk_0 =
+Stk1` is IronBrew's upvalue proxy writing the captured `c` back into
+`counter`'s (virtual function V6's) register file; `step or 1` is the jcc on
+`Stk0`, whose other side was explored. The counter ran its block twice the
+same way (`c(5)`, `c(10)`), so it is a function; `c()` took the other side
+and is not a copy.
+
+`fib(10)` is recursion, and only exact copies make a function: each `fib(k)`
+does a different amount of work, so there is no single `fib`. What repeats is
+each whole subtree, `fib(8)` twice, `fib(7)` within it and once more, and so
+on: functions `F1` to `F9`, each calling the smaller ones, with each descent
+down `n - 1` fused into a loop on `n < 2`:
+
+```lua
+repeat
+	local Stk1 = Up[0]
+	local Stk2 = Stk0 - 1
+	r6_1615 = Stk1(Stk2)
+	Stk0 = Stk2
+	-- jcc evaluation, up to the limit: the side not taken; ended: return after 22 instruction(s)
+	if Stk0 < 2 then
+		return Stk0
+	end
+until Stk0 < 2
+```
+
+`r6_1615 = Stk1(Stk2)` is the virtual program calling its own virtual
+function: IronBrew's `CALL` handler calls the closure the VM built, before the
+callee's code (which follows it in the log, as the callee ran).
+
+### The tests that pin it
+
+| test | pins |
+|---|---|
+| `symbolic-api` | every routine above does what this section says (33 checks), including that `decompile()` parses, `compile()` is the same, and `assemble` is gone |
+| `symbolic-calls` | the call rule (C-closure + T-sym register; a constant `print` and a discarded Lua call never appear; a used Lua call appears inside its statement) and the `debug` get/set modelling |
+| `symbolic-timer` | `count` and `clock` timers end an endless run, and the listing survives the `fexit` |
+| `symbolic-threads` | 300 coroutines each get an engine, and lose it when collected, while their output stays |
+| `symbolic-spill` | under a 2 MB budget, most of a 90,000-entry history goes to disk in 64 KB segments and comes back when the walk reaches it; the output is identical to keeping it all in memory; the files are gone after the run. The same context declared at a second level: it spills to its own segments and C-symbolizes exactly what level 1 does |
+| `symbolic-history` | `symbolic.history` names registers `R7` (another activation's `R7/17`), with no call depth. Slices reach back to constants. Table-index histories (`T3[13]: load(R7[3])[0]{1}`) and per-bit buffer histories (a read inside a write, a read over two writes, `writebits`) are in their format. `table.sort`/`remove`/`move` write slots, including `load(nil)`. A store into a vreg's table is not an event but is in the slice that reads it. A branch nothing used is kept apart; nothing is emitted twice. Replaced states are freed by count and never while reachable (`SYMBOLIC_RCCHECK`). `history = false` is refused, and disabling the engine clears the history. |
+| `symbolic-scope` | per-level scopes: inherited by a callee, untouched by its jumps, the caller's again after the return; an explored side is the jump's other branch |
+| `symbolic-globals` | every descriptor type parses; a declared global through `GETGLOBAL`/`SETGLOBAL`, the environment table, `rawget`/`rawset` and `GETIMPORT`; `vcontext_update` moving it and `nil` voiding it |
+| `symbolic-rollback` | explorations leave the program byte-identical to a run with no debugger |
+| `symbolic-toyvm` | a hand-written VM, devirtualized with both table and register contexts |
+| `symbolic-ironbrew` | the IronBrew 2 devirtualization above, written with `writefile` from `fend` and parsed back: functions from repeated blocks, fib's descents and the source's `repeat` as loops; no store into a table the virtual program holds in a vreg is a statement |
+| `symbolic-jccnest` | `jcc(count, nested_max)` at 0, 1 and 2 explores exactly as deep as it may (0: the run's own jumps only), each side not taken a nested `if not (<what held>) then ... end`, and the program is unchanged |
+| `symbolic-jcccb` | the jcc callback: `true` explores as configured, `false` nothing, `{limit, nested_max}` for a failed key check (found with `csymlist`) runs the program behind it to its end and is asked again on the path with the limits it gave; `"!"` inverts the key check on the run (the guest prints its program's output, the entry is `inverted`, the listing says so) and a comparison only `__lt` decides (the negated comparison runs); `csymlist` by position and by `last`, from 0, matches `symbolized` |
+| `symbolic-levels` | a VM inside a VM: L2 declared from inside L1's `csymcb` callback, from L1's vwrite of the inner register file (`object`, `key`, `rawvalue`, before the store runs); each level's output names only its own context (L1: the 27 dispatch jumps; L2: the inner program's one jump and two prints); each callback gets every entry once, each on exactly one event's pathway; real mode per level; `decompile(2)` is the inner program and prints what the guest printed; levels are made in order and every routine names one |
+| `symbolic-poison` | `tsym_remove` takes a junk slot out of a level's context (no vread, vwrite or format call left) and a register out of T-sym (its print is no event); `rh_poison` on a table slot with `void` 0, 1 and 2 and on a register by name surfaces exactly the walk's whole, before or after side; the callback sees each walk's full pathway by status, and `history` the voided part (`~`) while it runs |
+| `symbolic-repeat` | a flat VM (a virtual call only moves the pc): its function and its loop are rebuilt from repeated blocks, a jcc before the function's code stays above the call, copies back to back with no jcc are two calls, registers are the VM's shared state; the listing, run, prints what the program printed; at `minblock` 30 nothing repeats and it still does |
+| `symbolic-callbacks` | callback inspection: probes, a branch inside one, the nesting limit, a probe that raises, the empty callback; `callbacks(0)` probes nothing |
+| `debugger-lifecycle` | `end`/`onend` for finished, errored and suspended threads; `fend` once, after deferred work; `fexit` calling `fend` with its reason |
+| `symbolic-realmode` | `vmexit`/`vmenter`: every real-mode instruction an event as it ran, its writes indexed continuously and leading nowhere, nothing outside real mode reaching into it |
+| `symbolic-luraphshape` | a toy VM shaped like Luraph 14.7: a self-patched opcode and constant read as code (`"code"`; the control run without it shows the symbolic dispatch), the vpc rule on a wrapper suspended in `pcall(interpreter)` when the engine was enabled (its activation has a serial; its helper's `...` is not its argument), a helper's concrete count staying concrete, and a virtual function the host enters twice as a metamethod being both runs, each with its return; the listing parses; `only = { main }` keeps the other function's events out while main's statements stay |
+| `debugger-stealth` | the guest cannot observe the engine (338 observations) |
+| `hook-live-frame` | a function hooked while it runs (from a callee, or suspended in a coroutine) finishes as itself and later calls reach the hook; inside a debugger hook, `debug.info(2, "f")` is the function that called the hooked one |
+| `hook-forward` | a concealed hook on each of `getfenv`, `setfenv`, `debug.info`, `debug.getinfo`, `debug.traceback`, `error`, `assert` that forwards `orig(...)` leaves the guest's output unchanged |
