@@ -230,6 +230,8 @@ struct Entry
     const void* vfunc = nullptr;
     std::uint64_t vframe = 0;
     std::uint64_t exploration = 0;
+    // the output table it is in: its thread's number (ThreadState::outputThread)
+    std::uint32_t thread = 0;
     std::vector<std::pair<std::uint64_t, std::string>> operands;
     std::vector<std::uint16_t> parts;
     std::string label;
@@ -585,6 +587,9 @@ struct Pending
         serial = 0;
         opcode = -1;
         writes.clear();
+        foreignWrites.clear();
+        foreignHistWrites.clear();
+        noTsym = false;
         call = luaCallee = entered = false;
         callee = nullptr;
         funcSlot = -1;
@@ -627,6 +632,11 @@ struct Pending
     std::uint64_t serial = 0;
     int opcode = -1;
     std::vector<WriteRec> writes;
+    // A callback probe's thread writing a register of the thread that
+    // registered it, through an upvalue open on that thread's stack: the
+    // T-sym writes and the history writes, by the thread they land on.
+    std::vector<std::pair<lua_State*, WriteRec>> foreignWrites;
+    std::vector<std::pair<lua_State*, WriteRec>> foreignHistWrites;
 
     // calls
     bool call = false;
@@ -674,6 +684,9 @@ struct Pending
     // call returns, with its name (getlocals keys values by name too).
     bool tableResult = false;
     std::vector<std::pair<std::string, SymId>> tableSyms;
+    // symbolic.tsym_reset ran while this instruction was in flight: what it
+    // writes carries its history, and no T-sym
+    bool noTsym = false;
 
     // History: the writes of this instruction's registers that no T-sym
     // covers; the node a call's results come from; the history of a call's
@@ -837,6 +850,17 @@ struct Current
 struct ThreadState
 {
     std::uint32_t ordinal = 0;
+    // *** EACH THREAD HAS ITS OWN C-SYMBOLIC OUTPUT TABLE. *** (owner,
+    // 2026-10-12) Its number among them: 1, 2, ... in the order the threads
+    // first C-symbolized something; 0 until then. symbolic.decompile(LX)
+    // returns one program per number.
+    std::uint32_t outputThread = 0;
+    // A callback probe's thread: the thread that handed the function to C
+    // (an upvalue open on its stack is one of its registers), and the run's
+    // thread at the bottom of that chain (whose output table the probe
+    // writes into, and whose debugger session asks its callbacks).
+    lua_State* registeredBy = nullptr;
+    lua_State* home = nullptr;
     // The deepest depth that may hold a valid pending record.
     int pendingTop = -1;
     // The deepest depth whose frame record may still be a live frame.
@@ -998,6 +1022,8 @@ struct Exploration
     // a callback probe: the call that received it and which argument it was
     std::uint64_t callSeq = 0;
     int argument = 0;
+    // the output table what it symbolized is in (its run's thread)
+    std::uint32_t thread = 0;
     std::uint64_t jccSeq = 0;
     const Proto* proto = nullptr;
     int pc = -1;
@@ -1262,12 +1288,19 @@ struct Spec
     // itself included
     int jccLevel = 0;
     int callbackLevel = 0;
-    // What the jumps met on this path are explored with: they are while
-    // jccLevel <= nestLimit, for autoLimit instructions. A path the jcc
-    // callback gave its own {limit, nested_max} hands them to everything
-    // inside it; any other inherits its parent's (the options, from the run).
-    int nestLimit = 0;
-    int autoLimit = 0;
+    // *** WHAT IS EXPLORED INSIDE THIS PATH. *** A jump met on it is explored
+    // while jccLeft > 0, a callback handed to C on it probed while cbLeft > 0,
+    // each for innerLimit instructions, and that path gets one level less of
+    // its own kind. The budget comes from what started the outermost path --
+    // symbolic.jcc's (limit, cb_nested_max, jcc_nested_max) for a jump of the
+    // run, symbolic.callbacks' for a callback the run registered -- or from
+    // the jcc callback's {limit, cb_nested_max, jcc_nested_max}, which hands
+    // it to everything inside that path.
+    int innerLimit = 0;
+    int cbLeft = 0;
+    int jccLeft = 0;
+    // the thread the path runs on: the jump's own, or a callback probe's
+    // thread of its own
     lua_State* L = nullptr;
     int depth = 0;
     int limit = 0;
@@ -1331,19 +1364,23 @@ struct Options
     // any call with a T-sym register, Lua closures included; 2 "all" -- every
     // C call, and every symbolic Lua call.
     int callMode = 0;
+    // symbolic.jcc(LX, limit, cb_nested_max, jcc_nested_max): every symbolic
+    // jump of the run is explored for `autojcc` instructions; on such a path
+    // the jumps met are explored `jccNest` levels deep and the callbacks
+    // handed to C probed `jccCbNest` levels deep (0: none), each with the
+    // same limit. Past it a path takes its jumps the way they go.
     int autojcc = 0;
-    // symbolic.jcc(count, nested_max): how many levels of jumps met ON an
-    // explored path are explored in turn. 0 explores the jumps of the real
-    // run only; 1 also the jumps met on those paths, and so on. Past it a
-    // probe takes its jumps the way they go.
     int jccNest = 0;
-    // symbolic.callbacks(count, nesting_max): a Lua function handed to a C
-    // function (Connect, hookfunction, sethook, task.delay, ...) is run once,
-    // with no arguments, as a probe of up to `callbackCount` instructions;
-    // callbacks registered inside a probe are probed `callbackNest` levels
-    // deep (0: only the real run's).
+    int jccCbNest = 0;
+    // symbolic.callbacks(LX, limit, cb_nested_max, jcc_nested_max): a Lua
+    // function handed to a C function (Connect, hookfunction, sethook,
+    // task.delay, ...) is run at once on a thread of its own, as a probe of up
+    // to `callbackCount` instructions; inside it the callbacks it registers
+    // are probed `callbackNest` levels deep and its jumps explored
+    // `callbackJccNest` levels deep, with the same limit.
     int callbackCount = 0;
     int callbackNest = 0;
+    int callbackJccNest = 0;
     bool skipImpure = true;
     bool userdataReads = true;
     // options({ maxoutput = n }): keep at most n entries, count the rest in
@@ -1406,13 +1443,37 @@ struct Engine
     int callbackRef = LUA_NOREF;
     std::size_t delivered = 0;
     std::size_t droppedDelivered = 0;
-    // symbolic.jcc(LX, limit, nested_max, cb): asked before the jcc handler
-    // explores a symbolic jump's other side (see Engine::after)
+    // symbolic.jcc(LX, limit, cb_nested_max, jcc_nested_max, cb): asked before
+    // the jcc handler explores a symbolic jump's other side (see Engine::after)
     int jccCallbackRef = LUA_NOREF;
+    // symbolic.callbacks(LX, limit, cb_nested_max, jcc_nested_max, cb): asked
+    // before a callback handed to C is probed, for the arguments to call it
+    // with (see Engine::probeCallback)
+    int callbacksCallbackRef = LUA_NOREF;
 
-    // what the jumps met where the engine is now are explored with
-    int nestLimitHere() const { return spec.active ? spec.nestLimit : opt.jccNest; }
-    int autoLimitHere() const { return spec.active ? spec.autoLimit : opt.autojcc; }
+    // An exploration's limit and what may be explored inside it.
+    struct Budget
+    {
+        int limit = 0;
+        int cb = 0;  // levels of callbacks probed inside it
+        int jcc = 0; // levels of jumps explored inside it
+    };
+    // A jump met where the engine is now: may it be explored, and with what.
+    bool jccAllowedHere() const { return !spec.active || spec.jccLeft > 0; }
+    Budget jccBudgetHere() const
+    {
+        if (!spec.active)
+            return {opt.autojcc, opt.jccCbNest, opt.jccNest};
+        return {spec.innerLimit, spec.cbLeft, spec.jccLeft - 1};
+    }
+    // A callback handed to C where the engine is now.
+    bool callbackAllowedHere() const { return !spec.active || spec.cbLeft > 0; }
+    Budget callbackBudgetHere() const
+    {
+        if (!spec.active)
+            return {opt.callbackCount, opt.callbackNest, opt.callbackJccNest};
+        return {spec.innerLimit, spec.cbLeft - 1, spec.jccLeft};
+    }
 
     // *** WHILE A LEVEL HAS A CALLBACK, EVERY C-SYM WALK IS RECORDED. *** Each
     // entry the walk went through, in walk order -- its place in the output,
@@ -2153,6 +2214,7 @@ struct Engine
     void pushOutput(Entry&& e)
     {
         finishEntry(e);
+        e.thread = outputThreadOf(emitL);
         output.push_back(std::move(e));
     }
 
@@ -2739,6 +2801,83 @@ struct Engine
             lastL = nullptr;
             lastTs = nullptr;
         }
+        if (emitL == L)
+            emitL = nullptr;
+    }
+
+    // *** symbolic.tsym_reset(LX): EVERY T-SYMBOL OF THE LEVEL GOES. ***
+    // (owner, 2026-10-12) No register, table slot or upvalue is T-sym any
+    // more, on any thread -- what an instruction in flight is about to write
+    // included -- so nothing is transparently symbolized until a declared
+    // container (vregs/vcontext, which stay declared) is read again. History
+    // is native and stays: every state keeps the write it came from, so the
+    // first operations on the next vregs can still reach back through it to
+    // what came before. Returns how many T-symbols were cleared.
+    std::size_t resetTsyms()
+    {
+        std::size_t cleared = 0;
+        for (auto& [thread, ts] : threads)
+        {
+            (void)thread;
+            for (Shadow& sh : ts.stack)
+                if (sh.sym)
+                {
+                    unref(sh.sym);
+                    sh.sym = 0;
+                    sh.part = 0;
+                    ++cleared;
+                }
+            // In flight: a T-sym write keeps its history and nothing else.
+            for (Pending& P : ts.pending)
+            {
+                if (!P.valid)
+                    continue;
+                P.noTsym = true;
+                for (WriteRec& w : P.writes)
+                    if (w.sym)
+                    {
+                        P.histWrites.push_back(w);
+                        w.sym = 0;
+                        ++cleared;
+                    }
+                for (auto& [owner, w] : P.foreignWrites)
+                    if (w.sym)
+                    {
+                        P.foreignHistWrites.push_back({owner, w});
+                        w.sym = 0;
+                        ++cleared;
+                    }
+                if (P.argHists.size() < P.argSyms.size())
+                    P.argHists.resize(P.argSyms.size());
+                for (std::size_t i = 0; i < P.argSyms.size(); ++i)
+                    if (P.argSyms[i])
+                    {
+                        if (!P.argHists[i].first)
+                            P.argHists[i] = {P.argSyms[i], 0};
+                        P.argSyms[i] = 0;
+                    }
+                P.resultSyms.assign(P.resultSyms.size(), 0);
+            }
+            if (ts.ret.hists.size() < ts.ret.syms.size())
+                ts.ret.hists.resize(ts.ret.syms.size());
+            for (std::size_t i = 0; i < ts.ret.syms.size(); ++i)
+                if (ts.ret.syms[i])
+                {
+                    if (!ts.ret.hists[i].first)
+                        ts.ret.hists[i] = {ts.ret.syms[i], 0};
+                    ts.ret.syms[i] = 0;
+                }
+        }
+        // Table slots and upvalues: every heap shadow is a T-sym.
+        std::vector<HeapKey> keys;
+        keys.reserve(heap.size());
+        for (const auto& [key, shadow] : heap)
+            if (shadow.s.sym)
+                keys.push_back(key);
+        for (const HeapKey& key : keys)
+            heapSet(key, 0, nullptr, nullptr);
+        cleared += keys.size();
+        return cleared;
     }
 
     ThreadState& threadState(lua_State* L)
@@ -2751,6 +2890,65 @@ struct Engine
         lastL = L;
         lastTs = &it->second;
         return it->second;
+    }
+
+    // An upvalue open on a stack that is not L's. When L is a callback
+    // probe's thread, the threads that registered it -- the callback was
+    // made there, and its upvalues are their registers -- are looked at, in
+    // turn; the thread whose stack holds `v`, with its state, or nullptr.
+    lua_State* stackOwner(lua_State* L, const TValue* v, ThreadState*& owner)
+    {
+        const auto self = threads.find(L);
+        lua_State* T = self == threads.end() ? nullptr : self->second.registeredBy;
+        for (int guard = 0; T && guard < 64; ++guard)
+        {
+            const auto found = threads.find(T);
+            if (found == threads.end())
+                return nullptr;
+            if (v >= T->stack && v < T->stack + T->stacksize)
+            {
+                owner = &found->second;
+                return T;
+            }
+            T = found->second.registeredBy;
+        }
+        return nullptr;
+    }
+
+    // *** WHICH OUTPUT TABLE AN ENTRY GOES IN: its thread's. *** The thread
+    // whose instruction the engine is working on (emitL) -- a callback
+    // probe's thread writes into the table of the run's thread it came from.
+    lua_State* emitL = nullptr;
+    std::uint32_t outputThreads = 0;
+    std::uint32_t orphanThread = 0;
+    std::uint32_t outputThreadOf(lua_State* L)
+    {
+        const auto it = L ? threads.find(L) : threads.end();
+        if (it == threads.end())
+        {
+            if (!orphanThread)
+                orphanThread = ++outputThreads;
+            return orphanThread;
+        }
+        ThreadState* ts = &it->second;
+        if (ts->home)
+            if (const auto home = threads.find(ts->home); home != threads.end())
+                ts = &home->second;
+        if (!ts->outputThread)
+            ts->outputThread = ++outputThreads;
+        return ts->outputThread;
+    }
+    // The same without numbering a thread that has written nothing (0).
+    std::uint32_t knownOutputThread(lua_State* L) const
+    {
+        const auto it = L ? threads.find(L) : threads.end();
+        if (it == threads.end())
+            return 0;
+        const ThreadState* ts = &it->second;
+        if (ts->home)
+            if (const auto home = threads.find(ts->home); home != threads.end())
+                ts = &home->second;
+        return ts->outputThread;
     }
 
     static void ensureStack(ThreadState& ts, lua_State* L)
@@ -3610,7 +3808,12 @@ struct Engine
                 const std::ptrdiff_t slot = uv->v - L->stack;
                 if (slot >= 0 && slot < L->stacksize)
                     return slotSym(ts, L, slot);
-                return 0; // open on another thread's stack
+                // open on another thread's stack: a callback probe's
+                // registering thread is looked at; any other, not
+                ThreadState* ots = nullptr;
+                if (lua_State* owner = stackOwner(L, uv->v, ots))
+                    return slotSym(*ots, owner, uv->v - owner->stack);
+                return 0;
             }
         }
         const HeapKey key = upvalueKey(cl, index);
@@ -4124,7 +4327,17 @@ struct Engine
             unref(sh.sym);
             unref(sh.hist);
         }
-        ts = snap.thread;
+        // which output table the thread writes and where it came from are
+        // not part of what a path changed
+        {
+            const std::uint32_t number = ts.outputThread;
+            lua_State* registeredBy = ts.registeredBy;
+            lua_State* home = ts.home;
+            ts = snap.thread;
+            ts.outputThread = number;
+            ts.registeredBy = registeredBy;
+            ts.home = home;
+        }
         for (const auto& [k, h] : upvalHist)
             unref(h.hist);
         upvalHist = std::move(snap.upvalHist);
@@ -4160,16 +4373,16 @@ struct Engine
     }
 
     void explore(lua_State* L, ThreadState& ts, int limit);
-    void explore(lua_State* L, ThreadState& ts, int limit, int nestLimit, int autoLimit);
+    // `inner`: what is explored inside the path (see Spec::innerLimit)
+    void explore(lua_State* L, ThreadState& ts, int limit, Budget inner);
     struct JccDecision
     {
         bool explore = true;
         // "!": the jump goes the other way, and neither side is explored
         bool invert = false;
-        int limit = 0;
-        int nestLimit = 0;
+        Budget budget;
     };
-    JccDecision askJccCallback(lua_State* L, ThreadState& ts, int limit, int nestLimit);
+    JccDecision askJccCallback(lua_State* L, ThreadState& ts, Budget budget);
     void probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& probe);
 
     // ------------------------------------------------------------ the step
@@ -4315,11 +4528,15 @@ struct Engine
             key = uv;
             if (uv->v != &uv->u.value)
             {
-                if (uv->v >= L->stack && uv->v < L->stack + L->stacksize)
+                ThreadState* ots = &ts;
+                lua_State* owner = L;
+                if (!(uv->v >= L->stack && uv->v < L->stack + L->stacksize))
+                    owner = stackOwner(L, uv->v, ots); // a probe's registering thread
+                if (owner)
                 {
-                    const std::ptrdiff_t slot = uv->v - L->stack;
-                    const SymId s = slotSym(ts, L, slot);
-                    op.hist = s ? s : slotHist(ts, L, slot);
+                    const std::ptrdiff_t slot = uv->v - owner->stack;
+                    const SymId s = slotSym(*ots, owner, slot);
+                    op.hist = s ? s : slotHist(*ots, owner, slot);
                     op.histPart = s ? lastPart : lastHistPart;
                 }
                 return op; // open on another thread's stack: that thread's engine
@@ -5149,7 +5366,7 @@ void Engine::commit(lua_State* L, ThreadState& ts, int depth, int pcNow)
             const bool concreteReturn = fromNode && P.transparentCall && P.luaCallee && fresh(depth + 1)
                 && (static_cast<std::size_t>(i) >= ts.ret.syms.size() || !ts.ret.syms[static_cast<std::size_t>(i)]);
             const SymId s = concreteReturn ? 0 : fromNode ? P.callNode : (i < static_cast<int>(results.size()) ? results[i] : 0);
-            setSlot(ts, L, P.funcSlot + i, s, fromNode && !concreteReturn ? static_cast<std::uint16_t>(i) : 0);
+            setSlot(ts, L, P.funcSlot + i, P.noTsym ? 0 : s, fromNode && !concreteReturn ? static_cast<std::uint16_t>(i) : 0);
             // A result's history: its T-sym; else what a Lua callee returned
             // (the walk goes on into the callee); else the call itself, whose
             // inputs are the callee and every argument register.
@@ -5187,7 +5404,7 @@ void Engine::commit(lua_State* L, ThreadState& ts, int depth, int pcNow)
         }
         // The entries of a debug.getlocals/getupvalues table carry the symbols
         // of the registers and upvalues they were read from.
-        if (P.tableResult && P.funcSlot < L->stacksize && ttistable(L->stack + P.funcSlot))
+        if (P.tableResult && !P.noTsym && P.funcSlot < L->stacksize && ttistable(L->stack + P.funcSlot))
         {
             LuaTable* t = hvalue(L->stack + P.funcSlot);
             for (std::size_t i = 0; i < P.tableSyms.size(); ++i)
@@ -5227,7 +5444,25 @@ void Engine::commit(lua_State* L, ThreadState& ts, int depth, int pcNow)
     }
     for (const WriteRec& w : P.histWrites)
         writeHist(ts, L, w.slot, w.sym, w.part, activation, P.serial);
-    if (P.mmDest >= 0 && fresh(depth + 1) && !ts.ret.syms.empty() && ts.ret.syms[0])
+    // A callback probe's thread wrote a register of the thread that
+    // registered it: that register's state moves on, in its own activation.
+    const auto foreign = [&](lua_State* owner, const WriteRec& w, bool tsym) {
+        const auto found = threads.find(owner);
+        if (found == threads.end() || w.slot < 0 || w.slot >= owner->stacksize)
+            return;
+        ThreadState& ots = found->second;
+        ensureStack(ots, owner);
+        const std::uint64_t frame = ots.stack[w.slot].frame;
+        if (tsym)
+            setSlot(ots, owner, w.slot, w.sym, w.part);
+        if (!tsym || w.sym)
+            writeHist(ots, owner, w.slot, w.sym, w.part, frame, P.serial);
+    };
+    for (const auto& [owner, w] : P.foreignWrites)
+        foreign(owner, w, true);
+    for (const auto& [owner, w] : P.foreignHistWrites)
+        foreign(owner, w, false);
+    if (P.mmDest >= 0 && !P.noTsym && fresh(depth + 1) && !ts.ret.syms.empty() && ts.ret.syms[0])
     {
         const std::ptrdiff_t slot = P.mmDest;
         if (slot >= 0 && slot < static_cast<std::ptrdiff_t>(ts.stack.size()) && !ts.stack[slot].sym)
@@ -6097,8 +6332,8 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
     // instruction's handlers have run (afterInstruction). The builtins that
     // call it right away (pcall, table.sort, string.gsub, ...) run it for
     // real anyway, so they are left out.
-    if (opt.callbackCount > 0 && !realMode && reachesC && kind != Builtin::Pure && kind != Builtin::Pcall && kind != Builtin::Xpcall
-        && kind != Builtin::Sort && (spec.active ? spec.callbackLevel : 0) <= opt.callbackNest)
+    if (callbackAllowedHere() && callbackBudgetHere().limit > 0 && !realMode && reachesC && kind != Builtin::Pure
+        && kind != Builtin::Pcall && kind != Builtin::Xpcall && kind != Builtin::Sort)
     {
         for (std::size_t i = 0; i < argValues.size(); ++i)
         {
@@ -6324,9 +6559,9 @@ void Engine::handleJcc(lua_State* L, ThreadState& ts, Pending& P, Proto* p, cons
     // The jcc handler explores the other side -- or, with a jcc callback,
     // asks it first, whatever the limit (a callback may explore a jump the
     // options would not).
-    if ((autoLimitHere() > 0 || jccCallbackRef != LUA_NOREF) && (!spec.active || spec.jccLevel <= nestLimitHere()))
+    if (jccAllowedHere() && (jccBudgetHere().limit > 0 || jccCallbackRef != LUA_NOREF))
     {
-        ts.cur.exploreLimit = autoLimitHere();
+        ts.cur.exploreLimit = jccBudgetHere().limit;
         ts.cur.autoJcc = true;
     }
 }
@@ -6541,6 +6776,12 @@ void Engine::process(lua_State* L, ThreadState& ts, int depth, Closure* cl, Prot
                     // An open upvalue IS a stack slot; it changes after the
                     // instruction, so it is committed like a register.
                     P.writes.push_back({slot, value.sym, 0});
+                }
+                else
+                {
+                    ThreadState* ots = nullptr;
+                    if (lua_State* owner = stackOwner(L, uv->v, ots))
+                        P.foreignWrites.push_back({owner, {uv->v - owner->stack, value.sym, 0}});
                 }
                 break;
             }
@@ -6967,6 +7208,7 @@ void Engine::before(lua_State* L)
     ++instructions;
     const int depth = static_cast<int>(ci - L->base_ci);
     ThreadState& ts = threadState(L);
+    emitL = L;
     ensureStack(ts, L);
 
     // Frames deeper than this one are gone (returned or unwound): whatever
@@ -7036,20 +7278,19 @@ void Engine::after(lua_State* L)
     ThreadState& ts = it->second;
     if (!ts.cur.valid)
         return;
+    emitL = L;
     // Taken out first: a probe's snapshot must not carry them back in.
     std::vector<CallbackProbe> probes = std::move(ts.cur.callbackProbes);
     ts.cur.callbackProbes.clear();
     if (ts.cur.autoJcc)
     {
         // the jcc handler's own exploration: the jcc callback decides it
-        int limit = ts.cur.exploreLimit;
-        int nestLimit = nestLimitHere();
-        int autoLimit = autoLimitHere();
-        bool go = limit > 0;
+        Budget budget = jccBudgetHere();
+        bool go = budget.limit > 0;
         if (jccCallbackRef != LUA_NOREF)
         {
-            const JccDecision decision = askJccCallback(L, ts, limit, nestLimit);
-            go = decision.explore && decision.limit > 0;
+            const JccDecision decision = askJccCallback(L, ts, budget);
+            go = decision.explore && decision.budget.limit > 0;
             if (decision.invert && ts.cur.valid && ts.cur.proto && L->ci - L->base_ci == ts.cur.depth
                 && invertJump(ts.cur.proto, ts.cur.pc, predictJump(L, ts.cur.proto, ts.cur.pc)))
             {
@@ -7060,17 +7301,16 @@ void Engine::after(lua_State* L)
                     if (const std::size_t at = output.find(nodes[ts.cur.event].seq); at != EntryLog::npos)
                         output.edit(at, [](Entry& entry) { entry.inverted = true; });
             }
-            else if (decision.limit != limit || decision.nestLimit != nestLimit)
+            else
             {
-                // its own limits, for this path and everything inside it
-                limit = decision.limit;
-                nestLimit = decision.nestLimit;
-                autoLimit = decision.limit;
+                // its own limits, if it gave any, for this path and
+                // everything inside it
+                budget = decision.budget;
             }
         }
         ts.cur.autoJcc = false;
         if (go)
-            explore(L, ts, limit, nestLimit, autoLimit);
+            explore(L, ts, budget.limit, budget);
         else
             ts.cur.exploreLimit = 0;
     }
@@ -7184,16 +7424,16 @@ bool invertJump(Proto* p, int index, int predicted)
 // Asked whenever the jcc handler is about to explore a symbolic jump's other
 // side -- on the run, or on a path, as nesting allows -- as cb(context), with
 // the jump on context.jcc. true (or nothing): as configured; false: not at
-// all; {limit, nested_max}: with those, for that path and every jump met on it
-// (nested_max counts the levels below the path, as symbolic.jcc's does). For
+// all; {limit, cb_nested_max, jcc_nested_max}: with those, for that path and
+// everything met on it (the nested maxima count the levels below the path, as
+// symbolic.jcc's do). For
 // the branch a check takes on the run -- an invalid key, say -- whose other
 // side is the program: a callback that reads what was just C-symbolized
 // (symbolic.csymlist) can explore that side deeper and longer than the rest.
-Engine::JccDecision Engine::askJccCallback(lua_State* L, ThreadState& ts, int limit, int nestLimit)
+Engine::JccDecision Engine::askJccCallback(lua_State* L, ThreadState& ts, Budget budget)
 {
     JccDecision decision;
-    decision.limit = limit;
-    decision.nestLimit = nestLimit;
+    decision.budget = budget;
     const Current& cur = ts.cur;
     if (!cur.valid || !cur.proto || L->ci - L->base_ci != cur.depth)
         return decision;
@@ -7208,6 +7448,8 @@ Engine::JccDecision Engine::askJccCallback(lua_State* L, ThreadState& ts, int li
     call.level = vmLevel;
     call.event = "jcc";
     call.duringProbe = spec.active;
+    // a jump on a callback probe's thread: its run's thread's session asks
+    call.sessionThread = ts.home;
     call.decorate = [&](lua_State* state, int context) {
         lua_createtable(state, 0, 10);
         lua_pushinteger(state, cur.pc);
@@ -7226,10 +7468,12 @@ Engine::JccDecision Engine::askJccCallback(lua_State* L, ThreadState& ts, int li
         }
         lua_pushnumber(state, static_cast<double>(jccSeq));
         lua_setfield(state, -2, "seq");
-        lua_pushinteger(state, limit);
+        lua_pushinteger(state, budget.limit);
         lua_setfield(state, -2, "limit");
-        lua_pushinteger(state, std::max(0, nestLimit - parentLevel));
-        lua_setfield(state, -2, "nested_max");
+        lua_pushinteger(state, std::max(0, budget.cb));
+        lua_setfield(state, -2, "cb_nested_max");
+        lua_pushinteger(state, std::max(0, budget.jcc));
+        lua_setfield(state, -2, "jcc_nested_max");
         // 0: a jump of the run; n: of a path n explorations deep
         lua_pushinteger(state, parentLevel);
         lua_setfield(state, -2, "level");
@@ -7262,8 +7506,9 @@ Engine::JccDecision Engine::askJccCallback(lua_State* L, ThreadState& ts, int li
             lua_pop(state, 1);
             return value;
         };
-        decision.limit = std::max(0, field(1, "limit", limit));
-        decision.nestLimit = parentLevel + std::max(0, field(2, "nested_max", nestLimit - parentLevel));
+        decision.budget.limit = std::max(0, field(1, "limit", budget.limit));
+        decision.budget.cb = std::max(0, field(2, "cb_nested_max", std::max(0, budget.cb)));
+        decision.budget.jcc = std::max(0, field(3, "jcc_nested_max", std::max(0, budget.jcc)));
     };
     ++gCallbackOnPath;
     debuggerCallSymbolic(L, call);
@@ -8136,6 +8381,19 @@ void Engine::recordHistory(lua_State* L, ThreadState& ts, Pending& P, Closure* c
                 if (!tsym)
                     P.histWrites.push_back({slot, node, 0});
             }
+            else
+            {
+                ThreadState* ots = nullptr;
+                if (lua_State* owner = stackOwner(L, uv->v, ots))
+                {
+                    const std::ptrdiff_t slot = uv->v - owner->stack;
+                    bool tsym = false;
+                    for (const auto& [thread, w] : P.foreignWrites)
+                        tsym = tsym || (thread == owner && w.slot == slot && w.sym);
+                    if (!tsym)
+                        P.foreignHistWrites.push_back({owner, {slot, node, 0}});
+                }
+            }
         }
         else
         {
@@ -8409,12 +8667,19 @@ void Engine::recordHistory(lua_State* L, ThreadState& ts, Pending& P, Closure* c
     }
 }
 
+// symbolic.jcc(LX, limit) from a handler: this jump, for `limit`
+// instructions; inside the path, what a jump here would get.
 void Engine::explore(lua_State* L, ThreadState& ts, int limit)
 {
-    explore(L, ts, limit, nestLimitHere(), autoLimitHere());
+    if (!jccAllowedHere())
+    {
+        ts.cur.exploreLimit = 0;
+        return;
+    }
+    explore(L, ts, limit, jccBudgetHere());
 }
 
-void Engine::explore(lua_State* L, ThreadState& ts, int limit, int nestLimit, int autoLimit)
+void Engine::explore(lua_State* L, ThreadState& ts, int limit, Budget inner)
 {
     const Current cur = ts.cur;
     ts.cur.exploreLimit = 0;
@@ -8459,8 +8724,9 @@ void Engine::explore(lua_State* L, ThreadState& ts, int limit, int nestLimit, in
     spec.id = record.id;
     spec.jccLevel = jccLevel;
     spec.callbackLevel = callbackLevel;
-    spec.nestLimit = nestLimit;
-    spec.autoLimit = autoLimit;
+    spec.innerLimit = inner.limit;
+    spec.cbLeft = std::max(0, inner.cb);
+    spec.jccLeft = std::max(0, inner.jcc);
     for (UpVal* uv = L->openupval; uv; uv = uv->u.open.threadnext)
         spec.openAtStart.insert(uv);
 
@@ -8518,16 +8784,32 @@ void Engine::explore(lua_State* L, ThreadState& ts, int limit, int nestLimit, in
     restoreInversion();
     restore(L, ts, snap);
     leaveSpec();
+    record.thread = knownOutputThread(L);
     explorations.push_back(record);
 }
 
 // *** CALLBACK INSPECTION. *** A Lua function handed to a C function is
 // probably how the virtual program leaves the VM and comes back to it: an
 // event handler, a hook, a deferred task. Waiting for the event may mean never
-// seeing it, so it is run now, once, with no arguments -- the event simulated
-// -- as a probe like a jump's other side: snapshot, run until it returns,
-// errors or spends its instructions, then everything is put back and the real
-// call goes ahead. What it symbolized is kept, speculative, under the call.
+// seeing it, so it is run now -- the event simulated -- as a probe like a
+// jump's other side: snapshot, run until it returns, errors or spends its
+// instructions, then everything is put back and the real call goes ahead.
+// What it symbolized is kept, speculative, under the call.
+//
+// *** IT RUNS ON A THREAD OF ITS OWN. *** (owner, 2026-10-12) Roblox starts an
+// event handler on a new thread, with nothing of the code that fired the event
+// on its stack -- debug.info(2, "f") is nil in it -- and only what the function
+// carries: its upvalues and its own environment. So does the probe: a new
+// thread of the same Lua state (the globals shared, as lua_newthread shares
+// them), run on the same OS thread, with an engine state of its own. An
+// upvalue still open on the registering thread's stack is that thread's
+// register (stackOwner). What it C-symbolizes goes in the output table of the
+// run's thread it came from, where the call that received the function is.
+//
+// symbolic.callbacks' callback is asked first, as callback(context, func):
+// what it returns is what func is called with (nothing: no arguments), and what
+// it changes on func -- an upvalue, a constant, an inner prototype -- holds for
+// the probe only, put back with everything else.
 void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& probe)
 {
     const Current cur = ts.cur;
@@ -8541,15 +8823,15 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
         releaseNode();
         return;
     }
-    const int callbackLevel = (spec.active ? spec.callbackLevel : 0) + 1;
-    if (callbackLevel > opt.callbackNest + 1 || (opt.maxExplorations && explorations.size() >= opt.maxExplorations))
+    const Budget budget = callbackBudgetHere();
+    if (!callbackAllowedHere() || budget.limit <= 0 || (opt.maxExplorations && explorations.size() >= opt.maxExplorations))
     {
         releaseNode();
         return;
     }
+    const int callbackLevel = (spec.active ? spec.callbackLevel : 0) + 1;
     const int jccLevel = spec.active ? spec.jccLevel : 0;
-    const int nestLimit = nestLimitHere();
-    const int autoLimit = autoLimitHere();
+    lua_State* home = ts.home ? ts.home : L;
 
     Exploration record;
     record.id = ++explorationIds; // probes nest, so they finish out of order
@@ -8563,34 +8845,105 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
     record.callSeq = probe.callNode && nodes[probe.callNode].live ? nodes[probe.callNode].seq : 0;
     record.argument = probe.argument;
 
+    // What the callbacks callback may change on the function: its upvalue
+    // references and values, its constants, its inner prototypes.
+    Closure* fn = clvalue(&probe.function);
+    Proto* fp = fn->l.p;
+    const std::vector<TValue> savedUprefs(fn->l.uprefs, fn->l.uprefs + fn->nupvalues);
+    std::vector<TValue> savedUpvalues;
+    savedUpvalues.reserve(fn->nupvalues);
+    for (int i = 0; i < fn->nupvalues; ++i)
+    {
+        const TValue* ur = &fn->l.uprefs[i];
+        savedUpvalues.push_back(ttisupval(ur) ? *upvalue(ur)->v : *ur);
+    }
+    const std::vector<TValue> savedConstants(fp->k, fp->k + fp->sizek);
+    const std::vector<Proto*> savedProtos(fp->p, fp->p + fp->sizep);
+
     Snapshot snap;
     take(L, ts, snap);
-
-    enterSpec();
-    spec.active = true;
-    spec.L = L;
-    spec.depth = cur.depth;
-    spec.limit = std::max(1, opt.callbackCount);
-    spec.id = record.id;
-    spec.jccLevel = jccLevel;
-    spec.callbackLevel = callbackLevel;
-    spec.nestLimit = nestLimit;
-    spec.autoLimit = autoLimit;
-    for (UpVal* uv = L->openupval; uv; uv = uv->u.open.threadnext)
-        spec.openAtStart.insert(uv);
-    const std::size_t emittedBefore = output.size();
 
     CallInfo* ci = L->ci;
     ci->top = ci->base + cur.proto->maxstacksize;
     L->top = ci->top;
     L->global->cb.interrupt = nullptr;
 
+    // The probe's thread, held on L's stack until L is put back.
+    luaD_checkstack(L, 2);
+    lua_State* NL = lua_newthread(L);
+    {
+        ThreadState& probed = threadState(NL);
+        probed.registeredBy = L;
+        probed.home = home;
+    }
+    luaD_checkstack(NL, 1);
+    setobj2s(NL, NL->top, &probe.function);
+    incr_top(NL);
+
+    int argumentCount = 0;
+    if (callbacksCallbackRef != LUA_NOREF)
+    {
+        SymbolicCall call;
+        call.callbackRef = callbacksCallbackRef;
+        call.level = vmLevel;
+        call.event = "callback";
+        call.duringProbe = spec.active;
+        call.sessionThread = home;
+        call.decorate = [&](lua_State* state, int context) {
+            lua_createtable(state, 0, 8);
+            lua_pushinteger(state, probe.argument);
+            lua_setfield(state, -2, "argument");
+            lua_pushnumber(state, static_cast<double>(record.callSeq));
+            lua_setfield(state, -2, "seq");
+            lua_pushinteger(state, budget.limit);
+            lua_setfield(state, -2, "limit");
+            lua_pushinteger(state, std::max(0, budget.cb));
+            lua_setfield(state, -2, "cb_nested_max");
+            lua_pushinteger(state, std::max(0, budget.jcc));
+            lua_setfield(state, -2, "jcc_nested_max");
+            // 0: a callback the run registered; n: one registered n probes deep
+            lua_pushinteger(state, callbackLevel - 1);
+            lua_setfield(state, -2, "level");
+            lua_pushinteger(state, vmLevel);
+            lua_setfield(state, -2, "vmlevel");
+            lua_setfield(state, context, "callback");
+        };
+        call.pushArguments = [&](lua_State* state) {
+            luaA_pushvalue(state, &probe.function);
+            return 1;
+        };
+        // callback(context, func) -> ...: what func is called with
+        call.readResults = [&](lua_State* state, int first, int count) {
+            if (count <= 0)
+                return;
+            lua_checkstack(state, count);
+            lua_checkstack(NL, count + 1);
+            for (int i = 0; i < count; ++i)
+                lua_pushvalue(state, first + i);
+            lua_xmove(state, NL, count);
+            argumentCount = count;
+        };
+        ++gCallbackOnPath;
+        debuggerCallSymbolic(L, call);
+        --gCallbackOnPath;
+    }
+
+    enterSpec();
+    spec.active = true;
+    spec.L = NL;
+    spec.depth = 0;
+    spec.limit = std::max(1, budget.limit);
+    spec.id = record.id;
+    spec.jccLevel = jccLevel;
+    spec.callbackLevel = callbackLevel;
+    spec.innerLimit = budget.limit;
+    spec.cbLeft = std::max(0, budget.cb);
+    spec.jccLeft = std::max(0, budget.jcc);
+    const std::size_t emittedBefore = output.size();
+
     try
     {
-        luaD_checkstack(L, 1);
-        setobj2s(L, L->top, &probe.function);
-        incr_top(L);
-        luaD_call(L, L->top - 1, 0);
+        luaD_call(NL, NL->top - (argumentCount + 1), 0);
         record.ended = "completed";
     }
     catch (const SpecAbort& abort)
@@ -8609,18 +8962,56 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
     record.instructions = spec.count;
     record.emitted = output.size() - emittedBefore;
     record.trace = std::move(spec.trace);
-    if (ts.cur.valid)
+    if (const auto probed = threads.find(NL); probed != threads.end() && probed->second.cur.valid)
     {
-        record.endProto = ts.cur.proto;
-        record.endPc = ts.cur.pc;
-        record.endLine = ts.cur.line;
-        record.endOpcode = opcodeName(ts.cur.opcode);
+        const Current& end = probed->second.cur;
+        record.endProto = end.proto;
+        record.endPc = end.pc;
+        record.endLine = end.line;
+        record.endOpcode = opcodeName(end.opcode);
     }
 
     // a jump the path inverted last, if its next step never came
     restoreInversion();
+    // The probe's thread goes: its engine state, and its open upvalues
+    // closed, so nothing keeps it.
+    for (const auto& level : levels())
+        level->forgetThread(NL);
+    lua_resetthread(NL);
     restore(L, ts, snap);
+    // What the callbacks callback changed on the function. An upvalue open on
+    // L's stack came back with the stack.
+    for (int i = 0; i < fn->nupvalues; ++i)
+    {
+        TValue* ur = &fn->l.uprefs[i];
+        *ur = savedUprefs[static_cast<std::size_t>(i)];
+        const TValue* value = &savedUpvalues[static_cast<std::size_t>(i)];
+        if (ttisupval(ur))
+        {
+            UpVal* uv = upvalue(ur);
+            if (!(uv->v >= L->stack && uv->v < L->stack + L->stacksize))
+            {
+                setobj(L, uv->v, value);
+                luaC_barrier(L, uv, value);
+            }
+        }
+        else
+        {
+            luaC_barrier(L, fn, value);
+        }
+    }
+    for (int i = 0; i < fp->sizek && static_cast<std::size_t>(i) < savedConstants.size(); ++i)
+    {
+        setobj(L, &fp->k[i], &savedConstants[static_cast<std::size_t>(i)]);
+        luaC_barrier(L, fp, &savedConstants[static_cast<std::size_t>(i)]);
+    }
+    for (int i = 0; i < fp->sizep && static_cast<std::size_t>(i) < savedProtos.size(); ++i)
+    {
+        fp->p[i] = savedProtos[static_cast<std::size_t>(i)];
+        luaC_objbarrier(L, fp, fp->p[i]);
+    }
     leaveSpec();
+    emitL = L;
     // A registration whose callback symbolized something is output, symbolic
     // registers or not: it is where the virtual program re-enters.
     if (record.emitted > 0 && probe.callNode && nodes[probe.callNode].live && !nodes[probe.callNode].concrete)
@@ -8629,6 +9020,7 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
         concretize(probe.callNode);
     }
     releaseNode();
+    record.thread = knownOutputThread(L);
     explorations.push_back(record);
 }
 
@@ -9289,6 +9681,7 @@ void forgetLocation(lua_State* L, Engine& e, const Location& loc, int* foundId)
 ThreadState& apiThread(lua_State* L, Engine& e)
 {
     ThreadState& ts = e.threadState(L);
+    e.emitL = L;
     CallInfo* stopped = nullptr;
     for (CallInfo* ci = L->ci; ci > L->base_ci; --ci)
     {
@@ -9723,24 +10116,41 @@ int lVmEnter(lua_State* L)
     return 1;
 }
 
+// A nesting count: nil or nothing is 0.
+int nestArgument(lua_State* L, int index)
+{
+    return lua_isnoneornil(L, index) ? 0 : std::max(0, static_cast<int>(luaL_checkinteger(L, index)));
+}
+
+// A callback argument: a function, or nil/false for none.
+void callbackArgument(lua_State* L, int index, const char* routine, int& ref)
+{
+    if (!lua_isnoneornil(L, index) && !lua_isfunction(L, index) && !(lua_isboolean(L, index) && !lua_toboolean(L, index)))
+        luaL_error(L, "%s: the callback is a function (or nil/false for none), not a %s", routine, luaL_typename(L, index));
+    DebuggerAllocationScope scope(L);
+    if (ref != LUA_NOREF)
+        debuggerUnref(L, ref);
+    ref = lua_isfunction(L, index) ? debuggerRef(L, index) : LUA_NOREF;
+}
+
+// symbolic.jcc(LX, limit, cb_nested_max, jcc_nested_max [, cb]): every
+// symbolic jump of the run is explored from now on, `limit` instructions a
+// path; on a path the jumps met are explored jcc_nested_max levels deep and
+// the callbacks handed to C probed cb_nested_max levels deep, with the same
+// limit. cb is asked before each exploration (Engine::askJccCallback); leaving
+// it out removes the one the level had. symbolic.jcc(LX, limit) from a handler
+// stopped on a conditional jump explores that one.
 int lJcc(lua_State* L)
 {
     Engine& e = levelArgument(L, "symbolic.jcc");
     const int limit = static_cast<int>(luaL_optinteger(L, 1, 2000));
-    // (LX, limit, nested_max [, cb]): the jcc handler's settings from now on,
-    // and the callback it asks first (none when cb is left out)
-    const bool configure = !lua_isnoneornil(L, 2) || lua_gettop(L) >= 3;
+    const bool configure = lua_gettop(L) >= 2;
     if (configure)
     {
-        if (!lua_isnoneornil(L, 3) && !lua_isfunction(L, 3) && !(lua_isboolean(L, 3) && !lua_toboolean(L, 3)))
-            luaL_error(L, "symbolic.jcc: the callback is a function (or nil/false for none), not a %s", luaL_typename(L, 3));
         e.opt.autojcc = std::max(0, limit);
-        if (!lua_isnoneornil(L, 2))
-            e.opt.jccNest = std::max(0, static_cast<int>(luaL_checkinteger(L, 2)));
-        DebuggerAllocationScope scope(L);
-        if (e.jccCallbackRef != LUA_NOREF)
-            debuggerUnref(L, e.jccCallbackRef);
-        e.jccCallbackRef = lua_isfunction(L, 3) ? debuggerRef(L, 3) : LUA_NOREF;
+        e.opt.jccCbNest = nestArgument(L, 2);
+        e.opt.jccNest = nestArgument(L, 3);
+        callbackArgument(L, 4, "symbolic.jcc", e.jccCallbackRef);
     }
     ThreadState& ts = apiThread(L, e);
     const bool onJump = ts.cur.valid && ts.cur.proto && jumpShape(ts.cur.proto->code, ts.cur.pc).conditional;
@@ -9763,19 +10173,26 @@ int lJcc(lua_State* L)
     return 1;
 }
 
-// symbolic.callbacks(count, nesting_max): probe every Lua function handed to a
-// C function (Connect, hookfunction, sethook, task.*, ...) by running it once
-// with no arguments for up to `count` instructions (0 turns it off). Callbacks
-// registered inside a probe are probed nesting_max levels deep (0: only those
-// the real run registers). Returns the previous count.
+// symbolic.callbacks(LX, limit, cb_nested_max, jcc_nested_max [, cb]): every
+// Lua function the program hands to a C function (Connect, hookfunction,
+// sethook, task.*, ...) is run at once, on a thread of its own, for up to
+// `limit` instructions (0 turns it off); inside it, the callbacks it registers
+// are probed cb_nested_max levels deep and its jumps explored jcc_nested_max
+// levels deep, with the same limit. cb(context, func) is asked first and
+// returns what func is called with (Engine::probeCallback); leaving it out
+// removes the one the level had. Returns the previous limit.
 int lCallbacks(lua_State* L)
 {
     Engine& e = levelArgument(L, "symbolic.callbacks");
     const int previous = e.opt.callbackCount;
     if (!lua_isnoneornil(L, 1))
         e.opt.callbackCount = std::max(0, static_cast<int>(luaL_checkinteger(L, 1)));
-    if (!lua_isnoneornil(L, 2))
-        e.opt.callbackNest = std::max(0, static_cast<int>(luaL_checkinteger(L, 2)));
+    if (lua_gettop(L) >= 2)
+    {
+        e.opt.callbackNest = nestArgument(L, 2);
+        e.opt.callbackJccNest = nestArgument(L, 3);
+        callbackArgument(L, 4, "symbolic.callbacks", e.callbacksCallbackRef);
+    }
     lua_pushinteger(L, previous);
     return 1;
 }
@@ -9832,8 +10249,10 @@ int lOptions(lua_State* L)
             lua_pop(L, 1);
         };
         integer("jccnest", o.jccNest, 0);
+        integer("jcccbnest", o.jccCbNest, 0);
         integer("callbacks", o.callbackCount, 0);
         integer("callbacknest", o.callbackNest, 0);
+        integer("callbackjccnest", o.callbackJccNest, 0);
         lua_getfield(L, 1, "maxoutput");
         if (lua_isnumber(L, -1))
             o.maxOutput = static_cast<std::size_t>(std::max<lua_Integer>(0, lua_tointeger(L, -1)));
@@ -9928,10 +10347,14 @@ int lOptions(lua_State* L)
     lua_setfield(L, -2, "autojcc");
     lua_pushinteger(L, o.jccNest);
     lua_setfield(L, -2, "jccnest");
+    lua_pushinteger(L, o.jccCbNest);
+    lua_setfield(L, -2, "jcccbnest");
     lua_pushinteger(L, o.callbackCount);
     lua_setfield(L, -2, "callbacks");
     lua_pushinteger(L, o.callbackNest);
     lua_setfield(L, -2, "callbacknest");
+    lua_pushinteger(L, o.callbackJccNest);
+    lua_setfield(L, -2, "callbackjccnest");
     lua_pushboolean(L, o.skipImpure);
     lua_setfield(L, -2, "skipimpure");
     lua_pushboolean(L, o.userdataReads);
@@ -9970,6 +10393,9 @@ void pushEntryInfo(lua_State* L, const Engine& e, const Entry& entry)
     lua_setfield(L, -2, "proto");
     lua_pushnumber(L, static_cast<double>(entry.frame));
     lua_setfield(L, -2, "frame");
+    // which thread's output table it is in (symbolic.decompile's index)
+    lua_pushinteger(L, static_cast<lua_Integer>(entry.thread));
+    lua_setfield(L, -2, "thread");
     // T-sym: a value the virtual program computed. A history entry is how a
     // concrete operand of something emitted came to be.
     lua_pushboolean(L, entry.kind != Kind::History);
@@ -10246,20 +10672,25 @@ bool isStatement(const Entry& e)
     }
 }
 
+// One thread's output table: its entries, in the order they were made.
+using ThreadLog = std::vector<EntryPtr>;
+
 struct Renderer
 {
     Engine& e;
+    const ThreadLog& log;
     std::unordered_map<std::uint64_t, std::size_t> bySeq;
     std::unordered_map<std::uint64_t, int> uses;
     std::unordered_map<std::string, int> functionNames; // vfunc address -> V number
 
-    explicit Renderer(Engine& engine)
+    Renderer(Engine& engine, const ThreadLog& entries)
         : e(engine)
+        , log(entries)
     {
-        for (std::size_t i = 0; i < e.output.size(); ++i)
+        for (std::size_t i = 0; i < log.size(); ++i)
         {
-            bySeq[e.output[i]->seq] = i;
-            for (const auto& operand : e.output[i]->operands)
+            bySeq[log[i]->seq] = i;
+            for (const auto& operand : log[i]->operands)
                 if (operand.first)
                     ++uses[operand.first];
         }
@@ -10494,10 +10925,12 @@ std::vector<int> lcpArray(const std::vector<std::uint32_t>& text, const std::vec
 class Decompiler
 {
 public:
-    Decompiler(Engine& engine, int minBlock)
+    Decompiler(Engine& engine, int minBlock, const ThreadLog& entries, std::size_t thread)
         : e(engine)
-        , r(engine)
+        , log(entries)
+        , r(engine, entries)
         , minBlock(static_cast<std::uint64_t>(std::max(1, minBlock)))
+        , threadNumber(thread)
     {
     }
 
@@ -10511,7 +10944,7 @@ private:
     struct Item
     {
         bool loop = false;
-        std::size_t index = 0; // e.output index, or the loop's number
+        std::size_t index = 0; // log index, or the loop's number
         std::uint32_t token = 0;
         std::uint64_t weight = 0; // instructions
     };
@@ -10533,7 +10966,7 @@ private:
         int body = -1;
         std::vector<Item> covered; // every iteration, as the run went
         std::size_t iterations = 0;
-        std::size_t control = 0; // e.output index of the first iteration's splitting jcc
+        std::size_t control = 0; // log index of the first iteration's splitting jcc
         std::uint64_t lastSeq = 0;
     };
     struct Value
@@ -10554,7 +10987,7 @@ private:
         std::uint64_t lo = 0;   // the seqs it owns: (lo, hi]
         std::uint64_t hi = 0;
         int call = 0;
-        std::vector<std::size_t> statements; // e.output indices, every loop iteration included
+        std::vector<std::size_t> statements; // log indices, every loop iteration included
         // Against the printed copy: what this copy passes for each entry from
         // before the block, the constants it has where the printed copy has
         // others, and which of its entries is which of the printed copy's.
@@ -10589,8 +11022,11 @@ private:
     };
 
     Engine& e;
+    // the thread's output table it rebuilds: indices below are into it
+    const ThreadLog& log;
     Renderer r;
     std::uint64_t minBlock;
+    std::size_t threadNumber = 1;
     std::vector<Sequence> sequences;
     std::vector<Loop> loops;
     std::vector<Occurrence> occurrences;
@@ -10604,13 +11040,13 @@ private:
     std::unordered_map<std::uint64_t, std::vector<const Exploration*>> jumpProbes;
     std::unordered_map<std::uint64_t, std::vector<const Exploration*>> callbackProbes;
     std::map<std::pair<int, std::size_t>, std::vector<int>> startsAt;
-    std::vector<int> owner; // per e.output index: the innermost occurrence (-2: none painted)
+    std::vector<int> owner; // per log index: the innermost occurrence (-2: none painted)
     std::unordered_map<std::uint64_t, int> hostOwners;
     // register files printed in more than one place: one VM state, globals
     std::unordered_set<int> sharedFiles;
     std::size_t statementCount = 0;
     bool truncated = false;
-    // per statement (its e.output index): the instructions of its step, itself
+    // per statement (its log index): the instructions of its step, itself
     // last -- what assembly() writes
     std::unordered_map<std::size_t, std::vector<std::size_t>> stepInstructions;
     std::string header;
@@ -10668,7 +11104,7 @@ private:
     EntryPtr entry(std::uint64_t seq) const
     {
         const auto it = r.bySeq.find(seq);
-        return it == r.bySeq.end() ? nullptr : e.output.at(it->second);
+        return it == r.bySeq.end() ? nullptr : log.at(it->second);
     }
 
     std::uint32_t intern(std::uint64_t hash)
@@ -10677,13 +11113,13 @@ private:
         return it->second;
     }
 
-    bool isJump(const Item& item) const { return !item.loop && e.output[item.index]->kind == Kind::Jcc; }
+    bool isJump(const Item& item) const { return !item.loop && log[item.index]->kind == Kind::Jcc; }
 
     // An entry of the log: every one but a history entry -- how a concrete
     // operand came to be -- unless real mode made it an instruction as it ran.
     static bool isInstruction(const Entry& n) { return n.kind != Kind::History || (n.flags & kReal); }
 
-    std::uint64_t lastSeq(const Item& item) const { return item.loop ? loops[item.index].lastSeq : e.output[item.index]->seq; }
+    std::uint64_t lastSeq(const Item& item) const { return item.loop ? loops[item.index].lastSeq : log[item.index]->seq; }
 
     std::string functionName(const Function& f) const { return "F" + std::to_string(f.number); }
 
@@ -10768,9 +11204,9 @@ private:
     {
         std::map<std::uint64_t, std::vector<std::size_t>> statements;
         std::map<std::uint64_t, std::vector<std::uint64_t>> instructions;
-        for (std::size_t i = 0; i < e.output.size(); ++i)
+        for (std::size_t i = 0; i < log.size(); ++i)
         {
-            const EntryPtr nHeld = e.output[i];
+            const EntryPtr nHeld = log[i];
             const Entry& n = *nHeld;
             if (!isInstruction(n))
                 continue;
@@ -10781,14 +11217,14 @@ private:
         sequences.emplace_back(); // the run's, even when it has nothing
         for (auto& [exploration, list] : statements)
         {
-            std::sort(list.begin(), list.end(), [&](std::size_t a, std::size_t b) { return e.output[a]->seq < e.output[b]->seq; });
+            std::sort(list.begin(), list.end(), [&](std::size_t a, std::size_t b) { return log[a]->seq < log[b]->seq; });
             std::vector<std::uint64_t>& seqs = instructions[exploration];
             std::sort(seqs.begin(), seqs.end());
             std::vector<Item> items;
             std::size_t at = 0;
             for (const std::size_t index : list)
             {
-                const EntryPtr nHeld = e.output[index];
+                const EntryPtr nHeld = log[index];
                 const Entry& n = *nHeld;
                 std::uint64_t weight = 0;
                 std::vector<std::size_t>& step = stepInstructions[index];
@@ -11020,7 +11456,7 @@ private:
                     hang(loops[item.index].body);
                     continue;
                 }
-                const EntryPtr nHeld = e.output[item.index];
+                const EntryPtr nHeld = log[item.index];
                 const Entry& n = *nHeld;
                 for (const auto* probes : {&jumpProbes, &callbackProbes})
                     if (const auto it = probes->find(n.seq); it != probes->end())
@@ -11299,7 +11735,7 @@ private:
         functionOrder.resize(functions.size());
         for (std::size_t f = 0; f < functions.size(); ++f)
             functionOrder[f] = static_cast<int>(f);
-        const auto firstSeq = [&](int f) { return e.output[occurrences[functions[f].occurrences[0]].statements.front()]->seq; };
+        const auto firstSeq = [&](int f) { return log[occurrences[functions[f].occurrences[0]].statements.front()]->seq; };
         std::sort(functionOrder.begin(), functionOrder.end(), [&](int a, int b) { return firstSeq(a) < firstSeq(b); });
         for (std::size_t k = 0; k < functionOrder.size(); ++k)
             functions[functionOrder[k]].number = static_cast<int>(k) + 1;
@@ -11310,11 +11746,11 @@ private:
     // every occurrence of it belong where the jcc or call it ran from does.
     void paintOwners()
     {
-        owner.assign(e.output.size(), -2);
+        owner.assign(log.size(), -2);
         std::map<std::uint64_t, std::vector<std::pair<std::uint64_t, std::size_t>>> byExploration;
-        for (std::size_t i = 0; i < e.output.size(); ++i)
-            if (isInstruction(*e.output[i]))
-                byExploration[e.output[i]->exploration].emplace_back(e.output[i]->seq, i);
+        for (std::size_t i = 0; i < log.size(); ++i)
+            if (isInstruction(*log[i]))
+                byExploration[log[i]->exploration].emplace_back(log[i]->seq, i);
         for (auto& [exploration, list] : byExploration)
             std::sort(list.begin(), list.end());
         std::vector<int> order(occurrences.size());
@@ -11344,9 +11780,9 @@ private:
     void findSharedFiles()
     {
         std::unordered_map<int, int> where;
-        for (std::size_t i = 0; i < e.output.size(); ++i)
+        for (std::size_t i = 0; i < log.size(); ++i)
         {
-            const EntryPtr nHeld = e.output[i];
+            const EntryPtr nHeld = log[i];
             const Entry& n = *nHeld;
             if ((n.kind != Kind::VRead && n.kind != Kind::VWrite) || n.container < 0
                 || n.container >= static_cast<int>(e.containers.size()) || e.containers[n.container].shared)
@@ -11364,7 +11800,7 @@ private:
     {
         if (owner[index] != -2)
             return owner[index];
-        const std::uint64_t exploration = e.output[index]->exploration;
+        const std::uint64_t exploration = log[index]->exploration;
         if (exploration == 0)
             return -1;
         if (const auto known = hostOwners.find(exploration); known != hostOwners.end())
@@ -11427,7 +11863,7 @@ private:
             const auto at = r.bySeq.find(ra.first);
             if (at == r.bySeq.end())
                 continue;
-            const EntryPtr eaHeld = e.output[at->second];
+            const EntryPtr eaHeld = log[at->second];
             const Entry& ea = *eaHeld;
             if (within(ownerOf(at->second), printed))
             {
@@ -11452,7 +11888,7 @@ private:
                 std::unordered_set<std::uint64_t> seen;
                 const std::size_t count = std::min(o.statements.size(), mine.size());
                 for (std::size_t k = 0; k < count; ++k)
-                    pair(o, printed, *e.output[mine[k]], *e.output[o.statements[k]], seen, 0);
+                    pair(o, printed, *log[mine[k]], *log[o.statements[k]], seen, 0);
             }
             for (const int id : f.occurrences)
                 for (const auto& [key, value] : occurrences[id].slots)
@@ -12013,7 +12449,7 @@ private:
     void loopStatement(ast::Block& block, const Loop& loop)
     {
         const Sequence& body = sequences[loop.body];
-        const EntryPtr splitHeld = e.output[loop.control];
+        const EntryPtr splitHeld = log[loop.control];
         const Entry& split = *splitHeld;
         const bool endsWithSplit = !body.items.empty() && !body.items.back().loop && body.items.back().index == loop.control;
         ast::Block inner = renderItems(loop.body, 0, endsWithSplit ? body.items.size() - 1 : body.items.size(), false);
@@ -12193,7 +12629,7 @@ private:
                 const int region = openRegion(block, kRegionStatement, item.index);
                 const int outer = currentRegion;
                 currentRegion = region;
-                statement(block, *e.output[item.index], path && p + 1 == end);
+                statement(block, *log[item.index], path && p + 1 == end);
                 currentRegion = outer;
                 closeRegion(block, region);
             }
@@ -12310,9 +12746,13 @@ private:
         for (const Loop& loop : loops)
             if (sequences[loop.body].printed)
                 ++printedLoops;
-        header = std::to_string(e.output.size()) + " entries, " + std::to_string(statementCount) + " statements; "
-            + std::to_string(functions.size()) + " function(s) and " + std::to_string(printedLoops) + " loop(s) rebuilt from blocks of "
-            + std::to_string(minBlock) + "+ instructions repeated; " + std::to_string(e.explorations.size()) + " probe(s)"
+        std::size_t probes = 0;
+        for (const Exploration& probe : e.explorations)
+            probes += r.bySeq.count(probe.kind == 1 ? probe.callSeq : probe.jccSeq) ? 1 : 0;
+        header = "thread " + std::to_string(threadNumber) + ": " + std::to_string(log.size()) + " entries, "
+            + std::to_string(statementCount) + " statements; " + std::to_string(functions.size()) + " function(s) and "
+            + std::to_string(printedLoops) + " loop(s) rebuilt from blocks of " + std::to_string(minBlock)
+            + "+ instructions repeated; " + std::to_string(probes) + " probe(s)"
             + (e.dropped ? ", " + std::to_string(e.dropped) + " dropped (maxoutput)" : std::string())
             + (truncated ? "; the search for repeats stopped early" : "");
         chunk.push_back(ast::Comment{"symbolic.decompile(): " + header});
@@ -12501,12 +12941,12 @@ private:
     // was handed.
     void asmStatement(std::string& out, std::size_t index, int depth)
     {
-        const EntryPtr nHeld = e.output[index];
+        const EntryPtr nHeld = log[index];
         const Entry& n = *nHeld;
         asmSource(out, depth, kRegionStatement, index, n.seq);
         if (const auto step = stepInstructions.find(index); step != stepInstructions.end())
             for (const std::size_t at : step->second)
-                asmInstruction(out, depth, *e.output[at]);
+                asmInstruction(out, depth, *log[at]);
         else
             asmInstruction(out, depth, n);
         if (n.kind == Kind::Jcc)
@@ -12552,7 +12992,7 @@ private:
         std::uint64_t weight = 0;
         for (const Item& item : sequences[loop.body].items)
             weight += item.weight;
-        const std::string control = "#" + std::to_string(e.output[loop.control]->seq);
+        const std::string control = "#" + std::to_string(log[loop.control]->seq);
         asmLine(out, depth, "LOOP    ; " + asmSpan(kRegionLoop, index));
         asmLine(out, depth, "; " + std::to_string(loop.iterations) + " iterations of the same " + std::to_string(weight)
                                 + " instructions, split by the jcc " + control + "; one iteration:");
@@ -12620,9 +13060,9 @@ std::string Decompiler::assembly()
 
 std::string Decompiler::run()
 {
-    for (std::size_t index = 0; index < e.output.size(); ++index)
+    for (std::size_t index = 0; index < log.size(); ++index)
     {
-        const EntryPtr held = e.output.at(index);
+        const EntryPtr held = log.at(index);
         const Entry& n = *held;
         for (std::size_t i = 0; i < n.operands.size() && i < n.parts.size(); ++i)
             if (n.operands[i].first && n.parts[i])
@@ -12633,12 +13073,12 @@ std::string Decompiler::run()
     }
     // V<n>: a virtual function (what a vpc rule names), by first appearance
     {
-        std::vector<std::size_t> bySeq(e.output.size());
+        std::vector<std::size_t> bySeq(log.size());
         for (std::size_t i = 0; i < bySeq.size(); ++i)
             bySeq[i] = i;
-        std::sort(bySeq.begin(), bySeq.end(), [&](std::size_t a, std::size_t b) { return e.output[a]->seq < e.output[b]->seq; });
+        std::sort(bySeq.begin(), bySeq.end(), [&](std::size_t a, std::size_t b) { return log[a]->seq < log[b]->seq; });
         for (const std::size_t index : bySeq)
-            if (const void* vfunc = e.output[index]->vfunc)
+            if (const void* vfunc = log[index]->vfunc)
                 r.functionNames.try_emplace(address(vfunc), static_cast<int>(r.functionNames.size()) + 1);
     }
     for (const Exploration& probe : e.explorations)
@@ -12693,12 +13133,13 @@ std::string Decompiler::run()
     return stripRegions(ast::formatBlock(chunk)) + "\n";
 }
 
-// The listing, and the reconstruction it was made from as Luau assembly.
-std::pair<std::string, std::string> decompile(Engine& e, int minBlock)
+// One thread's listing, and the reconstruction it was made from as Luau
+// assembly.
+std::pair<std::string, std::string> decompile(Engine& e, int minBlock, const ThreadLog& entries, std::size_t thread)
 {
     try
     {
-        Decompiler decompiler(e, minBlock);
+        Decompiler decompiler(e, minBlock, entries, thread);
         std::string source = decompiler.run();
         std::string assembly = decompiler.assembly();
         return {std::move(source), std::move(assembly)};
@@ -12710,8 +13151,30 @@ std::pair<std::string, std::string> decompile(Engine& e, int minBlock)
     }
 }
 
-// symbolic.decompile(LX [, { minblock = n }]) -> source, assembly: the listing,
-// and the reconstruction it was decompiled from as Luau assembly; minblock (default 20)
+// *** THE OUTPUT, SPLIT BY THREAD. *** (owner, 2026-10-12) Each thread has an
+// output table of its own (Entry::thread, numbered in the order the threads
+// first wrote one); together they are the whole output. Rebuilding one log of
+// every thread interleaved two programs instruction by instruction wherever
+// two threads ran in turn -- coroutines, task.spawn, handlers -- so no block
+// repeated and no order held. Thread n's entries, in order; at least one
+// table, empty when nothing was output.
+std::vector<ThreadLog> threadLogs(const Engine& e)
+{
+    std::vector<ThreadLog> logs(std::max<std::size_t>(1, e.outputThreads));
+    for (std::size_t i = 0; i < e.output.size(); ++i)
+    {
+        const EntryPtr entry = e.output[i];
+        const std::size_t n = entry->thread ? entry->thread : 1;
+        if (n > logs.size())
+            logs.resize(n);
+        logs[n - 1].push_back(entry);
+    }
+    return logs;
+}
+
+// symbolic.decompile(LX [, { minblock = n }]) -> sources, assemblies: per
+// thread, its listing and the reconstruction it was decompiled from as Luau
+// assembly, {[1] = thread 1's, [2] = thread 2's, ...}; minblock (default 20)
 // is how many instructions a block needs before two copies of it make a
 // function, or a loop.
 int lDecompile(lua_State* L)
@@ -12726,10 +13189,18 @@ int lDecompile(lua_State* L)
         lua_pop(L, 1);
     }
     DebuggerAllocationScope scope(L);
-    // local source, assembly = symbolic.decompile(LX)
-    const auto [source, assembly] = decompile(e, minBlock);
-    lua_pushlstring(L, source.data(), source.size());
-    lua_pushlstring(L, assembly.data(), assembly.size());
+    // local sources, assemblies = symbolic.decompile(LX)
+    const std::vector<ThreadLog> logs = threadLogs(e);
+    lua_createtable(L, static_cast<int>(logs.size()), 0);
+    lua_createtable(L, static_cast<int>(logs.size()), 0);
+    for (std::size_t i = 0; i < logs.size(); ++i)
+    {
+        const auto [source, assembly] = decompile(e, minBlock, logs[i], i + 1);
+        lua_pushlstring(L, source.data(), source.size());
+        lua_rawseti(L, -3, static_cast<int>(i + 1));
+        lua_pushlstring(L, assembly.data(), assembly.size());
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
     return 2;
 }
 
@@ -12739,6 +13210,11 @@ int lClear(lua_State* L)
     e.output.clear();
     e.dropped = 0;
     e.explorations.clear();
+    // the thread numbering starts again with the next output
+    e.outputThreads = 0;
+    e.orphanThread = 0;
+    for (auto& [thread, ts] : e.threads)
+        ts.outputThread = 0;
     e.delivered = 0;
     e.droppedDelivered = 0;
     return 0;
@@ -12903,6 +13379,10 @@ int lExplored(lua_State* L)
         lua_setfield(L, -2, "level");
         lua_pushnumber(L, static_cast<double>(x.parent));
         lua_setfield(L, -2, "parent");
+        // the output table what it symbolized is in (0: it symbolized nothing
+        // on a thread that had output nothing yet)
+        lua_pushinteger(L, static_cast<lua_Integer>(x.thread));
+        lua_setfield(L, -2, "thread");
         if (x.kind == 1)
         {
             lua_pushnumber(L, static_cast<double>(x.callSeq));
@@ -13456,6 +13936,17 @@ int lTsymRemove(lua_State* L)
     return 1;
 }
 
+// symbolic.tsym_reset(LX) -> count: every T-symbol of the level cleared
+// (Engine::resetTsyms). For a VM that runs another nested VM after the first
+// one is done: the vregs/vcontext of the next are declared on a clean slate.
+int lTsymReset(lua_State* L)
+{
+    Engine& e = levelArgument(L, "symbolic.tsym_reset");
+    DebuggerAllocationScope scope(L);
+    lua_pushinteger(L, static_cast<lua_Integer>(e.resetTsyms()));
+    return 1;
+}
+
 // *** symbolic.rh_poison(location, from, to [, void]) ***
 //
 // Poisons history indices `from`..`to` of a location -- a register of the
@@ -13901,6 +14392,7 @@ void install(lua_State* L)
     set("csymcb", &lCsymcb);
     set("csymlist", &lCsymlist);
     set("tsym_remove", &lTsymRemove);
+    set("tsym_reset", &lTsymReset);
     set("rh_poison", &lRhPoison);
     set("vpc", &lVpc);
     set("symbolize", &lSymbolize);

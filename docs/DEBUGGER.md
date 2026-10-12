@@ -420,7 +420,8 @@ The debugger is per-thread. The setup script runs once, on the main thread, and
 the registrations it creates live in that thread's session; a coroutine the
 guest spawns starts clean. Two exceptions: a [timer](#timers) counts and fires
 on every thread, and the [symbolic engine](#symbolic-execution-the-symbolic-table) runs on every thread
-— each with an engine of its own, all writing one output. Two coroutines are two separate executions, and a
+— each with an engine state and an output table of its own, so `symbolic.decompile(LX)` returns one program
+per thread (see [Output](#output)). Two coroutines are two separate executions, and a
 registration follows the thread it was created on. (Extending a registration to
 cover coroutines the guest spawns is a planned refinement.)
 
@@ -864,6 +865,8 @@ why that is not a mode you can turn off.
 | `secure_call(lvl, func, ...)` | Call `func` with `lvl` frames hidden from the guest. |
 | `lock()` / `unlock()` / `islocked()` | Cooperative turn-taking between debugging threads. |
 | `useragent([mode])` / `setrequestform([form])` | The shape of `--online` requests. |
+| `fire_event(target, ...)` | Fire an event the way the engine does — an Instance's own (`BindableEvent`, `RemoteEvent`, `BindableFunction`, `RemoteFunction`, `.Changed` for anything else) or any signal — once the stop returns. |
+| `set_readonly_property(instance, member, value)` | `instance[member]` reads `value` from now on, read-only, computed or not a member at all. |
 
 And beside it, `symbolic` — the symbolic-execution engine; see
 [Symbolic execution](#symbolic-execution-the-symbolic-table).
@@ -872,18 +875,18 @@ And beside it, `symbolic` — the symbolic-execution engine; see
 
 The table above is the index; this is the reference. For each routine: what it
 is **for**, what it does **inside**, and its part in keeping the debugger
-**undetectable** to the program it watches. Eighteen `xdebug` functions, all of
+**undetectable** to the program it watches. Twenty `xdebug` functions, all of
 them reachable **only from the debugger's own environment**:
 
 ```
-connect  disconnect  end  fend  fexit  getaddress  getfenv  hookfunc
-isdbghooked  ishooked  islocked  lock  onend  restorefunc  secure_call
-setrequestform  unlock  useragent
+connect  disconnect  end  fend  fexit  fire_event  getaddress  getfenv
+hookfunc  isdbghooked  ishooked  islocked  lock  onend  restorefunc
+secure_call  set_readonly_property  setrequestform  unlock  useragent
 ```
 
-Nine are the debugger's own (`connect`, `disconnect`, `end`, `onend`, `fend`,
-`fexit`, `getfenv`, `useragent`, `setrequestform`, created by
-`Debugger::install`); nine are added by the
+Eleven are the debugger's own (`connect`, `disconnect`, `end`, `onend`, `fend`,
+`fexit`, `getfenv`, `useragent`, `setrequestform`, `fire_event`,
+`set_readonly_property`, created by `Debugger::install`); nine are added by the
 executor environment onto the same table (`hookfunc`, `restorefunc`,
 `ishooked`, `isdbghooked`, `lock`, `unlock`, `islocked`, `secure_call`,
 `getaddress`). Beside `xdebug` the environment has `symbolic`, the
@@ -1177,7 +1180,9 @@ This is where to write the output:
 
 ```lua
 xdebug.fend(function(ok, reason)
-    writefile("devirtualized.lua", symbolic.decompile(1))
+    for thread, source in symbolic.decompile(1) do      -- one program per thread
+        writefile("devirtualized." .. thread .. ".lua", source)
+    end
 end)
 ```
 
@@ -1191,6 +1196,66 @@ hook, a `fend`-less timer, a handler with no context at hand. As
 `context.fexit`: every thread is interrupted and suspended, the `fend`
 callbacks run with `ok = false, reason`, and then the script is unloaded and
 the host reports `reason` and exits non-zero.
+
+#### `xdebug.fire_event(target, ...)` → the member it fires
+
+**Purpose.** Simulate the engine firing an event (owner, 2026-10-12): for a
+handler the program connected but nothing offline will ever fire — a remote
+the server would send, a bindable another script would fire. `target` is an
+`RBXScriptSignal` (`part.Changed`, `x:GetPropertyChangedSignal("Name")`,
+`be.Event`), fired as it is, or an Instance, fired by its class:
+
+| class | fires | with |
+|---|---|---|
+| `BindableEvent` | `.Event` | the arguments |
+| `RemoteEvent`, `UnreliableRemoteEvent` | `.OnClientEvent` | the arguments |
+| `BindableFunction` | the `OnInvoke` callback | the arguments; its results are dropped |
+| `RemoteFunction` | the `OnClientInvoke` callback | the arguments; its results — the server's — are dropped |
+| a `ValueBase` | `.Changed`, then `GetPropertyChangedSignal("Value")` | the arguments, or with none its `Value`, as its `Changed` passes |
+| anything else | `.Changed`, then `GetPropertyChangedSignal(<the first argument>)` | the arguments: the property's name first |
+
+It returns the member (`"Event"`, `"OnClientEvent"`, `"OnInvoke"`,
+`"OnClientInvoke"`, `"Changed"`, or the signal's name) and raises
+`xdebug.fire_event: expected an Instance or an RBXScriptSignal, got <type>` for
+anything else.
+
+**Internals.** The request is queued, and fires when the stop that made it has
+handed the thread back to the guest — at the end of that instruction's step,
+after its handlers, probes and timers, before the instruction runs. Fired
+inside the callback, the handlers would be the debugger's own traffic: the
+symbolic engine skips that and no registration fires on it, and they would
+allocate in the debugger's memory category for as long as they lived. Then it
+fires as the engine fires any event (`Environment::fireEvent`): every
+connection on a **thread of its own**, started at once, whose stack holds
+nothing of what fired it (`debug.info(2, "f")` is `nil` in the handler), with
+only its upvalues and its own environment; a callback member the same way. The
+engine follows each handler on its thread, into that thread's output table. A
+request made after the run is over (from `fend`) never fires.
+
+**Undetectability.** The handlers are the guest's own threads, in its memory
+category. The arguments are what the callback passed — values it built are
+the debugger's (hidden from `getgc`) wherever the handler keeps them.
+
+`tests/debugger_fireevent_runtime.cmake` fires all six kinds and a signal.
+
+#### `xdebug.set_readonly_property(instance, member, value)` → nothing
+
+**Purpose.** Make `instance[member]` read `value` from now on: any member —
+read-only (`game.PlaceId`, `ClassName`), computed on read, or not a member at
+all — and any value, of any type, `nil` included. For the checks a sample
+makes against the place, the player or the instance it runs in.
+
+**Internals.** The value is held per instance and member, and the instance's
+`__index` answers it before anything the member would answer otherwise. Where
+the model keeps the member (`Name`, `Parent`, a stored property) it is written
+there too, so the host's own code sees it — without firing `Changed`
+(`fire_event` does that, when asked). The script's own assignment to the member
+ends it: from then on it reads what the script wrote, and the assignment fires
+`Changed` as any does. An assignment the client refuses (`part.ClassName =
+"X"`: read only) raises as before and leaves the value set.
+
+**Undetectability.** Nothing of it is in the guest's registry or its memory
+category: the value is held in the debugger's private reference table.
 
 #### The context's methods
 
@@ -1493,7 +1558,7 @@ xdebug.connect("timer", function(context)                        -- never run fo
 end, "clock", 60000)
 
 xdebug.fend(function(ok, reason)                                 -- the run has ended
-    writefile("devirtualized.lua", symbolic.decompile(1))         -- the virtual program, as Luau
+    writefile("devirtualized.lua", symbolic.decompile(1)[1])      -- thread 1's program, as Luau
 end)
 ```
 
@@ -1803,7 +1868,7 @@ end)
 symbolic.accelerate(1, true)
 xdebug.fend(function()
     for lx = 1, symbolic.levels() do
-        writefile("level" .. lx .. ".lua", symbolic.decompile(lx))           -- one program per level
+        writefile("level" .. lx .. ".lua", symbolic.decompile(lx)[1])        -- one program per level
     end
 end)
 ```
@@ -1953,7 +2018,7 @@ when a timer fires.
 
 #### 4. Read
 
-`symbolic.decompile(LX)` is the virtual program as Luau (see
+`symbolic.decompile(LX)` is the virtual program as Luau, one per thread (see
 [Decompiled output](#decompiled-output-symbolicdecompile));
 `symbolic.symbolized(LX)` and `symbolic.explored(LX)` are the data, for a
 devirtualizer of your own.
@@ -2208,6 +2273,29 @@ it holds the value (`tests/symbolic_poison_runtime.cmake`). Where removing the
 T-sym is not enough, [`rh_poison`](#symbolicrh_poisonlocation-from-to--void--count)
 takes the junk out of the walks instead.
 
+#### `symbolic.tsym_reset(LX)` → count
+
+**Purpose.** Clear every T-symbol level `LX` holds (owner, 2026-10-12): no
+register, table slot or upvalue is T-sym there any more, on any thread — what
+the instruction in flight is about to write included — so nothing is
+transparently symbolized until a declared container is read again. For a VM
+that runs one nested VM and then another on the same level: reset when the
+first is done, and the second's `vregs`/`vcontext` start on a clean slate.
+
+- **Declarations stay**: every `vregs`/`vcontext` registration is kept, so the
+  next read of the context is a T-sym origin as before.
+- **History stays.** It is native and cannot be reset: every state keeps the
+  write it came from. So the first operations on the new context can still
+  reach back, through history, to what came before — on the same thread, as
+  far back as the previous VM's last C-symbolic event. (Another thread's
+  engine state is its own.)
+- **Other levels are not touched.**
+
+Returns how many T-symbols were cleared. On a probe's path, the reset is put
+back with the rest of the path. `tests/symbolic_tsymreset_runtime.cmake`: a
+print of a value read from the context is an event before the reset and not
+after it (register and table slot alike), and a fresh read is T-sym again.
+
 #### `symbolic.rh_poison(location, from, to [, void])` → count
 
 **Purpose.** Poison history indices `from`..`to` of a location — its writes
@@ -2275,9 +2363,11 @@ location, because then closure *values* resolve too (`closure(F7)` in
 | `moves` | `true` | MOVE/GETUPVAL/GETVARARGS (and `debug` reads) of a T-sym make nodes (the raw slice is complete); `false` passes the symbol through instead |
 | `returns` | `true` | a return carrying a T-sym from the VM function is a concrete event |
 | `autojcc` | `0` | explore every symbolic jump's untaken side, this many instructions each (`true` = 2000) |
-| `jccnest` | `0` | how many levels of jumps met on explored paths are explored in turn: `0` only the run's own jumps (`symbolic.jcc(LX, count, nested_max)`) |
-| `callbacks` | `0` | run every Lua function handed to a C function, this many instructions each (`symbolic.callbacks(LX, count, ...)`); `0` is off |
-| `callbacknest` | `0` | how many levels of callbacks registered inside probes are probed in turn: `0` only the ones the run registers |
+| `jccnest` | `0` | on a jump's explored path, how many levels of the jumps met are explored in turn: `0` only the run's own jumps (`symbolic.jcc`'s `jcc_nested_max`) |
+| `jcccbnest` | `0` | on a jump's explored path, how many levels of the callbacks handed to C are probed: `0` none (`symbolic.jcc`'s `cb_nested_max`) |
+| `callbacks` | `0` | run every Lua function handed to a C function, on a thread of its own, this many instructions each (`symbolic.callbacks(LX, limit, ...)`); `0` is off |
+| `callbacknest` | `0` | inside a callback probe, how many levels of the callbacks it registers are probed in turn: `0` only the ones the run registers (`symbolic.callbacks`' `cb_nested_max`) |
+| `callbackjccnest` | `0` | inside a callback probe, how many levels of its jumps are explored: `0` none (`symbolic.callbacks`' `jcc_nested_max`) |
 | `maxexplorations` | `0` | stop exploring after this many (0 = no limit) |
 | `tracepaths` | `0` | record each exploration's first N instructions (`pc OPCODE depth=d -> callee`) in `explored()[i].trace` (`true` = 256) |
 | `skipimpure` | `true` | on an exploration, an impure call is replaced by a stub returning nothing; `false` ends the path there instead |
@@ -2316,24 +2406,31 @@ of the symbolic graph, whether or not anything symbolic reached it.
 
 Returns the node's sequence number.
 
-#### `symbolic.jcc(LX [, count [, nested_max [, cb]]])` → true | false, reason
+#### `symbolic.jcc(LX, limit [, cb_nested_max, jcc_nested_max [, cb]])` → true | false, reason
 
 **Purpose.** Two forms.
 
-- `symbolic.jcc(LX, count)`, from a handler stopped on a conditional jump (any; it
+- `symbolic.jcc(LX, limit)`, from a handler stopped on a conditional jump (any; it
   need not be symbolic): run the side the program will not take, for at most
-  `count` instructions (default 2000), then put everything back and let the
+  `limit` instructions (default 2000), then put everything back and let the
   program take its real side. Returns `false, reason` when not stopped on a
   jump.
-- `symbolic.jcc(LX, count, nested_max)`, anywhere: explore **every** symbolic jump
-  from now on (the `autojcc` and `jccnest` options), `count` instructions a
-  path. `nested_max` counts the levels of jumps met **on explored paths** that
-  are explored in turn, inside them: `0` explores the run's own jumps only, `1`
-  also the jumps on those paths, and so on. Past it a path takes its jumps as
-  they fall until its `count` runs out. Stopped on a jump, it also explores
-  that one. (Until 2026-10-11 the count included the first level: today's `0`
-  was `1`.) `cb`, optional, is the **jcc callback** (below); leaving it out
-  removes the one the level had.
+- `symbolic.jcc(LX, limit, cb_nested_max, jcc_nested_max [, cb])`, anywhere:
+  explore **every** symbolic jump from now on (the `autojcc`, `jcccbnest` and
+  `jccnest` options), `limit` instructions a path. On such a path,
+  `jcc_nested_max` counts the levels of the jumps met that are explored in
+  turn, inside it: `0` explores the run's own jumps only, `1` also the jumps
+  on those paths, and so on; past it a path takes its jumps as they fall until
+  its `limit` runs out. `cb_nested_max` counts the levels of the callbacks
+  handed to C on such a path that are [probed](#callback-inspection-symboliccallbacks):
+  `0` none. Everything explored inside a path gets the same `limit`; each
+  nested path has one level less of its own kind. Stopped on a jump, it also
+  explores that one. `cb`, optional, is the **jcc callback** (below); leaving
+  it out removes the one the level had. (Owner, 2026-10-12: jumps and
+  callbacks are nested apart, and each of `jcc` and `callbacks` says how deep
+  both go inside its own explorations. Until then the third argument was
+  today's `jcc_nested_max`, and a callback on a jump's path was probed by
+  `callbacks`' own rules.)
 
 See [Branch exploration](#branch-exploration-symbolicjcc).
 
@@ -2343,15 +2440,18 @@ nesting allows — it asks `cb(context)` first, with the
 [standard context](#the-context) of the jump (`context.event` is `"jcc"`,
 `context.kind` `"symbolic"`) and `context.jcc`: `pc`, `target`, `fallthrough`,
 `taken` (the side the program will take), `explore` (the side that would be
-explored), `seq` (the jump's entry), `limit` and `nested_max` (what it would be
-explored with), `level` (0 for a jump of the run, n for one on a path n
-explorations deep) and `vmlevel`. What it returns decides:
+explored), `seq` (the jump's entry), `limit`, `cb_nested_max` and
+`jcc_nested_max` (what it would be explored with — the nested maxima count
+the levels below that path), `level` (0 for a jump of the run, n for one on a
+path n jump explorations deep) and `vmlevel`. On a callback probe's thread
+`context.thread` is the probe's thread, and the callback is asked by the
+debugger session of the run's thread it came from. What it returns decides:
 
 | returns | the other side is |
 |---|---|
 | `true` (or nothing) | explored as configured |
 | `false` | not explored |
-| `{limit, nested_max}` (or `{limit = n, nested_max = m}`) | explored for `limit` instructions, and the jumps met on that path explored `nested_max` levels deep, with the same limit — whatever the options say |
+| `{limit, cb_nested_max, jcc_nested_max}` (or by those names) | explored for `limit` instructions; on that path the jumps met are explored `jcc_nested_max` levels deep and the callbacks handed to C probed `cb_nested_max` levels deep, with the same limit — whatever the options say |
 | `"!"` | **inverted**: the program itself goes the other way — it runs the side it was not going to take, for real — and neither side is explored |
 
 `"!"` changes what the program does: the run continues down the side the
@@ -2380,10 +2480,10 @@ rest. On a path, the callback runs on the path's state (which is put back
 afterwards); its own code is not part of the path.
 
 ```lua
-symbolic.jcc(1, 2000, 1, function(context)
+symbolic.jcc(1, 2000, 0, 1, function(context)
     for i, entry in symbolic.csymlist(1, 8) do       -- the last 8, oldest first, from 0
         if entry.extra.vreg == "Env.key" then
-            return { 200000, 5 }                      -- the program behind the check
+            return { 200000, 3, 5 }                   -- the program behind the check, its handlers too
         end
     end
     return true
@@ -2391,7 +2491,7 @@ end)
 ```
 
 `tests/symbolic_jcccb_runtime.cmake` pins it: `true` explores as configured,
-`false` nothing, `{5000, 1}` for a failed key check runs the program behind it
+`false` nothing, `{5000, 0, 1}` for a failed key check runs the program behind it
 to its end, its own jump explored inside, and `"!"` makes the run itself take
 the program's side (and, on a comparison only `__lt` decides, the negated
 comparison).
@@ -2416,16 +2516,39 @@ C-symbolized — a jcc callback deciding on a jump, a
 [`csymcb`](#symboliccsymcblx-callback--previous-callback) callback. Register
 history is not in it: what a walk used up is let go.
 
-#### `symbolic.callbacks(LX, count [, nesting_max])` → previous count
+#### `symbolic.callbacks(LX, limit [, cb_nested_max, jcc_nested_max [, cb]])` → previous limit
 
 **Purpose.** Callback inspection: every Lua function the program hands to a C
 function — `hookfunction(f, hook)`, `coroutine.wrap(f)`, `task.spawn(f)`,
-`signal:Connect(f)`, a `__newindex` callback, any of them — is run at once,
-with no arguments, as an exploration, for at most `count` instructions. See
+`signal:Connect(f)`, a `__newindex` callback, any of them — is run at once, **on
+a thread of its own** as an event handler is, as an exploration, for at most
+`limit` instructions. See
 [Callback inspection](#callback-inspection-symboliccallbacks). `0` turns it
-off. `nesting_max` counts the levels of callbacks registered **inside probes**
-that are probed in turn (`0`: only the ones the run registers), as
-`nested_max` does for jumps.
+off. Inside a probe, `cb_nested_max` counts the levels of the callbacks it
+registers that are probed in turn (`0`: only the ones the run registers), and
+`jcc_nested_max` the levels of its jumps that are explored (`0`: none), each
+with the same `limit` (the `callbacknest` and `callbackjccnest` options).
+
+**The callbacks callback.** `cb`, optional, is asked before each probe as
+`cb(context, func)`: `context` is the [standard context](#the-context) of the
+instruction that handed `func` over, with `context.callback` — `argument`
+(which argument of the call `func` was), `seq` (the call's entry), `limit`,
+`cb_nested_max` and `jcc_nested_max` (what the probe runs with), `level` (0
+for a callback the run registered, n for one registered n probes deep) and
+`vmlevel`; `func` is the function about to be probed. What it returns is what
+`func` is called with — nothing, no arguments. It may change `func` first —
+its upvalues (`debug.setupvalue`), constants (`debug.setconstant`), inner
+prototypes (`debug.setproto`) — for the probe only: those are put back with
+everything else when the probe ends. Anything else it changes stays changed.
+Leaving `cb` out removes the one the level had.
+
+```lua
+symbolic.callbacks(1, 5000, 1, 1, function(context, func)
+    if context.callback.argument == 1 then
+        return "player", 42                         -- what the event would pass
+    end
+end)
+```
 
 #### `symbolic.vmexit(LX)` → was it already / `symbolic.vmenter(LX)` → was it
 
@@ -2527,9 +2650,10 @@ is a Lua table of its own — about 1.7 KB of them an entry — so the whole of 
 `symbolized(1, 1, from, 100000)` — and let each page go before the next: the
 host's collection frees it before the guest runs again.
 
-#### `symbolic.decompile(LX [, { minblock = n }])` → source, assembly
+#### `symbolic.decompile(LX [, { minblock = n }])` → sources, assemblies
 
-The virtual program as Luau, rebuilt from the log alone: every concrete event a
+The virtual program as Luau, **one per thread**, each rebuilt from that
+thread's output table alone: every concrete event a
 statement in execution order; a block of `minblock` (default 20) or more
 instructions that occurs twice or more is a function its copies call; the same
 block back to back, split by a jcc, is a loop on that jcc; the run's side of a
@@ -2541,16 +2665,31 @@ decompiler's declaration pass. See
 `writefile` from an [`xdebug.fend`](#xdebugfendcb--nothing) callback. There is no
 `symbolic.assemble()` any more: `symbolized()` is the data.
 
-It returns two strings: the Luau `source`, and the `assembly` it was
-decompiled from — the same reconstruction, before it became Luau:
+It returns two tables, `sources[n]` and `assemblies[n]` for thread `n`: the
+Luau source, and the assembly it was decompiled from — the same
+reconstruction, before it became Luau. Threads are numbered as their output
+tables are ([Output](#output)): 1, 2, ... in the order they first
+C-symbolized something, so with one thread `sources[1]` is the program. There
+is always a table 1, a header and nothing else when nothing was output.
 
 ```lua
 xdebug.fend(function()
-    local source, assembly = symbolic.decompile(1)
-    writefile("devirtualized.lua", source)
-    writefile("devirtualized.asm", assembly)
+    local sources, assemblies = symbolic.decompile(1)
+    for thread, source in sources do
+        writefile("devirtualized." .. thread .. ".lua", source)
+        writefile("devirtualized." .. thread .. ".asm", assemblies[thread])
+    end
 end)
 ```
+
+**Why per thread** (owner, 2026-10-12). Two threads that run in turn —
+coroutines resumed one after the other, `task.spawn`ed handlers — write their
+entries one after the other into the whole output, so a single log of them
+interleaved two programs instruction by instruction: no block repeated, and
+no statement order held. Each thread's table holds its own entries only, in
+the order its thread made them. `tests/symbolic_threadout_runtime.cmake` runs
+one VM on two coroutines resumed a virtual instruction at a time and on the
+main thread, and requires three programs, each whole, in order and alone.
 
 The assembly is decompiled with the listing, not beside it: while the source
 is written, each statement, call, loop, function, explored side and callback
@@ -2637,8 +2776,11 @@ assemblies against line `n` of their listings.
 #### `symbolic.explored(LX)` → list
 
 One record per exploration: `id`, `kind` (`"jcc"` or `"callback"`), `level`
-(how deep it ran inside other explorations: 1 is a jump or a callback of the
-real run), `parent` (the exploration it ran inside, if any), `jcc` (the jump's
+(how deep it ran inside other explorations of its kind: 1 is a jump or a
+callback of the real run, or a callback on a jump's path), `parent` (the
+exploration it ran inside, if any), `thread` (the output table what it
+symbolized is in; 0 when it symbolized nothing on a thread that had output
+nothing yet), `jcc` (the jump's
 seq), `call` and `argument` (for a callback: the call that received it and
 which argument it was), `proto`, `pc`, `vpc`, `explored`
 (`"taken"`/`"fallthrough"`/`"callback"`), `ended`, `error`, `instructions`,
@@ -2807,18 +2949,20 @@ Pure builtins are all of `string`, `math` (except `random`/`randomseed`),
 `pairs`, `select`, `getmetatable`, `getfenv`, `newproxy`, `error`, `assert`;
 add more with `options({ pure = {...} })`.
 
-**Nested exploration.** With `symbolic.jcc(LX, count, nested_max)` a symbolic jump
+**Nested exploration.** With `symbolic.jcc(LX, count, cb_nested_max, jcc_nested_max)` a symbolic jump
 met on an explored path is explored too, from that path's state: the explored
-side of the explored side. `nested_max` is how many such levels: `0` explores
+side of the explored side. `jcc_nested_max` is how many such levels: `0` explores
 the run's own jumps only. Each nested path snapshots the path it is on and puts
 it back when it ends, so the outer path carries on exactly where it was. Past
-`nested_max` a path takes its jumps as they fall, until its `count` runs out —
+`jcc_nested_max` a path takes its jumps as they fall, until its `count` runs out —
 in `decompile` such a jump is `-- jcc: the run went where ... (the other side
 was not explored)`. `explored()` says where each one ran (`level`, `parent`),
 and `symbolic.decompile(LX)` nests the `if` blocks of the sides not taken the same
 way — so three levels of branches reached only down untaken sides come out as
 three nested blocks. `tests/symbolic_jccnest_runtime.cmake` runs one program at
-`nested_max` 0, 1 and 2 and requires each to see exactly as deep as it may.
+`jcc_nested_max` 0, 1 and 2 and requires each to see exactly as deep as it may.
+A callback handed to C on an explored path is probed `cb_nested_max` levels
+deep, with the path's limit (`tests/symbolic_cbthread_runtime.cmake`).
 
 **An error ends a path, not the run.** Whatever a path raises — a stubbed call's
 missing result, arithmetic on a register the real run never filled — ends that
@@ -2837,13 +2981,27 @@ argument 1; every table and buffer argument of a mutating builtin is saved now.
 A VM that hands a virtual function to the host — an event handler, a hook, a
 deferred task — leaves the VM there: when the host calls it, the VM is entered
 again with new state, and context crosses with the arguments. A run that never
-fires the event never shows that code. So with `symbolic.callbacks(LX, count,
-nesting_max)`, every Lua function passed to a C function is **run as soon as
-it is handed over**: with no arguments, as an exploration of up to `count`
-instructions, with exactly the rollback a branch exploration has. What it
-symbolizes is kept and attributed to the call that received it; then
-everything is put back and the program goes on — the program's output is
-byte-identical to a run without it.
+fires the event never shows that code. So with `symbolic.callbacks(LX, limit,
+cb_nested_max, jcc_nested_max [, cb])`, every Lua function passed to a C
+function is **run as soon as it is handed over**: on a thread of its own, with
+the arguments the callbacks callback gives (none without one), as an
+exploration of up to `limit` instructions, with exactly the rollback a branch
+exploration has. What it symbolizes is kept and attributed to the call that
+received it; then everything is put back and the program goes on — the
+program's output is byte-identical to a run without it.
+
+- **Its own thread** (owner, 2026-10-12). Roblox starts an event handler on a
+  new thread: nothing of the code that fired the event is on its stack —
+  `debug.info(2, "f")` is `nil` there — and it has only what the function
+  carries, its upvalues and its own environment. A probe does the same: a new
+  thread of the same Lua state (`lua_newthread` of the registering thread, so
+  the same globals, and every hook and global applies as before), run on the
+  same OS thread, with no parallelism, and an engine state of its own (its
+  registers' shadows start empty). An upvalue still open on the registering
+  thread's stack is that thread's register, so T-syms and history cross
+  through it both ways. What the probe C-symbolizes goes in the output table of
+  the run's thread it came from, at the call that received the function. The
+  thread is reset and let go when the probe ends.
 
 - **Which calls.** Any C function the program calls with a Lua function among
   its arguments — `hookfunction`, `coroutine.wrap`, `task.spawn`/`delay`,
@@ -2851,10 +3009,13 @@ byte-identical to a run without it.
   the function right away anyway (`pcall`, `xpcall`, `table.sort`, the pure
   library) are left out: it runs for real. Debugger functions are never probed.
 - **Nesting.** A callback registered inside a probe is probed in turn, inside
-  it, `nesting_max` levels deep (`0`: only the ones the run registers); past
-  that it is left alone.
-  Jumps inside a probe are explored under the `jcc` rules, so a handler's
-  branches come out too.
+  it, `cb_nested_max` levels deep (`0`: only the ones the run registers); past
+  that it is left alone. A jump inside a probe is explored `jcc_nested_max`
+  levels deep, so a handler's branches come out too; the jcc callback is asked
+  about them as about any. Both counts, and the limit, are the outermost
+  exploration's: `symbolic.callbacks`' for a callback the run registered,
+  `symbolic.jcc`'s for a callback handed over on a jump's explored path — or
+  what the jcc callback returned for that path.
 - **Errors.** A probe that raises ends there — `explored()` says `ended =
   "error"` with the message — and the program carries on as it would have.
   What the probe reached before the error is still output.
@@ -2864,18 +3025,34 @@ byte-identical to a run without it.
   is output only when its callback symbolized something.
 
 `tests/symbolic_callbacks_runtime.cmake` hands a toy VM's virtual functions to
-`coroutine.wrap`, which never calls them, with `callbacks(count, 1)`: a level-1
-handler with a branch of its own (explored inside the probe), a level-2 handler
-it registers, a level-3 one past `nesting_max` (never run), a handler that
-raises, and a plain function with nothing symbolic in it.
+`coroutine.wrap`, which never calls them, with `callbacks(count, 1, 1)`: a
+level-1 handler with a branch of its own (explored inside the probe), a level-2
+handler it registers, a level-3 one past `cb_nested_max` (never run), a handler
+that raises, and a plain function with nothing symbolic in it.
+`tests/symbolic_cbthread_runtime.cmake` gives the probe its arguments from the
+callbacks callback, which also changes a constant the function closes over:
+the probe runs on a thread that is not the registering one, whose outermost
+frame is the function's closure, it sees the arguments and the constant, and
+the program's own later call of the function does not; `jcc_nested_max` and
+`cb_nested_max` each gate their kind.
 
 ### Output
+
+**Each thread has its own output table** (owner, 2026-10-12); together they
+are the whole output, which `symbolized(LX)`, `csymlist` and `csymcb` read in
+the order it was made. Threads are numbered 1, 2, ... in the order they first
+C-symbolized something, and every entry says which table it is in (`thread`).
+A walk's entries go where its event's thread is, history made on another
+thread included; a callback probe writes into the table of the run's thread
+that registered the function. `symbolic.decompile(LX)` rebuilds each table
+apart, one program per thread; `clear(LX)` starts the numbering again.
 
 `symbolic.symbolized(LX)` returns entries `{ info, payload }`:
 
 | `info` field | meaning |
 |---|---|
 | `seq` | execution order (global, all threads) |
+| `thread` | the output table it is in: its thread's number |
 | `kind` | `vread`, `vwrite`, `op`, `load`, `store`, `call`, `jcc`, `return`, `origin`, `move`, or `history` (with the operation in `label`: `load`, `add`, `index`, `call`, ...) |
 | `virtual` | `true` for a T-sym entry, `false` for a history entry |
 | `dest`, `version` | the register it wrote and which write of it (`"R3"`, `2`) |
@@ -2984,10 +3161,10 @@ design, 2026-10-11):
   ([Callback inspection](#callback-inspection-symboliccallbacks)).
 
 `decompile` also returns that reconstruction as Luau assembly, before it
-became Luau — see [`symbolic.decompile`](#symbolicdecompilelx---minblock--n---source-assembly).
+became Luau — see [`symbolic.decompile`](#symbolicdecompilelx---minblock--n---sources-assemblies).
 
 The header says how much was found:
-`-- symbolic.decompile(LX): 740 entries, 60 statements; 1 function(s) and 1 loop(s) rebuilt from blocks of 20+ instructions repeated; 0 probe(s)`.
+`-- symbolic.decompile(): thread 1: 740 entries, 60 statements; 1 function(s) and 1 loop(s) rebuilt from blocks of 20+ instructions repeated; 0 probe(s)`.
 The result parses: every test that writes one runs it back through
 `--decompile`, and `tests/symbolic_repeat_runtime.cmake` runs one — a flat VM's
 — and requires it to print what the program printed.
@@ -3108,7 +3285,7 @@ using only what a profile run reported (see its header), and
 writes with `writefile` from `xdebug.fend`. Parts of it, next to the source:
 
 ```lua
--- source                               -- symbolic.decompile(1)
+-- source                               -- symbolic.decompile(1)[1]
 repeat                                  -- loop: 15 iterations of the same 5 instructions, split by a jcc; it went on while not (Stk13 < 20)
   acc2 = acc2 - 3                       repeat
 until acc2 < 20                             Stk13 = Stk13 - 3
@@ -3183,12 +3360,16 @@ callee's code (which follows it in the log, as the callee ran).
 | `symbolic-rollback` | explorations leave the program byte-identical to a run with no debugger |
 | `symbolic-toyvm` | a hand-written VM, devirtualized with both table and register contexts |
 | `symbolic-ironbrew` | the IronBrew 2 devirtualization above, written with `writefile` from `fend` and parsed back: functions from repeated blocks, fib's descents and the source's `repeat` as loops; no store into a table the virtual program holds in a vreg is a statement |
-| `symbolic-jccnest` | `jcc(count, nested_max)` at 0, 1 and 2 explores exactly as deep as it may (0: the run's own jumps only), each side not taken a nested `if not (<what held>) then ... end`, and the program is unchanged |
-| `symbolic-jcccb` | the jcc callback: `true` explores as configured, `false` nothing, `{limit, nested_max}` for a failed key check (found with `csymlist`) runs the program behind it to its end and is asked again on the path with the limits it gave; `"!"` inverts the key check on the run (the guest prints its program's output, the entry is `inverted`, the listing says so) and a comparison only `__lt` decides (the negated comparison runs); `csymlist` by position and by `last`, from 0, matches `symbolized` |
+| `symbolic-jccnest` | `jcc(LX, count, 0, jcc_nested_max)` at 0, 1 and 2 explores exactly as deep as it may (0: the run's own jumps only), each side not taken a nested `if not (<what held>) then ... end`, and the program is unchanged |
+| `symbolic-jcccb` | the jcc callback: `true` explores as configured, `false` nothing, `{limit, cb_nested_max, jcc_nested_max}` for a failed key check (found with `csymlist`) runs the program behind it to its end and is asked again on the path with the limits it gave; `"!"` inverts the key check on the run (the guest prints its program's output, the entry is `inverted`, the listing says so) and a comparison only `__lt` decides (the negated comparison runs); `csymlist` by position and by `last`, from 0, matches `symbolized` |
 | `symbolic-levels` | a VM inside a VM: L2 declared from inside L1's `csymcb` callback, from L1's vwrite of the inner register file (`object`, `key`, `rawvalue`, before the store runs); each level's output names only its own context (L1: the 27 dispatch jumps; L2: the inner program's one jump and two prints); each callback gets every entry once, each on exactly one event's pathway; real mode per level; `decompile(2)` is the inner program and prints what the guest printed; levels are made in order and every routine names one |
 | `symbolic-poison` | `tsym_remove` takes a junk slot out of a level's context (no vread, vwrite or format call left) and a register out of T-sym (its print is no event); `rh_poison` on a table slot with `void` 0, 1 and 2 and on a register by name surfaces exactly the walk's whole, before or after side; the callback sees each walk's full pathway by status, and `history` the voided part (`~`) while it runs |
 | `symbolic-repeat` | a flat VM (a virtual call only moves the pc): its function and its loop are rebuilt from repeated blocks, a jcc before the function's code stays above the call, copies back to back with no jcc are two calls, registers are the VM's shared state; the listing, run, prints what the program printed; at `minblock` 30 nothing repeats and it still does; decompile's second result is the same reconstruction as assembly (`F1:` once, `CALL F1` at its four copies, the loop between `LOOP` and `ENDLOOP`, `main:`) |
 | `symbolic-callbacks` | callback inspection: probes, a branch inside one, the nesting limit, a probe that raises, the empty callback; `callbacks(0)` probes nothing |
+| `symbolic-cbthread` | a probe runs on a thread of its own (its jump is asked about off the registering thread, with only the function's closure on its stack), called with what the callbacks callback returned and with the constant it changed, both for the probe only; `cb_nested_max` and `jcc_nested_max` each gate their kind, on `jcc` paths and in probes |
+| `symbolic-threadout` | one program per thread: two coroutines resumed a virtual instruction at a time and the main thread each decompile to their own program, whole, in order and alone, and `symbolized()` tags the same entries with the same number |
+| `symbolic-tsymreset` | `tsym_reset`: a print of a value read from the context is an event before it and not after it (a register and a table slot), a fresh read of the context is T-sym again; the control run keeps all three |
+| `debugger-fireevent` | `xdebug.fire_event` on a BindableEvent, RemoteEvent, BindableFunction, RemoteFunction, StringValue, Part and a signal fires each after the stop, each handler on its own thread with `debug.info(2, "f")` nil; `set_readonly_property` on `game.PlaceId`, `ClassName`, `Name` and a member that does not exist, until the script's own write |
 | `debugger-lifecycle` | `end`/`onend` for finished, errored and suspended threads; `fend` once, after deferred work; `fexit` calling `fend` with its reason |
 | `symbolic-realmode` | `vmexit`/`vmenter`: every real-mode instruction an event as it ran, its writes indexed continuously and leading nowhere, nothing outside real mode reaching into it |
 | `symbolic-luraphshape` | a toy VM shaped like Luraph 14.7: a self-patched opcode and constant read as code (`"code"`; the control run without it shows the symbolic dispatch), the vpc rule on a wrapper suspended in `pcall(interpreter)` when the engine was enabled (its activation has a serial; its helper's `...` is not its argument), a helper's concrete count staying concrete, and a virtual function the host enters twice as a metamethod being both runs, each with its return; the listing parses; `only = { main }` keeps the other function's events out while main's statements stay |

@@ -58,7 +58,7 @@ end, "calls", env.pcall)
 
 xdebug.fend(function(ok, reason)
 	print("[fend]", ok, reason)
-	local listing = symbolic.decompile(1)
+	local listing = symbolic.decompile(1)[1] -- thread 1's program
 	writefile("decompiled.lua", listing)
 	print("[sym] listing begin")
 	print(listing)

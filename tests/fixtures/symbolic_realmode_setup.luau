@@ -75,7 +75,7 @@ xdebug.fend(function()
 	end
 	local s = symbolic.stats(1)
 	print(string.format("[stats] realmode=%s realinstructions=%d realentries=%d", tostring(s.realmode), s.realinstructions, realCount))
-	local listing = symbolic.decompile(1)
+	local listing = symbolic.decompile(1)[1] -- thread 1's program
 	writefile("decompiled.lua", listing)
 	print("[sym] listing begin")
 	print(listing)

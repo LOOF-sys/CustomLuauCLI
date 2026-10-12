@@ -864,12 +864,14 @@ struct Debugger::Impl
     void runInit(lua_State* state, Session& session);
     // The callback is called as callback(context, event, <registration
     // params>), or -- with pushArguments -- callback(context, <what it pushes>).
-    // readResult sees its first result; a symbolic engine's callback may run on
-    // a probe's path (evenSpeculating), which nothing else reports from.
+    // readResult sees its first result (readResults all of them); a symbolic
+    // engine's callback may run on a probe's path (evenSpeculating), which
+    // nothing else reports from.
     void fire(lua_State* state, Session& session, Watch& watch, const char* event,
         const std::function<void(lua_State*, int)>& decorate,
         const std::function<int(lua_State*)>& pushArguments = {},
-        const std::function<void(lua_State*)>& readResult = {}, bool evenSpeculating = false);
+        const std::function<void(lua_State*)>& readResult = {}, bool evenSpeculating = false,
+        const std::function<void(lua_State*, int, int)>& readResults = {});
 
     // Compile `source` into a callback closure for `session`, retained forever.
     bool loadCallback(lua_State* state, Session& session, std::string_view source,
@@ -896,6 +898,11 @@ struct Debugger::Impl
     std::vector<TimerRegistration> timers;
     int nextTimerId = 1 << 24; // apart from the per-session registration ids
     void checkTimers(lua_State* state, Session& session);
+
+    // xdebug.fire_event(target, ...): each a ref to {n, target, ...}, fired
+    // once the stop that asked has handed the thread back to the guest.
+    std::vector<int> pendingFires;
+    void flushFiredEvents(lua_State* state);
 };
 
 // ---------------------------------------------------------- context plumbing
@@ -1727,7 +1734,8 @@ void pushFullEnvProxy(lua_State* state, int envIndex, lua_State* thread);
 
 void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, const char* event,
     const std::function<void(lua_State*, int)>& decorate, const std::function<int(lua_State*)>& pushArguments,
-    const std::function<void(lua_State*)>& readResult, bool evenSpeculating)
+    const std::function<void(lua_State*)>& readResult, bool evenSpeculating,
+    const std::function<void(lua_State*, int, int)>& readResults)
 {
     // A stop may nest: a callback can run guest code, and that guest code is
     // monitored. Cap the depth so a handler that re-triggers itself through the
@@ -2001,10 +2009,16 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
                 lua_remove(state, params);
             }
         }
-        if (lua_pcall(state, arguments, readResult ? 1 : 0, 0) != LUA_OK)
+        const int callee = lua_gettop(state) - arguments;
+        if (lua_pcall(state, arguments, readResults ? LUA_MULTRET : readResult ? 1 : 0, 0) != LUA_OK)
         {
             std::fprintf(stderr, "debugger callback error: %s\n", lua_tostring(state, -1));
             lua_pop(state, 1);
+        }
+        else if (readResults)
+        {
+            readResults(state, callee, lua_gettop(state) - callee + 1);
+            lua_settop(state, callee - 1);
         }
         else if (readResult)
         {
@@ -3206,6 +3220,21 @@ void Debugger::Impl::onDebugStep(lua_State* state, lua_Debug* ar)
     // comparison, stops) is the debugger's: hidden, and off the guest's GC pace.
     // The stack guard is declared first so it runs last, after the scope.
     GuestStackGuard stackGuard(state);
+    // Then what xdebug.fire_event queued fires: once the scope below has
+    // ended, so the handlers are the guest's own threads, in its memory
+    // category and outside any debugger callback (the engine and the
+    // registrations see them). Not while an error unwinds the step.
+    struct FireQueued
+    {
+        Impl* impl;
+        lua_State* state;
+        int exceptions = std::uncaught_exceptions();
+        ~FireQueued()
+        {
+            if (std::uncaught_exceptions() == exceptions && !impl->pendingFires.empty())
+                impl->flushFiredEvents(state);
+        }
+    } fireQueued{impl, state};
     DebuggerAllocationScope allocation(state);
 
     if (impl->hardExit && !impl->elevated)
@@ -3245,6 +3274,42 @@ void Debugger::Impl::onDebugStep(lua_State* state, lua_Debug* ar)
     // Timers last: after every symbolic and registration event for this
     // instruction has been delivered and has completed.
     impl->checkTimers(state, *session);
+}
+
+// *** xdebug.fire_event: THE EVENT FIRES WHEN THE DEBUGGER LETS GO. *** Fired
+// inside a callback, the handlers would be the debugger's own traffic -- the
+// engine skips it, no registration fires on it -- and would allocate in the
+// debugger's category for the rest of their lives. So a request waits for the
+// end of the step that made it, and fires there, as the engine fires one
+// (Environment::fireEvent): every handler on a new thread, started at once.
+void Debugger::Impl::flushFiredEvents(lua_State* state)
+{
+    if (hardExit || symbolic::speculating() || debuggerInCallback())
+        return;
+    std::vector<int> fires = std::move(pendingFires);
+    pendingFires.clear();
+    for (const int ref : fires)
+    {
+        const int top = lua_gettop(state);
+        int count = 0;
+        {
+            DebuggerAllocationScope allocation(state);
+            lua_pushcfunction(state, &Environment::fireEvent, "fire_event");
+            debuggerGetRef(state, ref);
+            const int packed = lua_gettop(state);
+            lua_rawgeti(state, packed, 0);
+            count = static_cast<int>(lua_tointeger(state, -1));
+            lua_pop(state, 1);
+            lua_checkstack(state, count + 2);
+            for (int i = 1; i <= count; ++i)
+                lua_rawgeti(state, packed, i);
+            lua_remove(state, packed);
+            debuggerUnref(state, ref);
+        }
+        if (lua_pcall(state, count, 0, 0) != LUA_OK)
+            std::fprintf(stderr, "xdebug.fire_event: %s\n", lua_tostring(state, -1) ? lua_tostring(state, -1) : "error");
+        lua_settop(state, top);
+    }
 }
 
 void Debugger::Impl::checkTimers(lua_State* state, Session& session)
@@ -4634,6 +4699,45 @@ int lSetRequestForm(lua_State* state)
     return 1;
 }
 
+namespace
+{
+// xdebug.fire_event(target, ...) -> the member it fires: simulate the engine
+// firing an event -- an RBXScriptSignal, or an Instance's own (BindableEvent
+// .Event, RemoteEvent .OnClientEvent, BindableFunction .OnInvoke,
+// RemoteFunction .OnClientInvoke, .Changed for anything else) -- with these
+// arguments, once the stop that asked has returned (flushFiredEvents).
+int lFireEvent(lua_State* state)
+{
+    Debugger::Impl* impl = activeImpl();
+    if (!impl)
+        luaL_error(state, "xdebug.fire_event: the debugger is not running");
+    std::string error;
+    const std::string member = Environment::fireEventTarget(state, 1, error);
+    if (member.empty())
+        luaL_error(state, "%s", error.c_str());
+    const int count = lua_gettop(state);
+    lua_createtable(state, count, 1);
+    lua_pushinteger(state, count);
+    lua_rawseti(state, -2, 0);
+    for (int i = 1; i <= count; ++i)
+    {
+        lua_pushvalue(state, i);
+        lua_rawseti(state, -2, i);
+    }
+    impl->pendingFires.push_back(debuggerRef(state, -1));
+    lua_pop(state, 1);
+    lua_pushlstring(state, member.data(), member.size());
+    return 1;
+}
+
+// xdebug.set_readonly_property(instance, member, value): instance[member]
+// reads `value` from now on, read-only or not (Environment::setReadonlyProperty).
+int lSetReadonlyProperty(lua_State* state)
+{
+    return Environment::setReadonlyProperty(state);
+}
+} // namespace
+
 void Debugger::install()
 {
     lua_State* state = impl_->globalState;
@@ -4658,6 +4762,8 @@ void Debugger::install()
     set("getfenv", &lScriptEnv);
     set("useragent", &lUserAgent);
     set("setrequestform", &lSetRequestForm);
+    set("fire_event", &lFireEvent);
+    set("set_readonly_property", &lSetReadonlyProperty);
 
     // Into the REGISTRY, never a global. See kDebuggerApiRegistryKey: a guest
     // that can reach `xdebug` can inspect and disarm the thing watching it, and
@@ -4899,6 +5005,8 @@ bool debuggerCallSymbolic(lua_State* state, const SymbolicCall& call)
     if (!impl || !state || call.callbackRef == LUA_NOREF || (symbolic::speculating() && !call.duringProbe))
         return false;
     Session* session = impl->existingSession(state);
+    if (!session && call.sessionThread)
+        session = impl->existingSession(call.sessionThread);
     // fire() refuses a stop nested this deep; what it would have handed over
     // waits for the next one
     if (!session || session->inCallback || session->fireDepth >= 4)
@@ -4910,7 +5018,7 @@ bool debuggerCallSymbolic(lua_State* state, const SymbolicCall& call)
     watch.name = "L" + std::to_string(call.level);
     const std::function<int(lua_State*)> none = [](lua_State*) { return 0; };
     impl->fire(state, *session, watch, call.event, call.decorate, call.pushArguments ? call.pushArguments : none,
-        call.readResult, call.duringProbe);
+        call.readResult, call.duringProbe, call.readResults);
     return true;
 }
 

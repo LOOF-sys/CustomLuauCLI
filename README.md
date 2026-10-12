@@ -147,7 +147,7 @@ every value read from them through every Luau instruction natively, emitting the
 instructions that contributed to each virtual write, each call into C, each
 branch and each return — and it runs the branches the program does not take,
 restoring the program's state exactly afterwards. Each thread gets its own
-engine; all of them write one output, in execution order, and nothing reaches it
+engine state and its own output table, and nothing reaches it
 until a concrete event (a write to the VM's registers, a C call with a symbolic
 argument, a symbolic branch) seals the history that led there. That history is
 every register, table and buffer write behind each value the event used, each an
@@ -159,24 +159,29 @@ local VM = { sizecode = 3099, params = 0, vararg = true }   -- from symbolic.pro
 symbolic.vcontext(1, { "container", register = 10, proto = VM, name = "Stk" },  -- its register file
                   { "global", "game" })                                      -- a global it uses
 symbolic.vpc(1, { "register", 4, proto = VM })
-symbolic.jcc(1, 3000, 1)         -- explore untaken branches, and the branches on them
-symbolic.callbacks(1, 3000, 1)   -- run every function handed to C (handlers, hooks) as it is handed over
+symbolic.jcc(1, 3000, 1, 1)         -- explore untaken branches, the branches and handlers on them
+symbolic.callbacks(1, 3000, 1, 1)   -- run every function handed to C (handlers, hooks), on its own thread
 symbolic.accelerate(1, true)
 xdebug.fend(function()        -- once, when the run is over
-    local source, assembly = symbolic.decompile(1)
-    writefile("devirtualized.lua", source)
-    writefile("devirtualized.asm", assembly)
+    local sources, assemblies = symbolic.decompile(1)   -- one program per thread
+    for thread, source in sources do
+        writefile("devirtualized." .. thread .. ".lua", source)
+        writefile("devirtualized." .. thread .. ".asm", assemblies[thread])
+    end
 end)
 ```
 
-`symbolic.decompile(LX)` is the virtual program as Luau, rebuilt from the log
-alone -- and, as its second result, the same reconstruction as Luau assembly
-before it was decompiled (`local source, assembly = symbolic.decompile(1)`).
+`symbolic.decompile(LX)` is the virtual program as Luau, one per thread, each
+rebuilt from that thread's output alone -- and, as its second result, the same
+reconstructions as Luau assembly before they were decompiled
+(`local sources, assemblies = symbolic.decompile(1)`).
 A VM has no call depth: a block of 20 or more instructions the run did
 twice or more is a function its copies call, the same block back to back split
 by a jcc is a loop on that jcc, the side a jcc did not take, when explored, is
 `if not (<what the jcc evaluated to>) then ... end`, and each probed callback
-a function in the call that received it. `symbolic.vmexit(LX)`/`vmenter(LX)` mark where the VM leaves virtual
+a function in the call that received it -- run on a thread of its own, as
+Roblox runs an event handler, with the arguments `symbolic.callbacks`' callback
+gives it. `symbolic.vmexit(LX)`/`vmenter(LX)` mark where the VM leaves virtual
 operation for code that is not virtualized: every instruction there is output
 as it runs, and nothing it writes is linked into history.
 `tests/symbolic_ironbrew_runtime.cmake` devirtualizes an IronBrew 2
@@ -191,8 +196,11 @@ the container and slot a vwrite wrote, and the exact history pathway its walk
 took -- before that history is let go. Each level is its own engine,
 with its own T-sym, events and output, so `symbolic.decompile(2)` is the inner
 program alone. `symbolic.tsym_remove(LX, ...)` takes junk out of a level's
-T-sym, and `symbolic.rh_poison(...)` voids what a walk surfaces past a
-poisoned history index.
+T-sym, `symbolic.tsym_reset(LX)` clears all of it (for the next nested VM on a
+clean slate), and `symbolic.rh_poison(...)` voids what a walk surfaces past a
+poisoned history index. `xdebug.fire_event(instance, ...)` fires an event the
+program connected, as the engine would, and
+`xdebug.set_readonly_property(instance, member, value)` sets any member.
 
 A C-symbolic entry is kept as its instruction's bytes and its symbol
 information -- where it ran, which entries fed it, the virtual register and

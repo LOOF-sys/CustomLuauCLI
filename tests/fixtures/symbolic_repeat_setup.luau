@@ -16,7 +16,8 @@ end, "index")
 
 xdebug.fend(function()
 	-- the source, and the reconstruction it was decompiled from as Luau assembly
-	local listing, assembly = symbolic.decompile(1, { minblock = MIN_BLOCK })
+	local sources, assemblies = symbolic.decompile(1, { minblock = MIN_BLOCK })
+	local listing, assembly = sources[1], assemblies[1] -- thread 1's
 	writefile("assembly.txt", assembly)
 	writefile("decompiled.lua", listing)
 	print("[sym] listing begin")

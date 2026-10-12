@@ -4,7 +4,7 @@ symbolic.accelerate(1, true)
 -- jcc(count, nested_max): every symbolic jump is explored, 300 instructions a
 -- path; a jump met on an explored path is explored in turn, NESTED_MAX levels
 -- deep. Past that, the path takes its jumps as they fall.
-symbolic.jcc(1, 300, NESTED_MAX)
+symbolic.jcc(1, 300, 0, NESTED_MAX)
 
 local bound = false
 local registration
@@ -24,7 +24,7 @@ xdebug.fend(function()
 	for _, x in symbolic.explored(1) do
 		print(string.format("[explored] id=%d kind=%s level=%d parent=%d ended=%s", x.id, x.kind, x.level, x.parent or 0, x.ended))
 	end
-	local listing = symbolic.decompile(1)
+	local listing = symbolic.decompile(1)[1] -- thread 1's program
 	writefile("decompiled.lua", listing)
 	print("[sym] listing begin")
 	print(listing)

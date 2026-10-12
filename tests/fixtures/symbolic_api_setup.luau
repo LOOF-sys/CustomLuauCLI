@@ -128,13 +128,16 @@ xdebug.connect("monitor", function(context)
 	check("explored.ended", x and x.ended)
 	check("explored.trace", x and x.trace and #x.trace > 0)
 
-	-- symbolic.decompile(1): the events as Luau. compile is its earlier name;
-	-- assemble (the raw per-function grouping) is gone.
-	local listing = symbolic.decompile(1)
+	-- symbolic.decompile(1): the events as Luau, one program per thread (this
+	-- guest has one). compile is its earlier name; assemble (the raw
+	-- per-function grouping) is gone.
+	local sources, assemblies = symbolic.decompile(1)
+	check("decompile.tables", type(sources) == "table" and type(assemblies) == "table" and #sources == #assemblies)
+	local listing = sources[1]
 	check("decompile.mem", string.find(listing, "local Mem_4_u32 = Mem_0_u32 + 1", 1, true) ~= nil)
 	check("decompile.speculative", string.find(listing, "R1 + 100", 1, true) ~= nil)
 	check("decompile.parses", loadstring(listing) ~= nil)
-	check("decompile.compile", symbolic.compile(1) == listing)
+	check("decompile.compile", symbolic.compile(1)[1] == listing)
 	check("assemble.removed", symbolic.assemble == nil)
 
 	check("forget", symbolic.forget(1, { ["local"] = "acc", proto = { name = "registerVm" } }))

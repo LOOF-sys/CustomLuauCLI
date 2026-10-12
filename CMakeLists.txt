@@ -1034,6 +1034,46 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
     )
 
     add_test(
+        NAME custom-luau-symbolic-cbthread-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_cbthread_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_cbthread_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-cbthread-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_cbthread_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-threadout-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_threadout_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_threadout_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-threadout-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_threadout_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-tsymreset-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_tsymreset_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_tsymreset_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-tsymreset-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_tsymreset_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-fireevent-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_fireevent_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_fireevent_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-fireevent-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_fireevent_runtime.cmake"
+    )
+
+    add_test(
         NAME custom-luau-decompile-semantics-runtime
         COMMAND "${CMAKE_COMMAND}"
             "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"

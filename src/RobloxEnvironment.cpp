@@ -2165,6 +2165,17 @@ struct Environment::Impl
     // function lives in the registry and this maps "<instance id>:<member>" to
     // its ref. Same mechanism connections use for their handlers.
     std::unordered_map<std::string, int> callbackRefs;
+    // xdebug.set_readonly_property: "<instance id>:<member>" -> the value a
+    // script reads there, held in the debugger's ref table (an explicit nil
+    // included), until the script assigns the member itself.
+    struct PropertyOverride
+    {
+        int ref = LUA_NOREF;
+        bool isNil = false;
+    };
+    std::unordered_map<std::string, PropertyOverride> propertyOverrides;
+    // While set, the model's writes fire nothing (set_readonly_property).
+    int muteModelEvents = 0;
     std::string memoryCategory;
     // MemStorageService is a real service that was present but had no methods,
     // so SetItem/GetItem threw "not a valid member". It is a flat string store.
@@ -5844,6 +5855,19 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
     if (Debugger* debugger = Debugger::active(); debugger && debugger->watchingInstances())
         debugger->onInstanceAccess(state, box->value.get(), box->value->name(), key, false);
 
+    // xdebug.set_readonly_property: exactly what it set, before anything the
+    // member would otherwise answer
+    if (!owner->propertyOverrides.empty())
+        if (const auto found = owner->propertyOverrides.find(std::to_string(box->value->id()) + ":" + std::string(key));
+            found != owner->propertyOverrides.end())
+        {
+            if (found->second.isNil)
+                lua_pushnil(state);
+            else
+                debuggerGetRef(state, found->second.ref);
+            return 1;
+        }
+
     if (key == "Name")
     {
         lua_pushlstring(state, box->value->name().data(), box->value->name().size());
@@ -6688,6 +6712,32 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
     ActiveStateScope scope(owner, state);
     InstanceBox* box = requireInstanceBox(state, 1);
     const std::string key = checkMemberKey(state, 2, true);
+
+    // A member xdebug.set_readonly_property set reads what the script assigns
+    // from now on. A write that raises (a read-only member) leaves it set: the
+    // override is put back while the error unwinds.
+    struct OverrideEnds
+    {
+        Impl* owner;
+        lua_State* state;
+        std::string key;
+        PropertyOverride taken;
+        int exceptions = std::uncaught_exceptions();
+        ~OverrideEnds()
+        {
+            if (taken.ref == LUA_NOREF && !taken.isNil)
+                return;
+            if (std::uncaught_exceptions() > exceptions)
+                owner->propertyOverrides[key] = taken;
+            else if (taken.ref != LUA_NOREF)
+                debuggerUnref(state, taken.ref);
+        }
+    } overrideEnds{owner, state, std::to_string(box->value->id()) + ":" + key, {}};
+    if (const auto found = owner->propertyOverrides.find(overrideEnds.key); found != owner->propertyOverrides.end())
+    {
+        overrideEnds.taken = found->second;
+        owner->propertyOverrides.erase(found);
+    }
 
     // An Instance property write never reaches a store instruction the debugger
     // could decode, so it is reported from here.
@@ -17967,6 +18017,175 @@ int Environment::Impl::lFireProximityPrompt(lua_State* state)
     return 0;
 }
 
+std::string Environment::fireEventTarget(lua_State* state, int index, std::string& error)
+{
+    if (SignalBox* signal = testBox<SignalBox>(state, index, kSignalMeta))
+    {
+        if (signal->instance.expired())
+        {
+            error = "xdebug.fire_event: the signal's instance is gone";
+            return std::string();
+        }
+        return signal->name;
+    }
+    InstanceBox* box = testBox<InstanceBox>(state, index, kInstanceMeta);
+    if (!box || !box->value || !box->owner)
+    {
+        error = std::string("xdebug.fire_event: expected an Instance or an RBXScriptSignal, got ") + luaL_typename(state, index);
+        return std::string();
+    }
+    const std::shared_ptr<Instance>& instance = box->value;
+    if (instance->isA("BindableEvent"))
+        return "Event";
+    if (instance->isA("RemoteEvent") || instance->isA("UnreliableRemoteEvent"))
+        return "OnClientEvent";
+    if (instance->isA("BindableFunction"))
+        return "OnInvoke";
+    if (instance->isA("RemoteFunction"))
+        return "OnClientInvoke";
+    return "Changed";
+}
+
+// *** xdebug.fire_event: THE ENGINE FIRES AN EVENT. *** Every connection runs
+// on a thread of its own, started at once (fireSignal, as for any engine
+// event): the handler's stack holds nothing of what fired it, so
+// debug.info(2, "f") is nil there, and it has only its upvalues and its own
+// environment. A callback member (OnInvoke, OnClientInvoke) is called the same
+// way, on its own thread; where its results go -- the server, for
+// OnClientInvoke -- is not here, so they are dropped. .Changed fires with the
+// arguments given, and then the GetPropertyChangedSignal connections of the
+// property the first argument names; a ValueBase with no arguments passes its
+// Value, as its Changed does.
+int Environment::fireEvent(lua_State* state)
+{
+    std::string error;
+    const std::string member = fireEventTarget(state, 1, error);
+    if (member.empty())
+        luaL_error(state, "%s", error.c_str());
+    const int top = lua_gettop(state);
+    const auto arguments = [&](lua_State* callbackState) {
+        lua_checkstack(callbackState, top + 1);
+        for (int index = 2; index <= top; ++index)
+        {
+            lua_pushvalue(state, index);
+            if (callbackState != state)
+                lua_xmove(state, callbackState, 1);
+        }
+        return top - 1;
+    };
+
+    if (SignalBox* signal = testBox<SignalBox>(state, 1, kSignalMeta))
+    {
+        Impl* owner = static_cast<Impl*>(signal->owner);
+        Impl::ActiveStateScope scope(owner, state);
+        owner->fireSignal(signal->instance.lock(), signal->name, arguments);
+        return 0;
+    }
+
+    InstanceBox* box = testBox<InstanceBox>(state, 1, kInstanceMeta);
+    Impl* owner = static_cast<Impl*>(box->owner);
+    Impl::ActiveStateScope scope(owner, state);
+    const std::shared_ptr<Instance> instance = box->value;
+    if (member == "OnInvoke" || member == "OnClientInvoke")
+    {
+        const auto found = owner->callbackRefs.find(std::to_string(instance->id()) + ":" + member);
+        if (found == owner->callbackRefs.end())
+            return 0; // nothing assigned: nothing runs
+        lua_getref(state, found->second);
+        const int function = lua_gettop(state);
+        const int count = arguments(state);
+        if (owner->scheduler)
+        {
+            owner->scheduler->spawn(state, function);
+            lua_settop(state, function - 1);
+        }
+        else if (lua_pcall(state, count, 0, 0) != LUA_OK)
+        {
+            std::fprintf(stderr, "xdebug.fire_event: %s.%s: %s\n", instance->fullName().c_str(), member.c_str(),
+                lua_tostring(state, -1) ? lua_tostring(state, -1) : "error");
+            lua_pop(state, 1);
+        }
+        return 0;
+    }
+    if (member == "Changed")
+    {
+        const bool valueBase = DataModel::classIsA(instance->className(), "ValueBase");
+        if (valueBase && top < 2)
+        {
+            const Value* value = instance->property("Value");
+            owner->fireSignal(instance, "Changed", [&](lua_State* callbackState) {
+                owner->pushValue(callbackState, value ? *value : Value{});
+                return 1;
+            });
+            owner->fireSignal(instance, "PropertyChanged:Value");
+            return 0;
+        }
+        owner->fireSignal(instance, "Changed", arguments);
+        if (valueBase)
+            owner->fireSignal(instance, "PropertyChanged:Value");
+        else if (top >= 2 && lua_type(state, 2) == LUA_TSTRING)
+            owner->fireSignal(instance, "PropertyChanged:" + std::string(lua_tostring(state, 2)));
+        return 0;
+    }
+    owner->fireSignal(instance, member, arguments);
+    return 0;
+}
+
+int Environment::setReadonlyProperty(lua_State* state)
+{
+    InstanceBox* box = testBox<InstanceBox>(state, 1, kInstanceMeta);
+    if (!box || !box->value || !box->owner)
+        luaL_error(state, "xdebug.set_readonly_property: expected an Instance, got %s", luaL_typename(state, 1));
+    if (lua_type(state, 2) != LUA_TSTRING)
+        luaL_error(state, "xdebug.set_readonly_property: the member is a string, not a %s", luaL_typename(state, 2));
+    luaL_checkany(state, 3);
+    Impl* owner = static_cast<Impl*>(box->owner);
+    const std::shared_ptr<Instance> instance = box->value;
+    std::size_t length = 0;
+    const char* text = lua_tolstring(state, 2, &length);
+    const std::string member(text, length);
+
+    // The model, where it keeps the member, so the host's own code sees it
+    // too; no Changed fires (xdebug.fire_event does that, when asked).
+    ++owner->muteModelEvents;
+    if (member == "Name" && lua_type(state, 3) == LUA_TSTRING)
+    {
+        instance->setName(lua_tostring(state, 3));
+    }
+    else if (member == "Parent" && (lua_isnil(state, 3) || testBox<InstanceBox>(state, 3, kInstanceMeta)))
+    {
+        std::string ignored;
+        instance->setParent(lua_isnil(state, 3) ? nullptr : testBox<InstanceBox>(state, 3, kInstanceMeta)->value, ignored);
+    }
+    else if (instance->property(member) != nullptr)
+    {
+        Value stored;
+        std::string ignored;
+        if (owner->readValue(state, 3, stored, ignored))
+            instance->setProperty(member, std::move(stored));
+    }
+    --owner->muteModelEvents;
+
+    // What a script reads: this value, whatever the member answers otherwise.
+    const std::string key = std::to_string(instance->id()) + ":" + member;
+    Impl::PropertyOverride override;
+    if (lua_isnil(state, 3))
+        override.isNil = true;
+    else
+        override.ref = debuggerRef(state, 3);
+    if (const auto found = owner->propertyOverrides.find(key); found != owner->propertyOverrides.end())
+    {
+        if (found->second.ref != LUA_NOREF)
+            debuggerUnref(state, found->second.ref);
+        found->second = override;
+    }
+    else
+    {
+        owner->propertyOverrides.emplace(key, override);
+    }
+    return 0;
+}
+
 int Environment::Impl::lFireSignal(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
@@ -18958,7 +19177,8 @@ bool Environment::initialize(std::vector<std::string>& warnings, std::string& er
     impl_->registerMetatables();
     impl_->registerGlobals();
     impl_->model.setEventSink([owner = impl_.get()](const ModelEvent& event) {
-        owner->fireModelEvent(event);
+        if (!owner->muteModelEvents)
+            owner->fireModelEvent(event);
     });
 
     impl_->initialized = true;

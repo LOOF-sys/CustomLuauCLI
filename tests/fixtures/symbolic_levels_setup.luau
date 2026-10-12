@@ -122,8 +122,8 @@ xdebug.connect("monitor", function(context)
 		-- real mode is a level's own
 		local was = symbolic.vmexit(2)
 		print("[real]", was, symbolic.stats(1).realmode, symbolic.stats(2).realmode, symbolic.vmenter(2))
-		writefile("level1.lua", symbolic.decompile(1))
-		writefile("level2.lua", symbolic.decompile(2))
+		writefile("level1.lua", symbolic.decompile(1)[1])
+		writefile("level2.lua", symbolic.decompile(2)[1])
 	end
 	context.resume()
 end, "error")

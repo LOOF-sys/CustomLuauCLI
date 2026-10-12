@@ -128,6 +128,25 @@ public:
     // other userdata without calling metamethods from the hook.
     [[nodiscard]] const void* instanceMetatableIdentity() const noexcept;
 
+    // *** FOR THE DEBUGGER: xdebug.fire_event AND xdebug.set_readonly_property. ***
+    //
+    // fireEventTarget names what fireEvent would fire for the value at
+    // `index` -- an RBXScriptSignal itself; for an Instance, by its class:
+    // BindableEvent.Event, RemoteEvent/UnreliableRemoteEvent.OnClientEvent,
+    // BindableFunction.OnInvoke, RemoteFunction.OnClientInvoke, and .Changed
+    // for anything else -- or answers "" with `error` set.
+    [[nodiscard]] static std::string fireEventTarget(lua_State* state, int index, std::string& error);
+    // fireEvent(target, ...): fires it the way the engine does -- every
+    // connection, or the callback, on a thread of its own, with the arguments.
+    // A lua_CFunction, called on a guest thread.
+    static int fireEvent(lua_State* state);
+    // setReadonlyProperty(instance, member, value): what a script reads from
+    // instance[member] is `value` from now on, whatever the member and
+    // whatever the value -- read-only, computed or not a member at all -- until
+    // the script itself assigns the member. Stored in the model too where the
+    // model keeps the member, without firing Changed.
+    static int setReadonlyProperty(lua_State* state);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

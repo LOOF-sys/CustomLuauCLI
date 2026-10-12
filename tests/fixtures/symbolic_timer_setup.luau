@@ -17,7 +17,7 @@ end, "TIMER_MODE", TIMER_AMOUNT)
 xdebug.connect("monitor", function(context)
 	if context.protected == false then
 		print("[end] " .. tostring(context.error):match("^[^\n]*"))
-		print((symbolic.decompile(1))) -- the source; the assembly is its second result
+		print(symbolic.decompile(1)[1]) -- thread 1's source; the assemblies are the second result
 	end
 	context.resume()
 end, "error")

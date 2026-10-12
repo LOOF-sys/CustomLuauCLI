@@ -47,7 +47,7 @@ xdebug.connect("monitor", function(context)
 				info.vreg or info.label or "", table.concat(ops, ", ")))
 		end
 		print("[listing]")
-		print((symbolic.decompile(1))) -- the source; the assembly is its second result
+		print(symbolic.decompile(1)[1]) -- thread 1's source; the assemblies are the second result
 		local s = symbolic.stats(1)
 		print(string.format("[enabled] slots=%d buffers=%d runs=%d", s.slots, s.buffers, s.bufferruns))
 		-- history lives while the engine is enabled

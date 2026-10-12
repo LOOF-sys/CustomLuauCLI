@@ -204,7 +204,14 @@ struct SymbolicCall
     std::function<void(lua_State*, int)> decorate;
     std::function<int(lua_State*)> pushArguments;
     std::function<void(lua_State*)> readResult;
+    // Instead of readResult: every result, `count` of them from stack index
+    // `first` of the state it ran on.
+    std::function<void(lua_State*, int, int)> readResults;
     bool duringProbe = false;
+    // Whose debugger session asks: a callback probe runs on a thread of its
+    // own, which has none, so it is the session of the run's thread it came
+    // from (nullptr: the state's own).
+    lua_State* sessionThread = nullptr;
 };
 bool debuggerCallSymbolic(lua_State* state, const SymbolicCall& call);
 } // namespace roblox

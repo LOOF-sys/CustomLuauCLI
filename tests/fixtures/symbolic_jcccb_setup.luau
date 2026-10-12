@@ -1,11 +1,11 @@
 -- Setup for tests/symbolic_jcccb_runtime.cmake; JCC_MODE is replaced by the
 -- test:
---   plain  symbolic.jcc(1, 40, 0): every symbolic jump's other side, 40
+--   plain  symbolic.jcc(1, 40, 0, 0): every symbolic jump's other side, 40
 --          instructions, no nesting -- the program behind the key check is cut
 --   true   the same, with a callback that returns true
 --   false  a callback that returns false: nothing is explored
 --   table  a callback that finds the key check in what was just C-symbolized
---          (symbolic.csymlist) and returns {5000, 1} for it: that side runs to
+--          (symbolic.csymlist) and returns {5000, 0, 1} for it: that side runs to
 --          its end, and its own jump is explored too
 --   invert the callback returns "!" for the key check: the run itself takes
 --          the other side -- the program -- and neither side is explored
@@ -19,8 +19,8 @@ symbolic.accelerate(1, true)
 local calls = {}
 local function decide(context)
 	local jcc = context.jcc
-	table.insert(calls, string.format("event=%s kind=%s level=%d limit=%d nested_max=%d explore=%s", context.event,
-		context.kind, jcc.level, jcc.limit, jcc.nested_max, tostring(jcc.explore)))
+	table.insert(calls, string.format("event=%s kind=%s level=%d limit=%d cb_nested_max=%d jcc_nested_max=%d explore=%s",
+		context.event, context.kind, jcc.level, jcc.limit, jcc.cb_nested_max, jcc.jcc_nested_max, tostring(jcc.explore)))
 	if mode == "true" then
 		return true
 	elseif mode == "false" then
@@ -38,18 +38,18 @@ local function decide(context)
 			if mode == "invert" then
 				return "!"
 			end
-			return { 5000, 1 }
+			return { 5000, 0, 1 } -- {limit, cb_nested_max, jcc_nested_max}
 		end
 	end
 	return true
 end
 
 if mode == "plain" then
-	print("[jcc]", symbolic.jcc(1, 40, 0))
+	print("[jcc]", symbolic.jcc(1, 40, 0, 0))
 else
-	print("[jcc]", symbolic.jcc(1, 40, 0, decide))
+	print("[jcc]", symbolic.jcc(1, 40, 0, 0, decide))
 end
-print("[jcc bad callback]", pcall(symbolic.jcc, 1, 40, 0, 5))
+print("[jcc bad callback]", pcall(symbolic.jcc, 1, 40, 0, 0, 5))
 
 xdebug.connect("monitor", function(context)
 	if context.protected == false then
@@ -59,7 +59,7 @@ xdebug.connect("monitor", function(context)
 		for _, x in symbolic.explored(1) do
 			print(string.format("[explored] level=%d ended=%s instructions=%d", x.level, x.ended, x.instructions))
 		end
-		local listing = symbolic.decompile(1)
+		local listing = symbolic.decompile(1)[1] -- thread 1's program
 		for _, word in { "\"big\"", "\"small\"", "\"done\"" } do
 			print("[listing] " .. word, string.find(listing, word, 1, true) ~= nil)
 		end

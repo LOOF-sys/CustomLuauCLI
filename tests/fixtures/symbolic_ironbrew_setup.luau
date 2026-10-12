@@ -30,7 +30,7 @@ xdebug.connect("monitor", function(context)
 		end
 		table.sort(names)
 		print("[sym] explorations " .. total .. " " .. table.concat(names, " "))
-		local listing = symbolic.decompile(1)
+		local listing = symbolic.decompile(1)[1] -- thread 1's program
 		writefile("devirtualized.lua", listing)
 		print("[sym] listing begin")
 		print(listing)
