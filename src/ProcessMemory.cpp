@@ -17,39 +17,6 @@
 
 namespace custom_luau
 {
-namespace
-{
-std::uint64_t gLimit = kDefaultMemoryLimit;
-std::uint64_t gHits = 0;
-} // namespace
-
-void setProcessMemoryLimit(std::uint64_t bytes) noexcept
-{
-    gLimit = bytes;
-}
-
-std::uint64_t processMemoryLimit() noexcept
-{
-    return gLimit;
-}
-
-bool processOverMemoryLimit() noexcept
-{
-    constexpr std::uint64_t kMargin = 128ull << 20;
-    if (!gLimit)
-        return false;
-    const std::uint64_t used = processPrivateBytes();
-    if (used + kMargin < gLimit)
-        return false;
-    ++gHits;
-    return true;
-}
-
-std::uint64_t processMemoryLimitHits() noexcept
-{
-    return gHits;
-}
-
 HeapUse processHeapUse() noexcept
 {
     HeapUse use;

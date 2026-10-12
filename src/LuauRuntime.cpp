@@ -1,4 +1,3 @@
-#include "BufferStore.hpp"
 #include "LuauRuntime.hpp"
 #include "RobloxDebugger.hpp"
 #include "SymbolicEngine.hpp"
@@ -133,8 +132,7 @@ void lockEnvironmentMetatable(lua_State* thread)
 static lua_State* newStateWithCallInfoPrototypes()
 {
     FFlag::LuauCIProto.value = true;
-    // Luau's allocator, with buffers held apart (src/BufferStore.cpp)
-    return lua_newstate(custom_luau::luauAllocate, nullptr);
+    return luaL_newstate();
 }
 
 void LuauRuntime::StateCloser::operator()(lua_State* state) const noexcept

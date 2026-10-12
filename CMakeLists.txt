@@ -352,80 +352,6 @@ target_include_directories(Luau.Bytecode BEFORE PUBLIC
 target_include_directories(Luau.Bytecode PRIVATE
     "${CUSTOM_LUAU_SOURCE_ROOT}/Bytecode/src")
 
-# *** GUEST BUFFERS ARE HELD APART. *** (owner, 2026-10-11) A private copy of
-# the pinned VM/src/lbuffer.cpp marks the allocation and the freeing of a
-# buffer larger than Luau's small objects (kMaxSmallSize, 1024 bytes), so the
-# state's allocator (src/BufferStore.cpp) can keep the buffers in memory under
-# 1 GB and the rest in a file. The fetched checkout is not modified.
-set(_generated_luau_vm_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/luau-vm")
-file(MAKE_DIRECTORY "${_generated_luau_vm_dir}")
-file(READ "${CUSTOM_LUAU_SOURCE_ROOT}/VM/src/lbuffer.cpp" _luau_lbuffer_source)
-file(READ "${CUSTOM_LUAU_SOURCE_ROOT}/VM/src/lmem.cpp" _luau_lmem_source)
-set(_luau_buffer_include "#include <string.h>\n")
-set(_luau_buffer_alloc "    Buffer* b = luaM_newgco(L, Buffer, sizebuffer(s), L->activememcat);\n")
-set(_luau_buffer_free "    luaM_freegco(L, b, sizebuffer(b->len), b->memcat, page);\n")
-string(FIND "${_luau_lmem_source}" "const size_t kMaxSmallSize = 1024;" _luau_small_size_offset)
-string(FIND "${_luau_lbuffer_source}" "${_luau_buffer_include}" _luau_buffer_include_offset)
-string(FIND "${_luau_lbuffer_source}" "${_luau_buffer_alloc}" _luau_buffer_alloc_offset)
-string(FIND "${_luau_lbuffer_source}" "${_luau_buffer_free}" _luau_buffer_free_offset)
-if(_luau_small_size_offset EQUAL -1 OR _luau_buffer_include_offset EQUAL -1 OR
-   _luau_buffer_alloc_offset EQUAL -1 OR _luau_buffer_free_offset EQUAL -1)
-    message(FATAL_ERROR
-        "The pinned Luau buffer allocation (VM/src/lbuffer.cpp) or small-object size (VM/src/lmem.cpp) changed; update the private buffer patch")
-endif()
-string(REPLACE "${_luau_buffer_include}" [=[#include <string.h>
-
-// CustomLuauCLI: a buffer larger than Luau's small objects (kMaxSmallSize in
-// lmem.cpp) is allocated and freed with custom_luau_buffer_block set, so the
-// state's allocator can hold it apart (src/BufferStore.cpp).
-thread_local int custom_luau_buffer_block = 0;
-
-namespace
-{
-struct CustomLuauBufferBlock
-{
-    bool on;
-    explicit CustomLuauBufferBlock(size_t size)
-        : on(size > 1024)
-    {
-        if (on)
-            custom_luau_buffer_block = 1;
-    }
-    ~CustomLuauBufferBlock()
-    {
-        if (on)
-            custom_luau_buffer_block = 0;
-    }
-};
-} // namespace
-]=] _luau_lbuffer_source "${_luau_lbuffer_source}")
-string(REPLACE "${_luau_buffer_alloc}" [=[    Buffer* b;
-    {
-        CustomLuauBufferBlock block(sizebuffer(s));
-        b = luaM_newgco(L, Buffer, sizebuffer(s), L->activememcat);
-    }
-]=] _luau_lbuffer_source "${_luau_lbuffer_source}")
-string(REPLACE "${_luau_buffer_free}" [=[    CustomLuauBufferBlock block(sizebuffer(b->len));
-    luaM_freegco(L, b, sizebuffer(b->len), b->memcat, page);
-]=] _luau_lbuffer_source "${_luau_lbuffer_source}")
-file(WRITE "${_generated_luau_vm_dir}/lbuffer.cpp" "${_luau_lbuffer_source}")
-get_target_property(_luau_vm_sources Luau.VM SOURCES)
-set(_custom_luau_vm_sources "")
-set(_removed_luau_lbuffer_source FALSE)
-foreach(_luau_source IN LISTS _luau_vm_sources)
-    if(_luau_source MATCHES "(^|[/\\\\])lbuffer[.]cpp$")
-        set(_removed_luau_lbuffer_source TRUE)
-    else()
-        list(APPEND _custom_luau_vm_sources "${_luau_source}")
-    endif()
-endforeach()
-if(NOT _removed_luau_lbuffer_source)
-    message(FATAL_ERROR "Unable to replace Luau's VM/src/lbuffer.cpp")
-endif()
-set_property(TARGET Luau.VM PROPERTY SOURCES "${_custom_luau_vm_sources}")
-target_sources(Luau.VM PRIVATE "${_generated_luau_vm_dir}/lbuffer.cpp")
-target_include_directories(Luau.VM PRIVATE "${CUSTOM_LUAU_SOURCE_ROOT}/VM/src")
-
 set(CUSTOM_LUAU_SOURCES
     src/main.cpp
     src/LuauAssemblyFormatter.cpp
@@ -455,8 +381,8 @@ set(CUSTOM_LUAU_SOURCES
     src/RobloxModelLoader.hpp
     src/RobloxScheduler.cpp
     src/RobloxScheduler.hpp
-    src/BufferStore.cpp
-    src/BufferStore.hpp
+    src/HostCollector.cpp
+    src/HostCollector.hpp
     src/ProcessMemory.cpp
     src/ProcessMemory.hpp
     src/SpillableRecordList.hpp
@@ -1004,16 +930,6 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
     )
 
     add_test(
-        NAME custom-luau-buffer-store-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/buffer_store_guest.luau"
-            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/buffer_store_setup.luau"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/buffer-store-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/buffer_store_runtime.cmake"
-    )
-
-    add_test(
         NAME custom-luau-symbolic-reuse-runtime
         COMMAND "${CMAKE_COMMAND}"
             "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
@@ -1024,13 +940,13 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
     )
 
     add_test(
-        NAME custom-luau-symbolic-storage-runtime
+        NAME custom-luau-host-gc-runtime
         COMMAND "${CMAKE_COMMAND}"
             "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_repeat_guest.lua"
-            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_storage_setup.luau"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-storage-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_storage_runtime.cmake"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/host_gc_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/host_gc_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/host-gc-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/host_gc_runtime.cmake"
     )
 
     add_test(
@@ -1051,16 +967,6 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_history_setup.luau"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-history-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_history_runtime.cmake"
-    )
-
-    add_test(
-        NAME custom-luau-symbolic-spill-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_spill_guest.luau"
-            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_spill_setup.luau"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-spill-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_spill_runtime.cmake"
     )
 
     add_test(

@@ -194,14 +194,13 @@ program alone. `symbolic.tsym_remove(LX, ...)` takes junk out of a level's
 T-sym, and `symbolic.rh_poison(...)` voids what a walk surfaces past a
 poisoned history index.
 
-A C-symbolic entry is stored as its instruction's bytes and its symbol
+A C-symbolic entry is kept as its instruction's bytes and its symbol
 information -- where it ran, which entries fed it, the virtual register and
-value it moved; its disassembly is made from those bytes when it is read. Memory
-is bounded: register history keeps 1 GB in memory and reads stored history back
-through a 50 MB region, the C-symbolic output the same (50 MB segments, the
-oldest to disk past 1 GB), and the guest's buffers past `--buffer-memory`
-(1 GB) are views of a file with `--buffer-readin` (50 MB) of them read in. Near
-`--memory-limit` (4 GB) everything that can go to disk goes. See
+value it moved; its disassembly is made from those bytes when it is asked for.
+History and the output are kept whole, in memory, with no limit and no disk.
+The debugger's own Lua garbage is collected apart from the guest's before the
+guest is re-entered, so a callback per event costs no memory and never moves
+the guest's collector. See
 [Symbolic execution in docs/DEBUGGER.md](docs/DEBUGGER.md#symbolic-execution-the-symbolic-table).
 
 ### Debugger lifecycle

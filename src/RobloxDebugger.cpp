@@ -1,5 +1,6 @@
 #include "RobloxDebugger.hpp"
 
+#include "HostCollector.hpp"
 #include "HttpClient.hpp"
 #include "RobloxEnvironment.hpp"
 #include "SymbolicEngine.hpp"
@@ -31,6 +32,8 @@
 #include <unordered_set>
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <exception>
 #include <vector>
 
 namespace roblox
@@ -4688,6 +4691,15 @@ void debuggerEnsureStepping(lua_State* state)
 // allocation as in a run with no debugger. Only the outermost debugger scope
 // does this (nested scopes would compound it), and a guest-category scope never
 // does: that allocation is the guest's and happens in every run.
+//
+// *** AND THE HOST'S GARBAGE IS FREED BEFORE THE GUEST IS RE-ENTERED. ***
+// (owner, 2026-10-11) Left to the guest's collector it waited on the guest's
+// allocation: a callback per event piled up its tables (9.9 GB on one Luraph
+// run) and a guest allocating nothing never finished a cycle. The outermost
+// scope's end runs the host's own collection (src/HostCollector.cpp) when it
+// is due, which frees only the host's unreachable objects; the threshold then
+// moves by what the host's allocation net of that freeing changed, so the
+// guest's next step is exactly as far away as when the host was entered.
 DebuggerAllocationScope::DebuggerAllocationScope(lua_State* state, int category)
     : state_(state)
     , previous_(state ? state->activememcat : 0)
@@ -4721,9 +4733,12 @@ DebuggerAllocationScope::~DebuggerAllocationScope()
     if (ownsGcPause_)
     {
         global_State* global = state_->global;
-        const std::size_t now = global->totalbytes;
-        const std::size_t grew = now > bytesAtEntry_ ? now - bytesAtEntry_ : 0;
-        global->GCthreshold = savedThreshold_ + grew;
+        // not while an error unwinds through here: the stack is mid-throw
+        if (std::uncaught_exceptions() == 0)
+            hostReentry(state_, kDebuggerMemoryCategory);
+        const std::int64_t changed = static_cast<std::int64_t>(global->totalbytes) - static_cast<std::int64_t>(bytesAtEntry_);
+        const std::int64_t threshold = static_cast<std::int64_t>(savedThreshold_) + changed;
+        global->GCthreshold = threshold > 0 ? static_cast<std::size_t>(threshold) : 0;
     }
 }
 
