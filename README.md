@@ -163,7 +163,9 @@ symbolic.jcc(1, 3000, 1)         -- explore untaken branches, and the branches o
 symbolic.callbacks(1, 3000, 1)   -- run every function handed to C (handlers, hooks) as it is handed over
 symbolic.accelerate(1, true)
 xdebug.fend(function()        -- once, when the run is over
-    writefile("devirtualized.lua", symbolic.decompile(1))
+    local source, assembly = symbolic.decompile(1)
+    writefile("devirtualized.lua", source)
+    writefile("devirtualized.asm", assembly)
 end)
 ```
 
@@ -190,7 +192,16 @@ took -- before that history is let go. Each level is its own engine,
 with its own T-sym, events and output, so `symbolic.decompile(2)` is the inner
 program alone. `symbolic.tsym_remove(LX, ...)` takes junk out of a level's
 T-sym, and `symbolic.rh_poison(...)` voids what a walk surfaces past a
-poisoned history index. See
+poisoned history index.
+
+A C-symbolic entry is stored as its instruction's bytes and its symbol
+information -- where it ran, which entries fed it, the virtual register and
+value it moved; its disassembly is made from those bytes when it is read. Memory
+is bounded: register history keeps 1 GB in memory and reads stored history back
+through a 50 MB region, the C-symbolic output the same (50 MB segments, the
+oldest to disk past 1 GB), and the guest's buffers past `--buffer-memory`
+(1 GB) are views of a file with `--buffer-readin` (50 MB) of them read in. Near
+`--memory-limit` (4 GB) everything that can go to disk goes. See
 [Symbolic execution in docs/DEBUGGER.md](docs/DEBUGGER.md#symbolic-execution-the-symbolic-table).
 
 ### Debugger lifecycle

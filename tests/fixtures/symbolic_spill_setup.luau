@@ -11,9 +11,6 @@ symbolic.accelerate(1, true)
 xdebug.connect("monitor", function(context)
 	if context.protected == false then
 		for level, tag in { "E", "F" } do
-			local s = symbolic.stats(level)
-			print(string.format("[stats %d] symbolized=%d spilled=%d segments=%d loads=%d livebytes=%d", level, s.symbolized,
-				s.spilled, s.segments, s.segmentloads, s.livebytes))
 			for _, entry in symbolic.symbolized(level) do
 				local info = entry[1]
 				local ops = {}
@@ -23,6 +20,10 @@ xdebug.connect("monitor", function(context)
 				print(string.format("%s %d %s %s %s(%s)", tag, info.seq, info.virtual and info.kind or "history",
 					info.dest and (info.dest .. "[" .. info.version .. "]") or "-", info.vreg or info.label or "", table.concat(ops, ",")))
 			end
+			-- after symbolized() read every entry back
+			local s = symbolic.stats(level)
+			print(string.format("[stats %d] symbolized=%d spilled=%d segments=%d loads=%d livebytes=%d readin=%d outputstored=%d outputloads=%d",
+				level, s.symbolized, s.spilled, s.segments, s.segmentloads, s.livebytes, s.loadedbytes, s.outputstored, s.outputloads))
 		end
 	end
 	context.resume()

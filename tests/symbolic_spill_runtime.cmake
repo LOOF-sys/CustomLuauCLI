@@ -6,7 +6,12 @@
 # time, when the vwrite's C-sym walk reaches it. What that run emits must be
 # exactly what a run keeping everything in memory emits; the history must have
 # gone to disk (records, several segments, loads); live history must have
-# stayed near the budget; and the segment files must be gone after the run.
+# stayed near the budget, and history read back within its read-in region
+# (`readin`, 128 KB here); and the segment files must be gone after the run.
+#
+# The disk run also holds its C-symbolic output in 256 KB segments, 1 MB in
+# memory: most of its 90000+ entries are stored to disk too, and read back
+# when symbolized() hands them out -- the same entries, byte for byte.
 #
 # The setup declares the same context at a second VM level too. Every level
 # keeps its own history -- in its own segments -- and history is native at
@@ -19,7 +24,7 @@ file(MAKE_DIRECTORY "${WORK_DIR}")
 file(READ "${SETUP}" setup_text)
 
 set(store "${WORK_DIR}/store")
-string(REPLACE "SPILL_OPTIONS" "memory = 2097152, spillsegment = 65536, spilldir = \"${store}\"" disk_text "${setup_text}")
+string(REPLACE "SPILL_OPTIONS" "memory = 2097152, spillsegment = 65536, readin = 131072, outputmemory = 1048576, outputsegment = 262144, outputreadin = 262144, spilldir = \"${store}\"" disk_text "${setup_text}")
 string(REPLACE "SPILL_OPTIONS" "spill = false, horizon = 0" memory_text "${setup_text}")
 file(WRITE "${WORK_DIR}/setup_disk.luau" "${disk_text}")
 file(WRITE "${WORK_DIR}/setup_memory.luau" "${memory_text}")
@@ -50,13 +55,22 @@ endforeach()
 if(NOT out_disk MATCHES "\\[stats 2\\] symbolized=[0-9]+ spilled=([0-9]+) segments=([0-9]+)" OR CMAKE_MATCH_1 LESS 10000 OR CMAKE_MATCH_2 LESS 2)
     message(FATAL_ERROR "level 2's history did not go to disk:\n${out_disk}")
 endif()
-if(NOT out_disk MATCHES "\\[stats 1\\] symbolized=([0-9]+) spilled=([0-9]+) segments=([0-9]+) loads=([0-9]+) livebytes=([0-9]+)")
+if(NOT out_disk MATCHES "\\[stats 1\\] symbolized=([0-9]+) spilled=([0-9]+) segments=([0-9]+) loads=([0-9]+) livebytes=([0-9]+) readin=([0-9]+) outputstored=([0-9]+) outputloads=([0-9]+)")
     message(FATAL_ERROR "no stats:\n${out_disk}")
 endif()
 set(spilled ${CMAKE_MATCH_2})
 set(segments ${CMAKE_MATCH_3})
 set(loads ${CMAKE_MATCH_4})
 set(livebytes ${CMAKE_MATCH_5})
+set(readin ${CMAKE_MATCH_6})
+set(outputstored ${CMAKE_MATCH_7})
+set(outputloads ${CMAKE_MATCH_8})
+if(readin GREATER 131072)
+    message(FATAL_ERROR "history read back is ${readin} bytes, past its 128 KB read-in region")
+endif()
+if(outputstored LESS 4 OR outputloads LESS 4)
+    message(FATAL_ERROR "the C-symbolic output was not stored and read back: ${outputstored} segments stored, ${outputloads} read back")
+endif()
 if(spilled LESS 10000 OR segments LESS 2 OR loads LESS 1)
     message(FATAL_ERROR "the history did not go to disk and back: ${spilled} records, ${segments} segments, ${loads} loads")
 endif()

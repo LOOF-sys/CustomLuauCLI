@@ -3,6 +3,8 @@
 #include "Ast.hpp"
 #include "AstPasses.hpp"
 #include "LuauAssemblyFormatter.hpp"
+#include "BufferStore.hpp"
+#include "ProcessMemory.hpp"
 #include "RobloxDebugger.hpp"
 
 #include "lua.h"
@@ -33,6 +35,7 @@
 #include <chrono>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -214,46 +217,34 @@ struct Node
     std::string slot;
 };
 
-// What symbolic.symbolized() hands out: a node, copied when it turned concrete
-// so it outlives the node (which the graph collector frees once nothing
-// references it).
+// What symbolic.symbolized() hands out: a C-symbolic entry, the instruction's
+// bytes and its symbol information (what the output stores, see writeEntry),
+// with what is derived from them filled in when it is read.
 struct Entry
 {
     std::uint64_t seq = 0;
     Kind kind = Kind::Op;
     std::uint8_t flags = 0;
-    std::uint8_t branch = 0;
-    std::uint8_t opcode = 0;
+    // the instruction as it ran: its word, and its aux word when it has one
     std::uint32_t insn = 0;
     std::uint32_t aux = 0;
+    // where it ran
     const Proto* proto = nullptr;
     int pc = -1;
     std::uint64_t address = 0;
     int line = -1;
-    const lua_State* thread = nullptr;
-    int depth = 0;
     std::uint64_t frame = 0;
-    const void* closure = nullptr;
     bool hasVpc = false;
     double vpc = 0;
     const void* vfunc = nullptr;
     std::uint64_t vframe = 0;
-    std::uint64_t jcc = 0;
-    std::uint64_t jccFirst = 0;
-    int jccPc = -1;
-    int scopePc = -1;
-    int jccDepth = -1;
-    std::uint64_t jccFrame = 0;
     std::uint64_t exploration = 0;
     std::vector<std::pair<std::uint64_t, std::string>> operands;
     std::vector<std::uint16_t> parts;
-    const void* owner = nullptr;
     std::string label;
     std::string value;
     int container = -1;
     int taken = -1;
-    int target = -1;
-    int fallthrough = -1;
     std::uint64_t calleeFrame = 0;
     int argCount = -1;
     std::int16_t dest = -1;
@@ -276,11 +267,19 @@ struct Entry
         std::uint8_t role = 0;
     };
     std::vector<HistRef> hist;
-    std::string text;
     // the C-symbolic event itself: the entry its walk started from
     bool root = false;
     // a jcc the jcc callback inverted ("!"): the run took the other side
     bool inverted = false;
+
+    // Derived when the entry is read (Engine::finishEntry), never stored:
+    // the opcode and a jump's targets from the bytes, the container's owner,
+    // and the disassembly text.
+    std::uint8_t opcode = 0;
+    int target = -1;
+    int fallthrough = -1;
+    const void* owner = nullptr;
+    std::string text;
 };
 
 // ================================================================== shadows
@@ -1126,6 +1125,772 @@ struct ByteReader
     }
 };
 
+// A jump's two sides, from its instruction alone.
+struct JumpShape
+{
+    bool conditional = false;
+    int target = -1;
+    int fallthrough = -1;
+};
+
+
+// *** A READ-IN REGION. *** What is read back from disk -- stored history,
+// stored C-symbolic output -- is held here within `budget` bytes (50 MB), in
+// chunks of 1 MB, the least recently used out. (Filled a whole 50 MB segment
+// at a time, the region held one segment: a reader going between two of them
+// read one back every time -- 64,206 times in one IronBrew run's decompile.)
+class ReadIn
+{
+public:
+    static constexpr std::uint64_t kChunk = 1ull << 20;
+    std::uint64_t budget = 50ull << 20;
+
+    // `n` bytes at `offset` of the file: a view good until the next call.
+    const char* at(std::uint32_t segment, const std::string& path, std::uint64_t offset, std::uint64_t n)
+    {
+        const std::uint64_t first = offset / kChunk;
+        if (n && (offset + n - 1) / kChunk != first)
+        {
+            // across two chunks: read on its own
+            std::FILE* in = openFile(path, "rb");
+            if (!in)
+                return nullptr;
+            scratch_.assign(static_cast<std::size_t>(n), '\0');
+            const bool read = seek(in, offset) && std::fread(scratch_.data(), 1, scratch_.size(), in) == scratch_.size();
+            std::fclose(in);
+            return read ? scratch_.data() : nullptr;
+        }
+        const std::string* chunk = load(segment, path, first);
+        const std::uint64_t within = offset - first * kChunk;
+        if (!chunk || within + n > chunk->size())
+            return nullptr;
+        return chunk->data() + within;
+    }
+
+    // A segment written to from `offset` on: what was read of it there is old.
+    void forget(std::uint32_t segment, std::uint64_t offset)
+    {
+        for (auto it = chunks_.begin(); it != chunks_.end();)
+            if ((it->first >> 32) == segment && (it->first & 0xffffffffull) >= offset / kChunk)
+            {
+                bytes_ -= it->second.size();
+                lru_.erase(std::remove(lru_.begin(), lru_.end(), it->first), lru_.end());
+                it = chunks_.erase(it);
+            }
+            else
+                ++it;
+    }
+
+    void clear()
+    {
+        chunks_.clear();
+        lru_.clear();
+        bytes_ = 0;
+    }
+
+    std::uint64_t bytes() const { return bytes_; }
+    std::uint64_t loads() const { return loads_; }
+
+private:
+    static bool seek(std::FILE* file, std::uint64_t offset)
+    {
+#ifdef _WIN32
+        return _fseeki64(file, static_cast<long long>(offset), SEEK_SET) == 0;
+#else
+        return fseeko(file, static_cast<off_t>(offset), SEEK_SET) == 0;
+#endif
+    }
+
+    const std::string* load(std::uint32_t segment, const std::string& path, std::uint64_t index)
+    {
+        const std::uint64_t key = (static_cast<std::uint64_t>(segment) << 32) | index;
+        if (const auto found = chunks_.find(key); found != chunks_.end())
+        {
+            if (lru_.back() != key)
+            {
+                lru_.erase(std::remove(lru_.begin(), lru_.end(), key), lru_.end());
+                lru_.push_back(key);
+            }
+            return &found->second;
+        }
+        std::FILE* in = openFile(path, "rb");
+        if (!in)
+            return nullptr;
+        std::string data(static_cast<std::size_t>(kChunk), '\0');
+        std::size_t got = 0;
+        if (seek(in, index * kChunk))
+            got = std::fread(data.data(), 1, data.size(), in);
+        std::fclose(in);
+        data.resize(got);
+        while (!lru_.empty() && bytes_ + data.size() > budget)
+        {
+            const auto oldest = chunks_.find(lru_.front());
+            lru_.pop_front();
+            if (oldest != chunks_.end())
+            {
+                bytes_ -= oldest->second.size();
+                chunks_.erase(oldest);
+            }
+        }
+        ++loads_;
+        bytes_ += data.size();
+        lru_.push_back(key);
+        return &(chunks_[key] = std::move(data));
+    }
+
+    std::unordered_map<std::uint64_t, std::string> chunks_; // segment << 32 | chunk
+    std::deque<std::uint64_t> lru_;
+    std::uint64_t bytes_ = 0;
+    std::uint64_t loads_ = 0;
+    std::string scratch_;
+};
+
+JumpShape jumpShapeOf(std::uint32_t insn, int pcIndex)
+{
+    JumpShape shape;
+    switch (LUAU_INSN_OP(insn))
+    {
+    case LOP_JUMPIF:
+    case LOP_JUMPIFNOT:
+    case LOP_FORNPREP:
+    case LOP_FORNLOOP:
+        shape.conditional = true;
+        shape.target = pcIndex + 1 + LUAU_INSN_D(insn);
+        shape.fallthrough = pcIndex + 1;
+        break;
+    case LOP_JUMPIFEQ:
+    case LOP_JUMPIFLE:
+    case LOP_JUMPIFLT:
+    case LOP_JUMPIFNOTEQ:
+    case LOP_JUMPIFNOTLE:
+    case LOP_JUMPIFNOTLT:
+    case LOP_JUMPXEQKNIL:
+    case LOP_JUMPXEQKB:
+    case LOP_JUMPXEQKN:
+    case LOP_JUMPXEQKS:
+    case LOP_FORGLOOP:
+    case LOP_CMPPROTO:
+        shape.conditional = true;
+        shape.target = pcIndex + 1 + LUAU_INSN_D(insn);
+        shape.fallthrough = pcIndex + 2;
+        break;
+    default:
+        break;
+    }
+    return shape;
+}
+
+// Bytes of one heap block holding `bytes` (the allocator's header and rounding).
+std::uint64_t heapBlock(std::uint64_t bytes)
+{
+    return bytes ? ((bytes + 15) & ~std::uint64_t(15)) + 16 : 0;
+}
+
+std::uint64_t heapText(const std::string& s)
+{
+    return s.capacity() > 15 ? heapBlock(s.capacity() + 1) : 0;
+}
+
+// *** A C-SYMBOLIC ENTRY IS ITS INSTRUCTION'S BYTES AND ITS SYMBOL
+// INFORMATION. *** (owner, 2026-10-11) Stored: the instruction as it ran (its
+// word, and its aux word when it has one), where it ran, and the runtime facts
+// the bytes cannot give -- which entry produced each input, the virtual
+// register a read or write named and the value it moved, a jump's side, a
+// call's callee. Nothing derived is stored: the opcode, a jump's targets and
+// the disassembly text come from the bytes when a callback, symbolized() or
+// the decompiler asks for the entry. Every field below is written only when
+// the entry has it.
+namespace record
+{
+enum : std::uint16_t
+{
+    kVpc = 1,
+    kRoot = 2,
+    kInverted = 4,
+    kFrame = 8,
+    kExploration = 16,
+    kVfunc = 32,
+    kCall = 64,
+    kDest = 128,
+    kContainer = 256,
+    kObject = 512,
+    kKey = 1024,
+    kLabel = 2048,
+    kValue = 4096,
+};
+enum : std::uint8_t
+{
+    kLink = 1,
+    kPart = 2,
+    kHistory = 4,
+    kRegister = 8,
+    kRole = 16,
+    kText = 32,
+};
+} // namespace record
+
+void putText(ByteWriter& w, const std::string& text)
+{
+    if (text.size() < 255)
+        w.put<std::uint8_t>(static_cast<std::uint8_t>(text.size()));
+    else
+    {
+        w.put<std::uint8_t>(255);
+        w.put<std::uint32_t>(static_cast<std::uint32_t>(text.size()));
+    }
+    w.out.append(text);
+}
+
+std::string getText(ByteReader& in)
+{
+    std::uint32_t n = in.get<std::uint8_t>();
+    if (n == 255)
+        n = in.get<std::uint32_t>();
+    if (!in.ok || in.end - in.p < static_cast<std::ptrdiff_t>(n))
+    {
+        in.ok = false;
+        return {};
+    }
+    std::string text(in.p, n);
+    in.p += n;
+    return text;
+}
+
+bool twoWords(std::uint32_t insn)
+{
+    return Luau::getOpLength(static_cast<LuauOpcode>(LUAU_INSN_OP(insn))) == 2;
+}
+
+void writeEntry(ByteWriter& w, const Entry& n)
+{
+    using namespace record;
+    std::uint16_t marks = 0;
+    marks |= n.hasVpc ? kVpc : 0;
+    marks |= n.root ? kRoot : 0;
+    marks |= n.inverted ? kInverted : 0;
+    marks |= n.frame ? kFrame : 0;
+    marks |= n.exploration ? kExploration : 0;
+    marks |= n.vfunc ? kVfunc : 0;
+    marks |= n.calleeFrame || n.argCount >= 0 ? kCall : 0;
+    marks |= n.dest >= 0 || n.destVersion >= 0 || n.destFrame ? kDest : 0;
+    marks |= n.container >= 0 ? kContainer : 0;
+    marks |= n.object ? kObject : 0;
+    marks |= n.keyKind ? kKey : 0;
+    marks |= !n.label.empty() ? kLabel : 0;
+    marks |= !n.value.empty() ? kValue : 0;
+    w.put<std::uint64_t>(n.seq);
+    w.put<std::uint8_t>(static_cast<std::uint8_t>(n.kind));
+    w.put<std::uint8_t>(n.flags);
+    w.put<std::uint16_t>(marks);
+    w.put<std::int8_t>(static_cast<std::int8_t>(n.taken));
+    w.put<std::uint32_t>(n.insn);
+    if (twoWords(n.insn))
+        w.put<std::uint32_t>(n.aux);
+    w.put<std::uint64_t>(reinterpret_cast<std::uintptr_t>(n.proto));
+    w.put<std::int32_t>(n.pc);
+    w.put<std::uint64_t>(n.address);
+    w.put<std::int32_t>(n.line);
+    if (marks & kFrame)
+        w.put<std::uint64_t>(n.frame);
+    if (marks & kExploration)
+        w.put<std::uint64_t>(n.exploration);
+    if (marks & kVpc)
+        w.put<double>(n.vpc);
+    if (marks & kVfunc)
+    {
+        w.put<std::uint64_t>(reinterpret_cast<std::uintptr_t>(n.vfunc));
+        w.put<std::uint64_t>(n.vframe);
+    }
+    if (marks & kCall)
+    {
+        w.put<std::uint64_t>(n.calleeFrame);
+        w.put<std::int32_t>(n.argCount);
+    }
+    if (marks & kDest)
+    {
+        w.put<std::int16_t>(n.dest);
+        w.put<std::int32_t>(n.destVersion);
+        w.put<std::uint64_t>(n.destFrame);
+    }
+    if (marks & kContainer)
+        w.put<std::int32_t>(n.container);
+    if (marks & kObject)
+    {
+        w.put<std::uint32_t>(n.object);
+        w.put<std::int32_t>(n.objectVersion);
+        putText(w, n.slot);
+    }
+    if (marks & kKey)
+    {
+        w.put<std::uint8_t>(n.keyKind);
+        if (n.keyKind == 3)
+            putText(w, n.keyText);
+        else
+            w.put<double>(n.keyNumber);
+    }
+    if (marks & kLabel)
+        putText(w, n.label);
+    if (marks & kValue)
+        putText(w, n.value);
+    w.put<std::uint16_t>(static_cast<std::uint16_t>(n.operands.size()));
+    for (std::size_t i = 0; i < n.operands.size(); ++i)
+    {
+        const auto& [link, text] = n.operands[i];
+        const std::uint16_t part = i < n.parts.size() ? n.parts[i] : 0;
+        const Entry::HistRef ref = i < n.hist.size() ? n.hist[i] : Entry::HistRef{};
+        std::uint8_t bits = 0;
+        bits |= link ? kLink : 0;
+        bits |= part ? kPart : 0;
+        bits |= ref.seq ? kHistory : 0;
+        bits |= ref.reg >= 0 || ref.version >= 0 ? kRegister : 0;
+        bits |= ref.role ? kRole : 0;
+        bits |= !text.empty() ? kText : 0;
+        w.put<std::uint8_t>(bits);
+        if (bits & kLink)
+            w.put<std::uint64_t>(link);
+        if (bits & kPart)
+            w.put<std::uint16_t>(part);
+        if (bits & kHistory)
+            w.put<std::uint64_t>(ref.seq);
+        if (bits & kRegister)
+        {
+            w.put<std::int16_t>(ref.reg);
+            w.put<std::int32_t>(ref.version);
+        }
+        if (bits & kRole)
+            w.put<std::uint8_t>(ref.role);
+        if (bits & kText)
+            putText(w, text);
+    }
+}
+
+bool readEntry(ByteReader& in, Entry& n)
+{
+    using namespace record;
+    n.seq = in.get<std::uint64_t>();
+    n.kind = static_cast<Kind>(in.get<std::uint8_t>());
+    n.flags = in.get<std::uint8_t>();
+    const std::uint16_t marks = in.get<std::uint16_t>();
+    n.taken = in.get<std::int8_t>();
+    n.insn = in.get<std::uint32_t>();
+    n.aux = twoWords(n.insn) ? in.get<std::uint32_t>() : 0;
+    n.proto = reinterpret_cast<const Proto*>(static_cast<std::uintptr_t>(in.get<std::uint64_t>()));
+    n.pc = in.get<std::int32_t>();
+    n.address = in.get<std::uint64_t>();
+    n.line = in.get<std::int32_t>();
+    n.hasVpc = (marks & kVpc) != 0;
+    n.root = (marks & kRoot) != 0;
+    n.inverted = (marks & kInverted) != 0;
+    if (marks & kFrame)
+        n.frame = in.get<std::uint64_t>();
+    if (marks & kExploration)
+        n.exploration = in.get<std::uint64_t>();
+    if (marks & kVpc)
+        n.vpc = in.get<double>();
+    if (marks & kVfunc)
+    {
+        n.vfunc = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(in.get<std::uint64_t>()));
+        n.vframe = in.get<std::uint64_t>();
+    }
+    if (marks & kCall)
+    {
+        n.calleeFrame = in.get<std::uint64_t>();
+        n.argCount = in.get<std::int32_t>();
+    }
+    if (marks & kDest)
+    {
+        n.dest = in.get<std::int16_t>();
+        n.destVersion = in.get<std::int32_t>();
+        n.destFrame = in.get<std::uint64_t>();
+    }
+    if (marks & kContainer)
+        n.container = in.get<std::int32_t>();
+    if (marks & kObject)
+    {
+        n.object = in.get<std::uint32_t>();
+        n.objectVersion = in.get<std::int32_t>();
+        n.slot = getText(in);
+    }
+    if (marks & kKey)
+    {
+        n.keyKind = in.get<std::uint8_t>();
+        if (n.keyKind == 3)
+            n.keyText = getText(in);
+        else
+            n.keyNumber = in.get<double>();
+    }
+    if (marks & kLabel)
+        n.label = getText(in);
+    if (marks & kValue)
+        n.value = getText(in);
+    const std::uint16_t operands = in.get<std::uint16_t>();
+    if (!in.ok)
+        return false;
+    n.operands.resize(operands);
+    n.parts.assign(operands, 0);
+    n.hist.assign(operands, Entry::HistRef{});
+    for (std::size_t i = 0; i < operands; ++i)
+    {
+        const std::uint8_t bits = in.get<std::uint8_t>();
+        if (bits & kLink)
+            n.operands[i].first = in.get<std::uint64_t>();
+        if (bits & kPart)
+            n.parts[i] = in.get<std::uint16_t>();
+        if (bits & kHistory)
+            n.hist[i].seq = in.get<std::uint64_t>();
+        if (bits & kRegister)
+        {
+            n.hist[i].reg = in.get<std::int16_t>();
+            n.hist[i].version = in.get<std::int32_t>();
+        }
+        if (bits & kRole)
+            n.hist[i].role = in.get<std::uint8_t>();
+        if (bits & kText)
+            n.operands[i].second = getText(in);
+    }
+    return in.ok;
+}
+
+// seq -> index of the output entry, open addressing: 12 bytes a slot instead
+// of a node of a std::unordered_map (about 64).
+class SeqIndex
+{
+public:
+    static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+
+    void assign(std::uint64_t seq, std::size_t index)
+    {
+        if ((used_ + 1) * 4 >= keys_.size() * 3)
+            grow();
+        std::size_t at = slot(seq + 1);
+        if (!keys_[at])
+        {
+            keys_[at] = seq + 1;
+            ++used_;
+        }
+        values_[at] = static_cast<std::uint32_t>(index);
+    }
+
+    std::size_t find(std::uint64_t seq) const
+    {
+        if (keys_.empty())
+            return npos;
+        const std::size_t at = slot(seq + 1);
+        return keys_[at] ? values_[at] : npos;
+    }
+
+    void clear()
+    {
+        keys_.clear();
+        keys_.shrink_to_fit();
+        values_.clear();
+        values_.shrink_to_fit();
+        used_ = 0;
+    }
+
+    std::uint64_t bytes() const { return heapBlock(keys_.capacity() * sizeof(std::uint64_t)) + heapBlock(values_.capacity() * sizeof(std::uint32_t)); }
+
+private:
+    // the slot holding `key`, or the empty one where it would go
+    std::size_t slot(std::uint64_t key) const
+    {
+        std::uint64_t h = key;
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+        const std::size_t mask = keys_.size() - 1;
+        std::size_t at = static_cast<std::size_t>(h) & mask;
+        while (keys_[at] && keys_[at] != key)
+            at = (at + 1) & mask;
+        return at;
+    }
+
+    void grow()
+    {
+        std::vector<std::uint64_t> keys = std::move(keys_);
+        std::vector<std::uint32_t> values = std::move(values_);
+        const std::size_t size = keys.empty() ? 1024 : keys.size() * 2;
+        keys_.assign(size, 0);
+        values_.assign(size, 0);
+        for (std::size_t i = 0; i < keys.size(); ++i)
+            if (keys[i])
+            {
+                const std::size_t at = slot(keys[i]);
+                keys_[at] = keys[i];
+                values_[at] = values[i];
+            }
+    }
+
+    std::vector<std::uint64_t> keys_;
+    std::vector<std::uint32_t> values_;
+    std::size_t used_ = 0;
+};
+
+using EntryPtr = std::shared_ptr<const Entry>;
+
+// *** THE C-SYMBOLIC OUTPUT IS HELD IN SEGMENTS, AND STORED TO DISK. ***
+// (owner, 2026-10-11) Entries are appended, as records, to a segment of
+// `segmentBytes` (50 MB); once the output in memory -- its segments and its
+// indexes -- reaches `memoryBytes` (1 GB, as register history) the oldest
+// segment is written to a file of its own and freed. A stored entry is read
+// back through the read-in region (`readInBytes`, 50 MB, in 1 MB chunks, the
+// least recently used out), as register history is.
+//
+// An entry is handed out as a shared pointer to the entry rebuilt from its
+// record, with what it derives filled in (`finish`): a reader holding one
+// keeps it whole whatever happens to the segment it came from.
+class EntryLog
+{
+public:
+    static constexpr std::size_t npos = SeqIndex::npos;
+
+    std::uint64_t memoryBytes = 1ull << 30;
+    std::uint64_t segmentBytes = 50ull << 20;
+    std::uint64_t readInBytes = 50ull << 20;
+    // the directory the segment files go in; empty: they cannot be stored
+    std::function<std::string()> directory;
+    // fills in what an entry derives from its instruction (opcode, a jump's
+    // targets, the disassembly text)
+    std::function<void(Entry&)> finish;
+
+    std::size_t size() const { return where_.size(); }
+    bool empty() const { return where_.empty(); }
+
+    void push_back(const Entry& e)
+    {
+        const std::uint64_t at = append(e);
+        index_.assign(e.seq, where_.size());
+        where_.push_back(at);
+    }
+
+    EntryPtr operator[](std::size_t i) const
+    {
+        if (const auto cached = cache_.find(i); cached != cache_.end())
+            return cached->second;
+        auto made = std::make_shared<Entry>();
+        if (!read(where_[i], *made))
+            made->label = "(output entry " + std::to_string(i) + ": its segment could not be read back)";
+        if (finish)
+            finish(*made);
+        remember(i, made);
+        return made;
+    }
+    EntryPtr at(std::size_t i) const { return (*this)[i]; }
+    EntryPtr back() const { return (*this)[where_.size() - 1]; }
+
+    // Changes entry i: in place when its record is in memory and keeps its
+    // size, else as a new record (the old one is left behind).
+    template<class Change>
+    void edit(std::size_t i, Change&& change)
+    {
+        Entry e = *(*this)[i];
+        change(e);
+        ByteWriter w;
+        writeEntry(w, e);
+        const std::uint32_t segment = static_cast<std::uint32_t>(where_[i] >> 32);
+        const std::uint64_t offset = where_[i] & 0xffffffffull;
+        std::uint32_t length = 0;
+        Segment& held = segments_[segment];
+        if (!held.stored && offset + sizeof(length) <= held.bytes.size())
+            std::memcpy(&length, held.bytes.data() + offset, sizeof(length));
+        if (!held.stored && length == w.out.size() && offset + sizeof(length) + length <= held.bytes.size())
+            std::memcpy(held.bytes.data() + offset + sizeof(length), w.out.data(), w.out.size());
+        else
+            where_[i] = appendBytes(w.out);
+        cache_.erase(i);
+    }
+
+    std::size_t find(std::uint64_t seq) const { return index_.find(seq); }
+    bool contains(std::uint64_t seq) const { return index_.find(seq) != npos; }
+
+    void clear()
+    {
+        removeFiles();
+        segments_.clear();
+        inMemory_ = 0;
+        where_.clear();
+        where_.shrink_to_fit();
+        index_.clear();
+        cache_.clear();
+        cacheOrder_.clear();
+        refused_ = false;
+    }
+
+    void removeFiles()
+    {
+        std::error_code error;
+        for (Segment& segment : segments_)
+            if (!segment.path.empty())
+                std::filesystem::remove(segment.path, error);
+        readIn_.clear();
+    }
+
+    // Past the process's memory limit: every segment but the one being
+    // written to disk, and the read-in region and the entries read back let go.
+    void shed()
+    {
+        for (std::size_t s = 0; s + 1 < segments_.size() && !refused_; ++s)
+            if (!segments_[s].stored)
+                store(s);
+        readIn_.clear();
+        cache_.clear();
+        cacheOrder_.clear();
+    }
+
+    // what the output holds in memory: its segments, segments read back,
+    // entries rebuilt and kept a while, and the indexes
+    std::uint64_t memory() const
+    {
+        return inMemory_ + readIn_.bytes() + cacheOrder_.size() * 512 + heapBlock(where_.capacity() * sizeof(std::uint64_t)) + index_.bytes();
+    }
+    std::uint64_t inMemory() const { return inMemory_; }
+    std::uint64_t readInMemory() const { return readIn_.bytes(); }
+    std::size_t segments() const { return segments_.size(); }
+    std::size_t storedSegments() const
+    {
+        std::size_t stored = 0;
+        for (const Segment& segment : segments_)
+            stored += segment.stored ? 1 : 0;
+        return stored;
+    }
+    std::uint64_t storedBytes() const { return storedBytes_; }
+    std::uint64_t loads() const { return readIn_.loads(); }
+    bool refused() const { return refused_; }
+
+private:
+    struct Segment
+    {
+        std::string bytes; // empty once stored
+        std::string path;
+        std::uint64_t size = 0;
+        bool stored = false;
+    };
+
+    std::uint64_t append(const Entry& e)
+    {
+        ByteWriter w;
+        writeEntry(w, e);
+        return appendBytes(w.out);
+    }
+
+    // a record (its length, then it) at the end of the segment being
+    // written: segment << 32 | offset
+    std::uint64_t appendBytes(const std::string& bytes)
+    {
+        if (segments_.empty() || (segments_.back().bytes.size() > 0 && segments_.back().bytes.size() + bytes.size() + 4 > segmentBytes))
+        {
+            // its whole size at once: grown by appending, a 50 MB segment
+            // would take 75 MB and be copied on the way
+            segments_.emplace_back();
+            segments_.back().bytes.reserve(static_cast<std::size_t>(std::max<std::uint64_t>(segmentBytes, bytes.size() + 4)));
+            inMemory_ += segments_.back().bytes.capacity();
+        }
+        Segment& current = segments_.back();
+        const std::uint64_t offset = current.bytes.size();
+        const std::uint32_t length = static_cast<std::uint32_t>(bytes.size());
+        const std::uint64_t before = current.bytes.capacity();
+        current.bytes.append(reinterpret_cast<const char*>(&length), sizeof(length));
+        current.bytes.append(bytes);
+        current.size = current.bytes.size();
+        inMemory_ += current.bytes.capacity() - before;
+        const std::uint64_t at = (static_cast<std::uint64_t>(segments_.size() - 1) << 32) | offset;
+        // past the budget, the oldest segment in memory goes to disk
+        const std::uint64_t indexes = heapBlock(where_.capacity() * sizeof(std::uint64_t)) + index_.bytes();
+        for (std::size_t s = 0; inMemory_ + indexes >= memoryBytes && !refused_ && s + 1 < segments_.size(); ++s)
+            if (!segments_[s].stored)
+                store(s);
+        return at;
+    }
+
+    void store(std::size_t s)
+    {
+        Segment& segment = segments_[s];
+        const std::string dir = directory ? directory() : std::string();
+        if (dir.empty())
+        {
+            refused_ = true;
+            return;
+        }
+        const std::string path = (std::filesystem::path(dir) / ("output" + std::to_string(s) + ".bin")).string();
+        std::FILE* out = openFile(path, "wb");
+        const bool written = out && std::fwrite(segment.bytes.data(), 1, segment.bytes.size(), out) == segment.bytes.size();
+        if (out)
+            std::fclose(out);
+        if (!written)
+        {
+            // the disk refused: everything stays in memory
+            std::error_code error;
+            std::filesystem::remove(path, error);
+            refused_ = true;
+            return;
+        }
+        segment.path = path;
+        segment.stored = true;
+        storedBytes_ += segment.bytes.size();
+        inMemory_ -= segment.bytes.capacity();
+        std::string().swap(segment.bytes);
+    }
+
+    bool read(std::uint64_t at, Entry& out) const
+    {
+        const std::uint32_t segment = static_cast<std::uint32_t>(at >> 32);
+        const std::uint64_t offset = at & 0xffffffffull;
+        if (segment >= segments_.size())
+            return false;
+        const Segment& held = segments_[segment];
+        std::uint32_t length = 0;
+        const char* body = nullptr;
+        if (!held.stored)
+        {
+            if (offset + sizeof(length) > held.bytes.size())
+                return false;
+            std::memcpy(&length, held.bytes.data() + offset, sizeof(length));
+            if (offset + sizeof(length) + length > held.bytes.size())
+                return false;
+            body = held.bytes.data() + offset + sizeof(length);
+        }
+        else
+        {
+            // a stored segment: through the read-in region
+            readIn_.budget = readInBytes;
+            const char* head = readIn_.at(segment, held.path, offset, sizeof(length));
+            if (!head)
+                return false;
+            std::memcpy(&length, head, sizeof(length));
+            body = readIn_.at(segment, held.path, offset + sizeof(length), length);
+            if (!body)
+                return false;
+        }
+        ByteReader in;
+        in.p = body;
+        in.end = body + length;
+        return readEntry(in, out);
+    }
+
+    // entries rebuilt stay a while: a reader goes over the same ones again
+    void remember(std::size_t i, EntryPtr entry) const
+    {
+        constexpr std::size_t kCached = 16384;
+        if (cache_.emplace(i, std::move(entry)).second)
+            cacheOrder_.push_back(i);
+        while (cacheOrder_.size() > kCached)
+        {
+            cache_.erase(cacheOrder_.front());
+            cacheOrder_.pop_front();
+        }
+    }
+
+    std::vector<Segment> segments_;
+    std::uint64_t inMemory_ = 0;
+    std::vector<std::uint64_t> where_; // per entry: segment << 32 | offset
+    SeqIndex index_;
+    std::uint64_t storedBytes_ = 0;
+    bool refused_ = false;
+    mutable ReadIn readIn_;
+    mutable std::unordered_map<std::size_t, EntryPtr> cache_;
+    mutable std::deque<std::size_t> cacheOrder_;
+};
+
 // *** EVERY INDEX OF A TABLE HAS ITS OWN HISTORY. *** The write that stored a
 // table slot's current value, and its index in that slot's history: T3[13][2]
 // is the third write of T3[13].
@@ -1136,6 +1901,9 @@ struct SlotWrite
     std::int32_t version = -1;
     std::uint64_t order = 0;
     TValue value{};
+    // the object it is a slot of (its id): a slot history is kept by address,
+    // and a new table at the address of a freed one has an id of its own
+    std::uint32_t object = 0;
 };
 
 // *** EVERY WRITTEN BIT OF A BUFFER HAS A HISTORY, KEPT PER WRITE. *** A write
@@ -1275,12 +2043,24 @@ struct Options
     // `horizon` entries is cut. 0: no horizon.
     std::uint64_t horizon = 250000;
     // *** HISTORY IS STORED TO DISK PAST A MEMORY BUDGET. *** At most `memory`
-    // bytes of history are in memory: the live entries, and the segments a
-    // walk has loaded back. Past half of it the oldest entries go to disk, in
-    // segments of `spillSegment` bytes, read back a whole segment at a time.
+    // bytes of history are in memory (owner, 2026-10-11: 1 GB, plus 50 MB of
+    // history read back, `readIn`): every entry slot, live or free, and what
+    // the live ones hold. Near the budget the oldest entries go to disk, in
+    // segments of `spillSegment` bytes, read back through a ReadIn region.
     std::uint64_t memory = 1ull << 30;
     bool spill = true;
     std::uint64_t spillSegment = 50ull << 20;
+    // History read back from disk is held apart from `memory`, in a read-in
+    // region of this many bytes (1 MB chunks, least recently used out).
+    std::uint64_t readIn = 50ull << 20;
+    // *** THE C-SYMBOLIC OUTPUT GOES TO DISK TOO. *** (owner, 2026-10-11) In
+    // segments of `outputSegment` bytes: past `outputMemory` bytes in memory
+    // (1 GB, as history: its segments and its indexes) the oldest segment is
+    // written out; read back through its own read-in region of
+    // `outputReadIn` bytes (50 MB, 1 MB chunks).
+    std::uint64_t outputMemory = 1ull << 30;
+    std::uint64_t outputSegment = 50ull << 20;
+    std::uint64_t outputReadIn = 50ull << 20;
     std::string spillDir;
 };
 
@@ -1404,17 +2184,22 @@ struct Engine
         std::vector<std::string> segments;
         std::FILE* file = nullptr;
         std::uint64_t size = 0;
-        std::map<std::uint32_t, std::vector<char>> loaded;
-        std::deque<std::uint32_t> lru;
-        std::uint64_t loadedBytes = 0;
+        ReadIn readIn; // what is read back
         std::unordered_set<std::uint64_t> emitted;
-        std::uint64_t records = 0, bytes = 0, loads = 0;
+        std::uint64_t records = 0, bytes = 0;
         // Entries a stored record reads that are still in memory (something
         // current holds them), by seq; and where they went once stored.
         std::unordered_map<std::uint64_t, SymId> pinned;
         std::unordered_map<std::uint64_t, std::uint64_t> pinnedStored;
     } store;
     std::uint64_t liveBytes = 0;
+    // the history estimate the next memory collection waits for (0: 90% of
+    // the budget), and the process limit's checks
+    std::uint64_t memoryCollectAt = 0;
+    // what the free slots keep (operand buffers, strings) for their next entry
+    std::uint64_t freeKept = 0;
+    std::uint64_t limitChecks = 0;
+    bool pressure = false;
 
     // Entries whose count reached zero, to free at the next safe point; and
     // those an instruction in flight still held last time (a suspended
@@ -1528,8 +2313,7 @@ struct Engine
     std::unordered_set<const void*> onlyVfuncs;
     int onlyRef = LUA_NOREF;
 
-    std::vector<Entry> output;
-    std::unordered_map<std::uint64_t, std::size_t> outputIndex;
+    EntryLog output;
     std::size_t dropped = 0;
 
     std::vector<Exploration> explorations;
@@ -1609,6 +2393,68 @@ struct Engine
     std::vector<Operand> histOps;
     std::vector<std::pair<int, int>> histDests;
 
+    // ---------------------------------------------------------------- memory
+
+    // Bytes of one heap block holding `bytes` (the CRT's header and rounding).
+    static std::uint64_t block(std::uint64_t bytes) { return bytes ? ((bytes + 15) & ~std::uint64_t(15)) + 16 : 0; }
+    static std::uint64_t textBytes(const std::string& s) { return s.capacity() > 15 ? block(s.capacity() + 1) : 0; }
+    template<typename Map>
+    static std::uint64_t mapBytes(const Map& m, std::uint64_t valueBytes)
+    {
+        return block(m.bucket_count() * 2 * sizeof(void*)) + m.size() * block(2 * sizeof(void*) + valueBytes);
+    }
+
+    std::uint64_t entryBytes(const Entry& n) const
+    {
+        std::uint64_t bytes = block(n.operands.capacity() * sizeof(n.operands[0])) + block(n.parts.capacity() * sizeof(std::uint16_t))
+                              + block(n.hist.capacity() * sizeof(Entry::HistRef)) + textBytes(n.label) + textBytes(n.value) + textBytes(n.slot)
+                              + textBytes(n.keyText) + textBytes(n.text);
+        for (const auto& operand : n.operands)
+            bytes += textBytes(operand.second);
+        return bytes;
+    }
+
+    std::vector<std::pair<const char*, std::uint64_t>> memoryBreakdown() const
+    {
+        std::vector<std::pair<const char*, std::uint64_t>> out;
+        std::uint64_t nodeBytesNow = heapBlock(freeNodes.capacity() * sizeof(SymId));
+        for (const Node& n : nodes)
+            nodeBytesNow += n.live ? nodeBytes(n) : kSlotBytes + keptBytes(n);
+        out.emplace_back("nodes", nodeBytesNow);
+        out.emplace_back("historyreadin", store.readIn.bytes());
+        out.emplace_back("historystore", mapBytes(store.pinned, 16) + mapBytes(store.pinnedStored, 16)
+                                             + block(store.emitted.bucket_count() * 2 * sizeof(void*)) + store.emitted.size() * block(24));
+        out.emplace_back("output", output.memory());
+        out.emplace_back("heapshadows", mapBytes(heap, sizeof(HeapKey) + sizeof(HeapShadow)));
+        std::uint64_t threadBytes = mapBytes(threads, sizeof(ThreadState));
+        for (const auto& [thread, ts] : threads)
+            threadBytes += block(ts.stack.capacity() * sizeof(Shadow)) + block(ts.pending.capacity() * sizeof(Pending))
+                           + block(ts.frames.capacity() * sizeof(FrameInfo));
+        out.emplace_back("threads", threadBytes);
+        out.emplace_back("slots", mapBytes(slotWrites, sizeof(HeapKey) + sizeof(SlotWrite)));
+        std::uint64_t bufferBytes = mapBytes(bufferHist, sizeof(BufferHist));
+        for (const auto& [buffer, hist] : bufferHist)
+            bufferBytes += hist.runs.size() * block(4 * sizeof(void*) + sizeof(BitRun) + 8) + mapBytes(hist.versions, 12);
+        out.emplace_back("buffers", bufferBytes);
+        std::uint64_t explorationBytes = explorations.capacity() * sizeof(Exploration);
+        for (const Exploration& x : explorations)
+        {
+            explorationBytes += textBytes(x.ended) + textBytes(x.error) + block(x.trace.capacity() * sizeof(std::string));
+            for (const std::string& line : x.trace)
+                explorationBytes += textBytes(line);
+        }
+        out.emplace_back("explorations", explorationBytes);
+        out.emplace_back("voided", mapBytes(voidedBySeq, 16));
+        out.emplace_back("objects", mapBytes(objects, 16) + objectKinds.capacity());
+        std::uint64_t profileBytes = mapBytes(tableProfiles, sizeof(TableProfile)) + mapBytes(protoProfiles, sizeof(ProtoProfile));
+        out.emplace_back("profile", profileBytes);
+        std::uint64_t containerBytes = containers.capacity() * sizeof(Container);
+        for (const Container& c : containers)
+            containerBytes += textBytes(c.label);
+        out.emplace_back("containers", containerBytes);
+        return out;
+    }
+
     // ---------------------------------------------------------------- nodes
 
     SymId allocate()
@@ -1617,6 +2463,8 @@ struct Engine
         {
             const SymId id = freeNodes.back();
             freeNodes.pop_back();
+            const std::uint64_t kept = keptBytes(nodes[id]);
+            freeKept = freeKept > kept ? freeKept - kept : 0;
             return id;
         }
         if (nodes.empty())
@@ -1685,6 +2533,7 @@ struct Engine
         n.value.clear();
         n.slot.clear();
         n.refs = 0;
+        freeKept += keptBytes(n);
         freeNodes.push_back(id);
     }
 
@@ -2026,10 +2875,21 @@ struct Engine
             ++dropped;
             return false;
         }
-        Entry e = makeEntry(n);
-        outputIndex[e.seq] = output.size();
-        output.push_back(std::move(e));
+        pushOutput(makeEntry(n));
         return true;
+    }
+
+    void pushOutput(Entry&& e)
+    {
+        output.memoryBytes = opt.outputMemory;
+        output.segmentBytes = opt.outputSegment;
+        output.readInBytes = opt.outputReadIn;
+        if (!output.directory)
+        {
+            output.directory = [this] { return spillDirectory(); };
+            output.finish = [this](Entry& entry) { finishEntry(entry); };
+        }
+        output.push_back(e);
     }
 
     // A node as an output entry, as it is now.
@@ -2041,36 +2901,22 @@ struct Engine
         e.seq = n.seq;
         e.kind = n.kind;
         e.flags = n.flags;
-        e.branch = n.branch;
-        e.opcode = n.opcode;
         e.insn = n.insn;
         e.aux = n.aux;
         e.proto = n.proto;
         e.pc = n.pc;
         e.address = n.address;
         e.line = n.line;
-        e.thread = n.thread;
-        e.depth = n.depth;
         e.frame = n.frame;
-        e.closure = n.closure;
         e.hasVpc = n.hasVpc;
         e.vpc = n.vpc;
         e.vfunc = n.vfunc;
         e.vframe = n.vframe;
-        e.jcc = n.jcc;
-        e.jccFirst = n.jccFirst;
-        e.jccPc = n.jccPc;
-        e.scopePc = n.scopePc;
-        e.jccDepth = n.jccDepth;
-        e.jccFrame = n.jccFrame;
         e.exploration = n.exploration;
         e.label = n.label;
         e.value = n.value;
         e.container = n.container;
-        e.owner = n.container >= 0 && n.container < static_cast<int>(containers.size()) ? containers[n.container].owner : nullptr;
         e.taken = n.taken;
-        e.target = n.target;
-        e.fallthrough = n.fallthrough;
         e.calleeFrame = n.calleeFrame;
         e.argCount = n.argCount;
         e.dest = n.dest;
@@ -2108,8 +2954,21 @@ struct Engine
             e.parts.push_back(operand.part);
             e.hist.push_back(ref);
         }
-        e.text = formatText(e);
         return e;
+    }
+
+    // What an entry derives from its bytes and its symbol information.
+    void finishEntry(Entry& e) const
+    {
+        e.opcode = static_cast<std::uint8_t>(LUAU_INSN_OP(e.insn));
+        if (e.kind == Kind::Jcc)
+        {
+            const JumpShape shape = jumpShapeOf(e.insn, e.pc);
+            e.target = shape.target;
+            e.fallthrough = shape.fallthrough;
+        }
+        e.owner = e.container >= 0 && e.container < static_cast<int>(containers.size()) ? containers[static_cast<std::size_t>(e.container)].owner : nullptr;
+        e.text = formatText(e);
     }
 
     // An input as text: its own text, a value rendered now, an object slot
@@ -2187,7 +3046,10 @@ struct Engine
         if (kept)
             step.output = output.size() - 1;
         else
+        {
             step.entry = makeEntry(n);
+            finishEntry(step.entry);
+        }
         step.status = kept ? 0 : status == 0 ? 3 : status;
         walk.steps.push_back(std::move(step));
     }
@@ -2199,7 +3061,10 @@ struct Engine
         if (kept)
             step.output = output.size() - 1;
         else
+        {
             step.entry = makeEntry(r);
+            finishEntry(step.entry);
+        }
         step.status = kept ? 0 : status == 0 ? 3 : status;
         walk.steps.push_back(std::move(step));
     }
@@ -2208,8 +3073,8 @@ struct Engine
     void finishWalk(Walk& walk, std::uint64_t rootSeq)
     {
         if (rootSeq)
-            if (const auto it = outputIndex.find(rootSeq); it != outputIndex.end())
-                output[it->second].root = true;
+            if (const std::size_t at = output.find(rootSeq); at != EntryLog::npos)
+                output.edit(at, [](Entry& entry) { entry.root = true; });
         if (callbackRef != LUA_NOREF && !walk.steps.empty())
         {
             walk.root = rootSeq;
@@ -2258,7 +3123,7 @@ struct Engine
                 if (!store.emitted.insert(at).second)
                     continue;
                 Spilled record;
-                if (!loadSpilled(at, record) || record.concrete || outputIndex.count(record.seq))
+                if (!loadSpilled(at, record) || record.concrete || output.contains(record.seq))
                     continue;
                 const bool kept = emitSpilled(record);
                 if (recording)
@@ -2383,7 +3248,7 @@ struct Engine
                     if (!store.emitted.insert(at).second)
                         continue;
                     Spilled record;
-                    if (!loadSpilled(at, record) || record.concrete || outputIndex.count(record.seq))
+                    if (!loadSpilled(at, record) || record.concrete || output.contains(record.seq))
                         continue;
                     const std::uint8_t mode = poisonOf(record);
                     int into = static_cast<int>(r);
@@ -2548,21 +3413,43 @@ struct Engine
             storeOldest();
     }
 
+    // A slot: the deque holds each entry in a heap block of its own, and the
+    // pointer to it.
+    static constexpr std::uint64_t kSlotBytes = ((sizeof(Node) + 15) & ~std::size_t(15)) + 16 + sizeof(void*);
+
+    // An entry's bytes: its slot and every heap block it holds.
     std::uint64_t nodeBytes(const Node& n) const
     {
-        return sizeof(Node) + n.operands.capacity() * sizeof(Operand) + n.label.capacity() + n.value.capacity() + n.slot.capacity();
+        std::uint64_t bytes = kSlotBytes + heapBlock(n.operands.capacity() * sizeof(Operand)) + heapText(n.label) + heapText(n.value) + heapText(n.slot);
+        for (const Operand& operand : n.operands)
+            bytes += heapText(operand.text);
+        return bytes;
     }
 
-    // *** THE OLDEST HISTORY GOES TO DISK. *** When live history is past half
-    // its memory, the oldest entries no register, slot or instruction in
-    // flight holds directly are written out, oldest first, until it is back
-    // under half; the entries that read them now hold a disk reference.
+    // What a free slot keeps for the entry that will reuse it.
+    static std::uint64_t keptBytes(const Node& n)
+    {
+        return heapBlock(n.operands.capacity() * sizeof(Operand)) + heapText(n.label) + heapText(n.value) + heapText(n.slot);
+    }
+
+    // What history holds in memory: the live entries, and the free slots
+    // kept for the next ones (a slot is never given back) with what they keep.
+    std::uint64_t historyBytes() const
+    {
+        return liveBytes + freeNodes.size() * kSlotBytes + freeKept + heapBlock(freeNodes.capacity() * sizeof(SymId));
+    }
+
+    // *** THE OLDEST HISTORY GOES TO DISK. *** When history is past four
+    // fifths of its memory, the oldest entries no register, slot or
+    // instruction in flight holds directly are written out, oldest first,
+    // until it is back to three fifths (a quarter under the process's memory
+    // limit); the entries that read them now hold a disk reference.
     void storeOldest()
     {
-        const std::uint64_t half = opt.memory / 2;
-        if (liveBytes <= half)
+        const std::uint64_t target = pressure ? opt.memory / 4 : opt.memory / 5 * 3;
+        if (historyBytes() <= (pressure ? target : opt.memory / 5 * 4) || liveBytes <= target)
             return;
-        const std::uint64_t excess = liveBytes - half / 2;
+        const std::uint64_t excess = liveBytes - target;
         std::vector<SymId> candidates;
         for (std::size_t id = 1; id < nodes.size(); ++id)
         {
@@ -2635,6 +3522,7 @@ struct Engine
             n.label.clear();
             n.value.clear();
             n.slot.clear();
+            freeKept += keptBytes(n);
             freeNodes.push_back(id);
         }
         liveBytes = liveBytes > freed ? liveBytes - freed : 0;
@@ -2744,25 +3632,21 @@ struct Engine
         store.size += sizeof(length) + bytes.size();
         store.bytes += sizeof(length) + bytes.size();
         ++store.records;
-        // a copy loaded before this append is out of date
-        const auto stale = store.loaded.find(segment);
-        if (stale != store.loaded.end())
-        {
-            store.loadedBytes -= stale->second.size();
-            store.loaded.erase(stale);
-            store.lru.erase(std::remove(store.lru.begin(), store.lru.end(), segment), store.lru.end());
-        }
+        // what was read of it before this append is out of date
+        store.readIn.forget(segment, offset);
         return (static_cast<std::uint64_t>(segment + 1) << 32) | offset;
     }
 
-    bool openSegment()
+    // The level's directory for what it stores to disk (history and output
+    // segments), made on first use; empty if it cannot be.
+    std::string spillDirectory()
     {
         std::error_code error;
         if (store.dir.empty())
         {
             std::filesystem::path dir = opt.spillDir.empty() ? std::filesystem::temp_directory_path(error) : std::filesystem::path(opt.spillDir);
             if (error)
-                return false;
+                return {};
 #ifdef _WIN32
             const int pid = _getpid();
 #else
@@ -2772,7 +3656,7 @@ struct Engine
             dir /= "custom-luau-history-" + std::to_string(pid) + (vmLevel > 1 ? "-L" + std::to_string(vmLevel) : std::string());
             std::filesystem::create_directories(dir, error);
             if (error)
-                return false;
+                return {};
             store.dir = dir.string();
             // the files go with the process
             static bool registered = false;
@@ -2782,6 +3666,13 @@ struct Engine
                 std::atexit(&removeAllSpilled);
             }
         }
+        return store.dir;
+    }
+
+    bool openSegment()
+    {
+        if (spillDirectory().empty())
+            return false;
         const std::string path = (std::filesystem::path(store.dir) / ("segment" + std::to_string(store.segments.size()) + ".bin")).string();
         store.file = openFile(path, "w+b");
         if (!store.file)
@@ -2794,6 +3685,7 @@ struct Engine
     // The files go with the process.
     void removeSpilled()
     {
+        output.removeFiles();
         if (store.file)
         {
             std::fclose(store.file);
@@ -2806,66 +3698,29 @@ struct Engine
             std::filesystem::remove(store.dir, error);
     }
 
-    // A whole segment, loaded back; the least recently used ones go when the
-    // memory budget needs the room.
-    const std::vector<char>* segmentBytes(std::uint32_t segment)
-    {
-        const auto found = store.loaded.find(segment);
-        if (found != store.loaded.end())
-        {
-            store.lru.erase(std::remove(store.lru.begin(), store.lru.end(), segment), store.lru.end());
-            store.lru.push_back(segment);
-            return &found->second;
-        }
-        if (segment >= store.segments.size())
-            return nullptr;
-        if (segment + 1 == store.segments.size() && store.file)
-            std::fflush(store.file);
-        std::FILE* in = openFile(store.segments[segment], "rb");
-        if (!in)
-            return nullptr;
-        std::fseek(in, 0, SEEK_END);
-        const long length = std::ftell(in);
-        std::fseek(in, 0, SEEK_SET);
-        std::vector<char> data(length > 0 ? static_cast<std::size_t>(length) : 0);
-        const std::size_t got = data.empty() ? 0 : std::fread(data.data(), 1, data.size(), in);
-        std::fclose(in);
-        if (got != data.size())
-            return nullptr;
-        const std::uint64_t room = opt.memory > liveBytes ? opt.memory - liveBytes : opt.spillSegment;
-        while (!store.lru.empty() && store.loadedBytes + data.size() > std::max<std::uint64_t>(room, opt.spillSegment))
-        {
-            const std::uint32_t oldest = store.lru.front();
-            store.lru.pop_front();
-            const auto it = store.loaded.find(oldest);
-            if (it != store.loaded.end())
-            {
-                store.loadedBytes -= it->second.size();
-                store.loaded.erase(it);
-            }
-        }
-        ++store.loads;
-        store.loadedBytes += data.size();
-        store.lru.push_back(segment);
-        return &(store.loaded[segment] = std::move(data));
-    }
-
     bool loadSpilled(std::uint64_t at, Spilled& r)
     {
         if (!at)
             return false;
         const std::uint32_t segment = static_cast<std::uint32_t>((at >> 32) - 1);
         const std::uint64_t offset = at & 0xffffffffull;
-        const std::vector<char>* data = segmentBytes(segment);
-        if (!data || offset + sizeof(std::uint32_t) > data->size())
+        if (segment >= store.segments.size())
             return false;
+        if (segment + 1 == store.segments.size() && store.file)
+            std::fflush(store.file);
+        // through the read-in region, apart from the history in memory
+        store.readIn.budget = opt.readIn;
         std::uint32_t length = 0;
-        std::memcpy(&length, data->data() + offset, sizeof(length));
-        if (offset + sizeof(length) + length > data->size())
+        const char* head = store.readIn.at(segment, store.segments[segment], offset, sizeof(length));
+        if (!head)
+            return false;
+        std::memcpy(&length, head, sizeof(length));
+        const char* body = store.readIn.at(segment, store.segments[segment], offset + sizeof(length), length);
+        if (!body)
             return false;
         ByteReader in;
-        in.p = data->data() + offset + sizeof(length);
-        in.end = in.p + length;
+        in.p = body;
+        in.end = body + length;
         r.seq = in.get<std::uint64_t>();
         r.kind = in.get<std::uint8_t>();
         r.flags = in.get<std::uint8_t>();
@@ -2938,8 +3793,7 @@ struct Engine
             return false;
         }
         Entry e = makeEntry(r);
-        outputIndex[e.seq] = output.size();
-        output.push_back(std::move(e));
+        pushOutput(std::move(e));
         return true;
     }
 
@@ -2950,36 +3804,22 @@ struct Engine
         e.seq = r.seq;
         e.kind = static_cast<Kind>(r.kind);
         e.flags = r.flags;
-        e.branch = r.branch;
-        e.opcode = r.opcode;
         e.insn = r.insn;
         e.aux = r.aux;
         e.proto = reinterpret_cast<const Proto*>(static_cast<std::uintptr_t>(r.proto));
         e.pc = r.pc;
         e.address = r.address;
         e.line = r.line;
-        e.thread = reinterpret_cast<const lua_State*>(static_cast<std::uintptr_t>(r.thread));
-        e.depth = r.depth;
         e.frame = r.frame;
-        e.closure = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(r.closure));
         e.hasVpc = r.hasVpc;
         e.vpc = r.vpc;
         e.vfunc = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(r.vfunc));
         e.vframe = r.vframe;
-        e.jcc = r.jcc;
-        e.jccFirst = r.jccFirst;
-        e.jccPc = r.jccPc;
-        e.scopePc = r.scopePc;
-        e.jccDepth = r.jccDepth;
-        e.jccFrame = r.jccFrame;
         e.exploration = r.exploration;
         e.label = r.label;
         e.value = r.value;
         e.container = r.container;
-        e.owner = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(r.owner));
         e.taken = r.taken;
-        e.target = r.target;
-        e.fallthrough = r.fallthrough;
         e.calleeFrame = r.calleeFrame;
         e.argCount = r.argCount;
         e.dest = r.dest;
@@ -3006,7 +3846,6 @@ struct Engine
             e.parts.push_back(o.part);
             e.hist.push_back(ref);
         }
-        e.text = formatText(e);
         return e;
     }
 
@@ -3143,6 +3982,33 @@ struct Engine
         if (spec.active)
             return;
         reclaim();
+        // *** THE MEMORY LIMITS ARE HARD. *** History collects (and stores its
+        // oldest to disk) before it reaches its budget, not after; past the
+        // process's limit everything that can go to disk goes.
+        if ((++limitChecks & 0xffff) == 0 && custom_luau::processOverMemoryLimit())
+        {
+            pressure = true;
+            output.shed();
+            store.readIn.clear();
+            if (opt.spill && opt.memory)
+                collect();
+            pressure = false;
+            return;
+        }
+        if (opt.spill && opt.memory)
+        {
+            const std::size_t live = nodes.size() - freeNodes.size();
+            const std::uint64_t perEntry = liveAfterGc ? std::max<std::uint64_t>(kSlotBytes, liveBytes / liveAfterGc) : kSlotBytes * 2;
+            const std::uint64_t estimate = live * perEntry + freeNodes.size() * kSlotBytes + freeKept;
+            if (estimate >= std::max(memoryCollectAt, opt.memory / 10 * 9) && sinceGc >= 4096)
+            {
+                collect();
+                // nothing more could go (it is all held): not again until it grows
+                const std::uint64_t now = historyBytes();
+                memoryCollectAt = now >= opt.memory / 10 * 9 ? now + opt.memory / 10 : 0;
+                return;
+            }
+        }
         // The backup trace: entries whose count saturated, the memory budget
         // (storing history to disk) or the horizon.
         const std::uint64_t perEntry = liveAfterGc ? std::max<std::uint64_t>(1, liveBytes / liveAfterGc) : 512;
@@ -3483,6 +4349,16 @@ struct Engine
                 ref(old->second.node); // the journal's copy is a reference
         }
         SlotWrite& w = slotWrites[k];
+        // *** A NEW TABLE'S SLOTS START AFRESH. *** The history kept at this
+        // address was a freed table's: its first write here is index 0, not
+        // the next of the old table's (found on an IronBrew run, where it
+        // depended on where the allocator put the new table).
+        if (w.object != id)
+        {
+            unref(w.node);
+            w = SlotWrite{};
+            w.object = id;
+        }
         // real mode: the slot's index moves on, and leads nowhere
         const SymId link = realMode || committingReal ? 0 : node;
         if (w.node != link)
@@ -3521,6 +4397,11 @@ struct Engine
             return nullptr;
         const auto it = slotWrites.find(k);
         if (it == slotWrites.end() || !nodes[it->second.node].live || !sameValue(&it->second.value, current))
+            return nullptr;
+        // a write of a freed table that lived at this address is not this
+        // table's, whatever value it left
+        const auto owner = objects.find(object->value.gc);
+        if (owner == objects.end() || owner->second.id != it->second.object)
             return nullptr;
         return &it->second;
     }
@@ -3812,9 +4693,7 @@ struct Engine
             unref(id);
         store.pinned.clear();
         store.pinnedStored.clear();
-        store.loaded.clear();
-        store.lru.clear();
-        store.loadedBytes = 0;
+        store.readIn.clear();
         // segment numbers are not reused: a stored link names one for good
         removeSpilled();
         store.dir.clear();
@@ -5069,48 +5948,9 @@ Engine* speculatingLevel()
 
 // ==================================================== jump decoding/predicting
 
-struct JumpShape
-{
-    bool conditional = false;
-    int target = -1;
-    int fallthrough = -1;
-};
-
 JumpShape jumpShape(const Instruction* code, int pcIndex)
 {
-    JumpShape shape;
-    const Instruction insn = code[pcIndex];
-    const int op = LUAU_INSN_OP(insn);
-    switch (op)
-    {
-    case LOP_JUMPIF:
-    case LOP_JUMPIFNOT:
-    case LOP_FORNPREP:
-    case LOP_FORNLOOP:
-        shape.conditional = true;
-        shape.target = pcIndex + 1 + LUAU_INSN_D(insn);
-        shape.fallthrough = pcIndex + 1;
-        break;
-    case LOP_JUMPIFEQ:
-    case LOP_JUMPIFLE:
-    case LOP_JUMPIFLT:
-    case LOP_JUMPIFNOTEQ:
-    case LOP_JUMPIFNOTLE:
-    case LOP_JUMPIFNOTLT:
-    case LOP_JUMPXEQKNIL:
-    case LOP_JUMPXEQKB:
-    case LOP_JUMPXEQKN:
-    case LOP_JUMPXEQKS:
-    case LOP_FORGLOOP:
-    case LOP_CMPPROTO:
-        shape.conditional = true;
-        shape.target = pcIndex + 1 + LUAU_INSN_D(insn);
-        shape.fallthrough = pcIndex + 2;
-        break;
-    default:
-        break;
-    }
-    return shape;
+    return jumpShapeOf(code[pcIndex], pcIndex);
 }
 
 bool hasEqMetamethod(const TValue* v)
@@ -5493,9 +6333,8 @@ void Engine::detectFrame(lua_State* L, ThreadState& ts, int depth, Closure* cl, 
         caller->entered = true;
         if (caller->callSeq)
         {
-            const auto it = outputIndex.find(caller->callSeq);
-            if (it != outputIndex.end())
-                output[it->second].calleeFrame = fi.serial;
+            if (const std::size_t at = output.find(caller->callSeq); at != EntryLog::npos)
+                output.edit(at, [&](Entry& entry) { entry.calleeFrame = fi.serial; });
         }
         else if (caller->callNode && nodes[caller->callNode].live)
         {
@@ -5663,9 +6502,8 @@ void Engine::commit(lua_State* L, ThreadState& ts, int depth, int pcNow)
         }
         if (P.callSeq && count > 0 && P.funcSlot < L->stacksize)
         {
-            const auto it = outputIndex.find(P.callSeq);
-            if (it != outputIndex.end())
-                output[it->second].value = renderOperandValue(L->stack + P.funcSlot);
+            if (const std::size_t at = output.find(P.callSeq); at != EntryLog::npos)
+                output.edit(at, [&, rendered = renderOperandValue(L->stack + P.funcSlot)](Entry& entry) { entry.value = rendered; });
         }
         else if (P.callNode && count > 0 && P.funcSlot < L->stacksize && nodes[P.callNode].live && !nodes[P.callNode].concrete)
         {
@@ -5771,16 +6609,13 @@ void Engine::commit(lua_State* L, ThreadState& ts, int depth, int pcNow)
     if (P.jcc)
     {
         const int taken = pcNow == P.target ? 1 : pcNow == P.fallthrough ? 0 : -1;
-        const auto it = outputIndex.find(P.jccSeq);
-        if (it != outputIndex.end())
-        {
-            Entry& e = output[it->second];
-            e.taken = taken;
-            e.text = formatText(e);
-        }
+        const std::size_t at = output.find(P.jccSeq);
         int jccPc = -1;
-        if (it != outputIndex.end())
-            jccPc = output[it->second].pc;
+        if (at != EntryLog::npos)
+            output.edit(at, [&](Entry& entry) {
+                entry.taken = taken;
+                jccPc = entry.pc;
+            });
         if (P.jccNode && nodes[P.jccNode].live)
         {
             nodes[P.jccNode].taken = taken;
@@ -6503,12 +7338,8 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
                     const SymId w = makeVWrite(L, ts, id, &key, argValues.size() >= 3 ? argValues[2] : nullptr, std::move(ops));
                     nodes[w].label = label;
                     // the label was set after emission; fix the entry too
-                    const auto entry = outputIndex.find(nodes[w].seq);
-                    if (entry != outputIndex.end())
-                    {
-                        output[entry->second].label = label;
-                        output[entry->second].text = formatText(output[entry->second]);
-                    }
+                    if (const std::size_t at = output.find(nodes[w].seq); at != EntryLog::npos)
+                        output.edit(at, [&](Entry& entry) { entry.label = label; });
                 }
                 else
                 {
@@ -7550,8 +8381,8 @@ void Engine::after(lua_State* L)
                 // is not explored either
                 go = false;
                 if (ts.cur.event && nodes[ts.cur.event].live)
-                    if (const auto at = outputIndex.find(nodes[ts.cur.event].seq); at != outputIndex.end())
-                        output[at->second].inverted = true;
+                    if (const std::size_t at = output.find(nodes[ts.cur.event].seq); at != EntryLog::npos)
+                        output.edit(at, [](Entry& entry) { entry.inverted = true; });
             }
             else if (decision.limit != limit || decision.nestLimit != nestLimit)
             {
@@ -8326,10 +9157,11 @@ std::string Engine::historyWalk(const std::vector<SymId>& starts, std::uint64_t 
                 item.roles.push_back(o.role);
             }
         }
-        else if (const auto e = outputIndex.find(at); e != outputIndex.end())
+        else if (const std::size_t index = output.find(at); index != EntryLog::npos)
         {
             // Already C-symbolized: where a C-sym walk stops now.
-            const Entry& en = output[e->second];
+            const EntryPtr held = output.at(index);
+            const Entry& en = *held;
             item.emitted = true;
             item.kind = en.kind;
             item.label = en.label;
@@ -10392,6 +11224,16 @@ int lOptions(lua_State* L)
         if (lua_isnumber(L, -1))
             o.spillSegment = static_cast<std::uint64_t>(std::max<double>(4096, lua_tonumber(L, -1)));
         lua_pop(L, 1);
+        const auto bytes = [&](const char* name, std::uint64_t& field, double least) {
+            lua_getfield(L, 1, name);
+            if (lua_isnumber(L, -1))
+                field = static_cast<std::uint64_t>(std::max<double>(least, lua_tonumber(L, -1)));
+            lua_pop(L, 1);
+        };
+        bytes("readin", o.readIn, 4096);
+        bytes("outputmemory", o.outputMemory, 4096);
+        bytes("outputsegment", o.outputSegment, 4096);
+        bytes("outputreadin", o.outputReadIn, 4096);
         lua_getfield(L, 1, "spilldir");
         if (lua_isstring(L, -1))
             o.spillDir = lua_tostring(L, -1);
@@ -10490,6 +11332,14 @@ int lOptions(lua_State* L)
     lua_setfield(L, -2, "spill");
     lua_pushnumber(L, static_cast<double>(o.spillSegment));
     lua_setfield(L, -2, "spillsegment");
+    lua_pushnumber(L, static_cast<double>(o.readIn));
+    lua_setfield(L, -2, "readin");
+    lua_pushnumber(L, static_cast<double>(o.outputMemory));
+    lua_setfield(L, -2, "outputmemory");
+    lua_pushnumber(L, static_cast<double>(o.outputSegment));
+    lua_setfield(L, -2, "outputsegment");
+    lua_pushnumber(L, static_cast<double>(o.outputReadIn));
+    lua_setfield(L, -2, "outputreadin");
     lua_pushstring(L, o.spillDir.c_str());
     lua_setfield(L, -2, "spilldir");
     lua_pushnumber(L, static_cast<double>(o.maxOutput));
@@ -10522,12 +11372,6 @@ void pushEntryInfo(lua_State* L, const Engine& e, const Entry& entry)
     lua_setfield(L, -2, "line");
     lua_pushstring(L, address(entry.proto).c_str());
     lua_setfield(L, -2, "proto");
-    lua_pushstring(L, address(entry.closure).c_str());
-    lua_setfield(L, -2, "closure");
-    lua_pushstring(L, address(entry.thread).c_str());
-    lua_setfield(L, -2, "thread");
-    lua_pushinteger(L, entry.depth);
-    lua_setfield(L, -2, "depth");
     lua_pushnumber(L, static_cast<double>(entry.frame));
     lua_setfield(L, -2, "frame");
     // T-sym: a value the virtual program computed. A history entry is how a
@@ -10676,30 +11520,6 @@ void pushEntryInfo(lua_State* L, const Engine& e, const Entry& entry)
         lua_pushinteger(L, entry.container);
         lua_setfield(L, -2, "container");
     }
-    if (entry.jcc)
-    {
-        lua_pushnumber(L, static_cast<double>(entry.jcc));
-        lua_setfield(L, -2, "jcc");
-        lua_pushstring(L, entry.branch == 1 ? "taken" : entry.branch == 2 ? "fallthrough" : "unknown");
-        lua_setfield(L, -2, "branch");
-        if (entry.jccFirst)
-        {
-            lua_pushnumber(L, static_cast<double>(entry.jccFirst));
-            lua_setfield(L, -2, "first");
-        }
-        // The scope in Luau's own terms: the jump's instruction, the
-        // instruction control went to (the scope's first), and the level and
-        // activation the jump ran in -- lower than `depth` when the scope was
-        // inherited from a caller.
-        lua_pushinteger(L, entry.jccPc);
-        lua_setfield(L, -2, "jccpc");
-        lua_pushinteger(L, entry.scopePc);
-        lua_setfield(L, -2, "scopepc");
-        lua_pushinteger(L, entry.jccDepth);
-        lua_setfield(L, -2, "jccdepth");
-        lua_pushnumber(L, static_cast<double>(entry.jccFrame));
-        lua_setfield(L, -2, "jccframe");
-    }
     if (entry.kind == Kind::Jcc)
     {
         if (entry.taken >= 0)
@@ -10790,13 +11610,19 @@ int lSymbolized(lua_State* L)
     Engine& e = levelArgument(L, "symbolic.symbolized");
     const int format = static_cast<int>(luaL_optinteger(L, 1, 1));
     const std::size_t from = static_cast<std::size_t>(std::max<lua_Integer>(1, luaL_optinteger(L, 2, 1)));
+    // `count`: at most that many, so a large output can be read a page at a
+    // time -- every entry handed out is a Lua table of its own, and the whole
+    // of a run of millions is gigabytes of them
+    const lua_Integer most = luaL_optinteger(L, 3, -1);
     DebuggerAllocationScope scope(L);
-    const std::size_t count = from <= e.output.size() ? e.output.size() - from + 1 : 0;
+    std::size_t count = from <= e.output.size() ? e.output.size() - from + 1 : 0;
+    if (most >= 0)
+        count = std::min<std::size_t>(count, static_cast<std::size_t>(most));
     lua_createtable(L, static_cast<int>(std::min<std::size_t>(count, 1u << 24)), 0);
     int written = 0;
-    for (std::size_t i = from - 1; i < e.output.size(); ++i)
+    for (std::size_t i = from - 1; i < from - 1 + count; ++i)
     {
-        pushEntry(L, e, e.output[i], format);
+        pushEntry(L, e, *e.output[i], format);
         lua_rawseti(L, -2, ++written);
     }
     return 1;
@@ -10836,8 +11662,8 @@ struct Renderer
     {
         for (std::size_t i = 0; i < e.output.size(); ++i)
         {
-            bySeq[e.output[i].seq] = i;
-            for (const auto& operand : e.output[i].operands)
+            bySeq[e.output[i]->seq] = i;
+            for (const auto& operand : e.output[i]->operands)
                 if (operand.first)
                     ++uses[operand.first];
         }
@@ -11243,10 +12069,10 @@ private:
     std::vector<std::pair<ast::FunctionPtr, std::vector<ast::RcLocal>>> built;
     std::map<const ast::Function*, ast::LocalSet> functionInputs;
 
-    const Entry* entry(std::uint64_t seq) const
+    EntryPtr entry(std::uint64_t seq) const
     {
         const auto it = r.bySeq.find(seq);
-        return it == r.bySeq.end() ? nullptr : &e.output[it->second];
+        return it == r.bySeq.end() ? nullptr : e.output.at(it->second);
     }
 
     std::uint32_t intern(std::uint64_t hash)
@@ -11255,13 +12081,13 @@ private:
         return it->second;
     }
 
-    bool isJump(const Item& item) const { return !item.loop && e.output[item.index].kind == Kind::Jcc; }
+    bool isJump(const Item& item) const { return !item.loop && e.output[item.index]->kind == Kind::Jcc; }
 
     // An entry of the log: every one but a history entry -- how a concrete
     // operand came to be -- unless real mode made it an instruction as it ran.
     static bool isInstruction(const Entry& n) { return n.kind != Kind::History || (n.flags & kReal); }
 
-    std::uint64_t lastSeq(const Item& item) const { return item.loop ? loops[item.index].lastSeq : e.output[item.index].seq; }
+    std::uint64_t lastSeq(const Item& item) const { return item.loop ? loops[item.index].lastSeq : e.output[item.index]->seq; }
 
     std::string functionName(const Function& f) const { return "F" + std::to_string(f.number); }
 
@@ -11328,7 +12154,7 @@ private:
                     h = mixHash(h, textHash(constantShape(op.second, i < n.hist.size() && n.hist[i].role == 1)));
                     continue;
                 }
-                const Entry* t = entry(op.first);
+                const EntryPtr t = entry(op.first);
                 if (!t)
                     h = mixHash(h, 0xdead);
                 else if (isStatement(*t))
@@ -11348,7 +12174,8 @@ private:
         std::map<std::uint64_t, std::vector<std::uint64_t>> instructions;
         for (std::size_t i = 0; i < e.output.size(); ++i)
         {
-            const Entry& n = e.output[i];
+            const EntryPtr nHeld = e.output[i];
+            const Entry& n = *nHeld;
             if (!isInstruction(n))
                 continue;
             instructions[n.exploration].push_back(n.seq);
@@ -11358,14 +12185,15 @@ private:
         sequences.emplace_back(); // the run's, even when it has nothing
         for (auto& [exploration, list] : statements)
         {
-            std::sort(list.begin(), list.end(), [&](std::size_t a, std::size_t b) { return e.output[a].seq < e.output[b].seq; });
+            std::sort(list.begin(), list.end(), [&](std::size_t a, std::size_t b) { return e.output[a]->seq < e.output[b]->seq; });
             std::vector<std::uint64_t>& seqs = instructions[exploration];
             std::sort(seqs.begin(), seqs.end());
             std::vector<Item> items;
             std::size_t at = 0;
             for (const std::size_t index : list)
             {
-                const Entry& n = e.output[index];
+                const EntryPtr nHeld = e.output[index];
+                const Entry& n = *nHeld;
                 std::uint64_t weight = 0;
                 std::vector<std::size_t>& step = stepInstructions[index];
                 while (at < seqs.size() && seqs[at] <= n.seq)
@@ -11596,7 +12424,8 @@ private:
                     hang(loops[item.index].body);
                     continue;
                 }
-                const Entry& n = e.output[item.index];
+                const EntryPtr nHeld = e.output[item.index];
+                const Entry& n = *nHeld;
                 for (const auto* probes : {&jumpProbes, &callbackProbes})
                     if (const auto it = probes->find(n.seq); it != probes->end())
                         for (const Exploration* probe : it->second)
@@ -11874,7 +12703,7 @@ private:
         functionOrder.resize(functions.size());
         for (std::size_t f = 0; f < functions.size(); ++f)
             functionOrder[f] = static_cast<int>(f);
-        const auto firstSeq = [&](int f) { return e.output[occurrences[functions[f].occurrences[0]].statements.front()].seq; };
+        const auto firstSeq = [&](int f) { return e.output[occurrences[functions[f].occurrences[0]].statements.front()]->seq; };
         std::sort(functionOrder.begin(), functionOrder.end(), [&](int a, int b) { return firstSeq(a) < firstSeq(b); });
         for (std::size_t k = 0; k < functionOrder.size(); ++k)
             functions[functionOrder[k]].number = static_cast<int>(k) + 1;
@@ -11888,8 +12717,8 @@ private:
         owner.assign(e.output.size(), -2);
         std::map<std::uint64_t, std::vector<std::pair<std::uint64_t, std::size_t>>> byExploration;
         for (std::size_t i = 0; i < e.output.size(); ++i)
-            if (isInstruction(e.output[i]))
-                byExploration[e.output[i].exploration].emplace_back(e.output[i].seq, i);
+            if (isInstruction(*e.output[i]))
+                byExploration[e.output[i]->exploration].emplace_back(e.output[i]->seq, i);
         for (auto& [exploration, list] : byExploration)
             std::sort(list.begin(), list.end());
         std::vector<int> order(occurrences.size());
@@ -11921,7 +12750,8 @@ private:
         std::unordered_map<int, int> where;
         for (std::size_t i = 0; i < e.output.size(); ++i)
         {
-            const Entry& n = e.output[i];
+            const EntryPtr nHeld = e.output[i];
+            const Entry& n = *nHeld;
             if ((n.kind != Kind::VRead && n.kind != Kind::VWrite) || n.container < 0
                 || n.container >= static_cast<int>(e.containers.size()) || e.containers[n.container].shared)
                 continue;
@@ -11938,7 +12768,7 @@ private:
     {
         if (owner[index] != -2)
             return owner[index];
-        const std::uint64_t exploration = e.output[index].exploration;
+        const std::uint64_t exploration = e.output[index]->exploration;
         if (exploration == 0)
             return -1;
         if (const auto known = hostOwners.find(exploration); known != hostOwners.end())
@@ -12001,11 +12831,12 @@ private:
             const auto at = r.bySeq.find(ra.first);
             if (at == r.bySeq.end())
                 continue;
-            const Entry& ea = e.output[at->second];
+            const EntryPtr eaHeld = e.output[at->second];
+            const Entry& ea = *eaHeld;
             if (within(ownerOf(at->second), printed))
             {
                 if (!isStatement(ea) && rb.first)
-                    if (const Entry* eb = entry(rb.first))
+                    if (const EntryPtr eb = entry(rb.first))
                         pair(o, printed, ea, *eb, seen, depth + 1);
             }
             else
@@ -12025,7 +12856,7 @@ private:
                 std::unordered_set<std::uint64_t> seen;
                 const std::size_t count = std::min(o.statements.size(), mine.size());
                 for (std::size_t k = 0; k < count; ++k)
-                    pair(o, printed, e.output[mine[k]], e.output[o.statements[k]], seen, 0);
+                    pair(o, printed, *e.output[mine[k]], *e.output[o.statements[k]], seen, 0);
             }
             for (const int id : f.occurrences)
                 for (const auto& [key, value] : occurrences[id].slots)
@@ -12045,7 +12876,7 @@ private:
 
     void pin(std::uint64_t seq)
     {
-        if (const Entry* n = entry(seq); n && n->kind == Kind::Call && pinned.insert(seq).second)
+        if (const EntryPtr n = entry(seq); n && n->kind == Kind::Call && pinned.insert(seq).second)
             grew = true;
     }
 
@@ -12348,7 +13179,7 @@ private:
         };
         // obj:method(...) when the callee was looked up on the first argument
         if (!n.operands.empty() && n.operands[0].first && n.operands.size() >= 2 && n.operands[1].first)
-            if (const Entry* load = entry(n.operands[0].first);
+            if (const EntryPtr load = entry(n.operands[0].first);
                 load && load->kind == Kind::Load && load->label.size() > 1 && load->label[0] == ':' && !load->operands.empty()
                 && load->operands[0].first == n.operands[1].first)
             {
@@ -12380,7 +13211,7 @@ private:
 
     ast::RValue expression(std::uint64_t seq, std::uint16_t part, int budget)
     {
-        const Entry* found = entry(seq);
+        const EntryPtr found = entry(seq);
         if (!found || budget <= 0)
             return ast::Global("expr_" + std::to_string(seq));
         const Entry& n = *found;
@@ -12586,7 +13417,8 @@ private:
     void loopStatement(ast::Block& block, const Loop& loop)
     {
         const Sequence& body = sequences[loop.body];
-        const Entry& split = e.output[loop.control];
+        const EntryPtr splitHeld = e.output[loop.control];
+        const Entry& split = *splitHeld;
         const bool endsWithSplit = !body.items.empty() && !body.items.back().loop && body.items.back().index == loop.control;
         ast::Block inner = renderItems(loop.body, 0, endsWithSplit ? body.items.size() - 1 : body.items.size(), false);
         const ast::RValue went = held(split);
@@ -12619,7 +13451,7 @@ private:
             }
             if (const auto it = o.slots.find({key.seq, key.operand}); it != o.slots.end())
                 args.push_back(value(it->second));
-            else if (const Entry* n = entry(key.seq); n && key.operand < static_cast<int>(n->operands.size()))
+            else if (const EntryPtr n = entry(key.seq); n && key.operand < static_cast<int>(n->operands.size()))
                 args.push_back(literal(n->operands[key.operand].second));
             else
                 args.push_back(ast::Literal::nil());
@@ -12765,7 +13597,7 @@ private:
                 const int region = openRegion(block, kRegionStatement, item.index);
                 const int outer = currentRegion;
                 currentRegion = region;
-                statement(block, e.output[item.index], path && p + 1 == end);
+                statement(block, *e.output[item.index], path && p + 1 == end);
                 currentRegion = outer;
                 closeRegion(block, region);
             }
@@ -13072,11 +13904,12 @@ private:
     // was handed.
     void asmStatement(std::string& out, std::size_t index, int depth)
     {
-        const Entry& n = e.output[index];
+        const EntryPtr nHeld = e.output[index];
+        const Entry& n = *nHeld;
         asmSource(out, depth, kRegionStatement, index, n.seq);
         if (const auto step = stepInstructions.find(index); step != stepInstructions.end())
             for (const std::size_t at : step->second)
-                asmInstruction(out, depth, e.output[at]);
+                asmInstruction(out, depth, *e.output[at]);
         else
             asmInstruction(out, depth, n);
         if (n.kind == Kind::Jcc)
@@ -13122,7 +13955,7 @@ private:
         std::uint64_t weight = 0;
         for (const Item& item : sequences[loop.body].items)
             weight += item.weight;
-        const std::string control = "#" + std::to_string(e.output[loop.control].seq);
+        const std::string control = "#" + std::to_string(e.output[loop.control]->seq);
         asmLine(out, depth, "LOOP    ; " + asmSpan(kRegionLoop, index));
         asmLine(out, depth, "; " + std::to_string(loop.iterations) + " iterations of the same " + std::to_string(weight)
                                 + " instructions, split by the jcc " + control + "; one iteration:");
@@ -13190,21 +14023,25 @@ std::string Decompiler::assembly()
 
 std::string Decompiler::run()
 {
-    for (const Entry& n : e.output)
+    for (std::size_t index = 0; index < e.output.size(); ++index)
+    {
+        const EntryPtr held = e.output.at(index);
+        const Entry& n = *held;
         for (std::size_t i = 0; i < n.operands.size() && i < n.parts.size(); ++i)
             if (n.operands[i].first && n.parts[i])
             {
                 std::uint16_t& last = lastPart[n.operands[i].first];
                 last = std::max(last, n.parts[i]);
             }
+    }
     // V<n>: a virtual function (what a vpc rule names), by first appearance
     {
         std::vector<std::size_t> bySeq(e.output.size());
         for (std::size_t i = 0; i < bySeq.size(); ++i)
             bySeq[i] = i;
-        std::sort(bySeq.begin(), bySeq.end(), [&](std::size_t a, std::size_t b) { return e.output[a].seq < e.output[b].seq; });
+        std::sort(bySeq.begin(), bySeq.end(), [&](std::size_t a, std::size_t b) { return e.output[a]->seq < e.output[b]->seq; });
         for (const std::size_t index : bySeq)
-            if (const void* vfunc = e.output[index].vfunc)
+            if (const void* vfunc = e.output[index]->vfunc)
                 r.functionNames.try_emplace(address(vfunc), static_cast<int>(r.functionNames.size()) + 1);
     }
     for (const Exploration& probe : e.explorations)
@@ -13303,7 +14140,6 @@ int lClear(lua_State* L)
 {
     Engine& e = levelArgument(L, "symbolic.clear");
     e.output.clear();
-    e.outputIndex.clear();
     e.dropped = 0;
     e.explorations.clear();
     e.delivered = 0;
@@ -13314,6 +14150,10 @@ int lClear(lua_State* L)
 int lStats(lua_State* L)
 {
     Engine& e = levelArgument(L, "symbolic.stats");
+    // stats(LX, true): what each store holds too; stats(LX, "heap"): and a walk
+    // of the heaps
+    const bool breakdown = lua_toboolean(L, 1) != 0;
+    const bool walkHeaps = lua_type(L, 1) == LUA_TSTRING && std::string_view(lua_tostring(L, 1)) == "heap";
     DebuggerAllocationScope scope(L);
     lua_createtable(L, 0, 32);
     lua_pushinteger(L, e.vmLevel);
@@ -13369,9 +14209,9 @@ int lStats(lua_State* L)
     lua_setfield(L, -2, "spilledbytes");
     lua_pushnumber(L, static_cast<double>(e.store.segments.size()));
     lua_setfield(L, -2, "segments");
-    lua_pushnumber(L, static_cast<double>(e.store.loads));
+    lua_pushnumber(L, static_cast<double>(e.store.readIn.loads()));
     lua_setfield(L, -2, "segmentloads");
-    lua_pushnumber(L, static_cast<double>(e.store.loadedBytes));
+    lua_pushnumber(L, static_cast<double>(e.store.readIn.bytes()));
     lua_setfield(L, -2, "loadedbytes");
     lua_pushnumber(L, static_cast<double>(e.slotWrites.size()));
     lua_setfield(L, -2, "slots");
@@ -13379,6 +14219,68 @@ int lStats(lua_State* L)
     lua_setfield(L, -2, "buffers");
     lua_pushnumber(L, static_cast<double>(e.bufferRuns));
     lua_setfield(L, -2, "bufferruns");
+    // the C-symbolic output's segments: how many, how many on disk and their
+    // bytes, segments read back, and the bytes in memory and read in
+    lua_pushnumber(L, static_cast<double>(e.output.segments()));
+    lua_setfield(L, -2, "outputsegments");
+    lua_pushnumber(L, static_cast<double>(e.output.storedSegments()));
+    lua_setfield(L, -2, "outputstored");
+    lua_pushnumber(L, static_cast<double>(e.output.storedBytes()));
+    lua_setfield(L, -2, "outputstoredbytes");
+    lua_pushnumber(L, static_cast<double>(e.output.loads()));
+    lua_setfield(L, -2, "outputloads");
+    lua_pushnumber(L, static_cast<double>(e.output.inMemory()));
+    lua_setfield(L, -2, "outputbytes");
+    lua_pushnumber(L, static_cast<double>(e.output.readInMemory()));
+    lua_setfield(L, -2, "outputreadinbytes");
+    lua_pushnumber(L, static_cast<double>(custom_luau::processMemoryLimitHits()));
+    lua_setfield(L, -2, "limithits");
+    if (breakdown)
+    {
+        // stats(LX, true): what each store holds, in bytes (an estimate,
+        // heap blocks included), and the process's committed private bytes
+        lua_createtable(L, 0, 16);
+        std::uint64_t sum = 0;
+        for (const auto& [name, bytes] : e.memoryBreakdown())
+        {
+            lua_pushnumber(L, static_cast<double>(bytes));
+            lua_setfield(L, -2, name);
+            sum += bytes;
+        }
+        lua_pushnumber(L, static_cast<double>(sum));
+        lua_setfield(L, -2, "total");
+        lua_pushnumber(L, static_cast<double>(custom_luau::processPrivateBytes()));
+        lua_setfield(L, -2, "process");
+        // the guest's buffers: in memory, in the file, and how often the file's
+        // pages in memory were let go
+        const custom_luau::BufferUse buffers = custom_luau::bufferUse();
+        lua_pushnumber(L, static_cast<double>(buffers.inMemory));
+        lua_setfield(L, -2, "buffersmemory");
+        lua_pushnumber(L, static_cast<double>(buffers.onDisk));
+        lua_setfield(L, -2, "buffersdisk");
+        lua_pushnumber(L, static_cast<double>(buffers.views));
+        lua_setfield(L, -2, "bufferviews");
+        lua_pushnumber(L, static_cast<double>(buffers.stored));
+        lua_setfield(L, -2, "bufferstored");
+        lua_pushnumber(L, static_cast<double>(buffers.trims));
+        lua_setfield(L, -2, "buffertrims");
+        if (walkHeaps)
+        {
+            // stats(LX, "heap"): also walk the heaps (slow)
+            const custom_luau::HeapUse heap = custom_luau::processHeapUse();
+            lua_pushnumber(L, static_cast<double>(heap.busy));
+            lua_setfield(L, -2, "heapbusy");
+            lua_pushnumber(L, static_cast<double>(heap.free));
+            lua_setfield(L, -2, "heapfree");
+            lua_pushnumber(L, static_cast<double>(heap.blocks));
+            lua_setfield(L, -2, "heapblocks");
+            lua_pushnumber(L, static_cast<double>(heap.committed));
+            lua_setfield(L, -2, "heapcommitted");
+            lua_pushstring(L, heap.sizes.c_str());
+            lua_setfield(L, -2, "heapsizes");
+        }
+        lua_setfield(L, -2, "memory");
+    }
     return 1;
 }
 
@@ -13722,7 +14624,8 @@ int lCsymlist(lua_State* L)
     const int result = lua_gettop(L);
     for (std::size_t i = from; i < to; ++i)
     {
-        const Entry& entry = e.output[i];
+        const EntryPtr entryHeld = e.output[i];
+        const Entry& entry = *entryHeld;
         lua_createtable(L, 4, 4);
         lua_pushstring(L, address(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(entry.address))).c_str());
         lua_pushvalue(L, -1);
@@ -14044,8 +14947,8 @@ int lRhPoison(lua_State* L)
             e.slotPoisons[{id, e.slotKeyText(&where.key)}].push_back(poison);
             HeapKey k;
             if (makeKey(where.object.value.gc, &where.key, k))
-                if (const auto it = e.slotWrites.find(k); it != e.slotWrites.end() && it->second.node && inRange(it->second.version)
-                                                           && e.nodes[it->second.node].live)
+                if (const auto it = e.slotWrites.find(k); it != e.slotWrites.end() && it->second.object == id && it->second.node
+                                                           && inRange(it->second.version) && e.nodes[it->second.node].live)
                     Engine::setPoison(e.nodes[it->second.node], poison.mode);
             break;
         }
@@ -14097,7 +15000,7 @@ void pushDelivery(lua_State* L, const Engine& e, std::size_t from, std::size_t t
     lua_createtable(L, count, 0);
     for (std::size_t i = from; i < to; ++i)
     {
-        lua_pushlstring(L, e.output[i].text.data(), e.output[i].text.size());
+        lua_pushlstring(L, e.output[i]->text.data(), e.output[i]->text.size());
         lua_rawseti(L, -2, static_cast<int>(i - from) + 1);
     }
     lua_setfield(L, -2, "strings");
@@ -14110,7 +15013,8 @@ void pushDelivery(lua_State* L, const Engine& e, std::size_t from, std::size_t t
     lua_createtable(L, count, 0);
     for (std::size_t i = from; i < to; ++i)
     {
-        const Entry& entry = e.output[i];
+        const EntryPtr entryHeld = e.output[i];
+        const Entry& entry = *entryHeld;
         const bool twoWords = Luau::getOpLength(static_cast<LuauOpcode>(entry.opcode)) == 2;
         const std::size_t start = code.size();
         lua_createtable(L, twoWords ? 8 : 4, 0);
@@ -14140,13 +15044,13 @@ void pushDelivery(lua_State* L, const Engine& e, std::size_t from, std::size_t t
     const int entriesTable = lua_gettop(L);
     for (std::size_t i = from; i < to; ++i)
     {
-        pushEntryInfo(L, e, e.output[i]);
+        pushEntryInfo(L, e, *e.output[i]);
         // a vread's or vwrite's value itself, when this instruction made it
         // (a vwrite's has not been stored yet: the store runs after this)
         if (e.liveHeld && e.liveValues)
         {
             TValue key;
-            setnvalue(&key, static_cast<double>(e.output[i].seq));
+            setnvalue(&key, static_cast<double>(e.output[i]->seq));
             const TValue* value = luaH_get(e.liveValues, &key);
             if (!ttisnil(value))
             {
@@ -14160,7 +15064,7 @@ void pushDelivery(lua_State* L, const Engine& e, std::size_t from, std::size_t t
         lua_setfield(L, -2, "codeoffset");
         lua_pushinteger(L, static_cast<int>(spans[i - from].second));
         lua_setfield(L, -2, "codesize");
-        lua_pushstring(L, e.output[i].text.c_str());
+        lua_pushstring(L, e.output[i]->text.c_str());
         lua_setfield(L, -2, "text");
         lua_rawseti(L, -2, static_cast<int>(i - from) + 1);
     }
@@ -14184,7 +15088,7 @@ void pushDelivery(lua_State* L, const Engine& e, std::size_t from, std::size_t t
         int stepNumber = 0;
         for (const Engine::PathStep& step : walk.steps)
         {
-            const bool inOutput = step.output < e.output.size() && e.output[step.output].seq == step.seq;
+            const bool inOutput = step.output < e.output.size() && e.output[step.output]->seq == step.seq;
             if (inOutput && step.output >= from && step.output < to)
             {
                 lua_rawgeti(L, entriesTable, static_cast<int>(step.output - from) + 1);
@@ -14196,7 +15100,8 @@ void pushDelivery(lua_State* L, const Engine& e, std::size_t from, std::size_t t
             }
             else
             {
-                const Entry& entry = inOutput ? e.output[step.output] : step.entry;
+                const EntryPtr held = inOutput ? e.output.at(step.output) : EntryPtr();
+                const Entry& entry = held ? *held : step.entry;
                 pushEntryInfo(L, e, entry);
                 lua_pushstring(L, entry.text.c_str());
                 lua_setfield(L, -2, "text");
