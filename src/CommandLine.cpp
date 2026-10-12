@@ -640,6 +640,17 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
             }
             result.options.decompileKey = static_cast<std::uint8_t>(key);
         }
+        else if (argument == "--buffer-memory" || argument == "--buffer-readin")
+        {
+            std::string value;
+            std::uint64_t megabytes = 0;
+            if (!consumeValue(argc, argv, i, argument, value, result.error) || !parseUnsigned(argument, value, megabytes, result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+            (argument == "--buffer-memory" ? result.options.bufferMemoryMb : result.options.bufferReadInMb) = megabytes;
+        }
         else if (argument == "--decompile-bytecode-out")
         {
             std::string value;
@@ -1161,6 +1172,8 @@ void printUsage(const char* executableName)
            "                               treats zero as \"not a real place\" and stops with an empty message.\n"
 
         << "  --debugger [file]            Single-step from the first instruction; [file] is the stop callback script.\n"
+        << "  --buffer-memory <MB>         Guest buffers kept in memory (default 1536); past it they go to a file.\n"
+        << "  --buffer-readin <MB>         How much of the buffers in the file stays read in (default 100).\n"
         << "  --sandbox                    Enable the Luau sandbox.\n"
         << "  --no-sandbox                 Disable sandbox setup; also lets debugger file writes leave ./workspace.\n"
         << "  --version                    Print application and Luau source versions.\n"

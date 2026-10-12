@@ -5,7 +5,8 @@ symbolic.vcontext(1, { ["local"] = "R", proto = { name = "run" }, name = "R" })
 symbolic.accelerate(1, true)
 
 xdebug.connect("watch", function(context)
-	-- every T-symbol of level 1 goes; the context stays declared
+	-- this thread's T-symbols at level 1 go; the context stays declared, and
+	-- the coroutine keeps its own
 	if reset then
 		print("[reset]", symbolic.tsym_reset(1) > 0)
 	end
@@ -13,8 +14,12 @@ xdebug.connect("watch", function(context)
 end, "RESET_HERE", "write")
 
 xdebug.fend(function()
-	local listing = symbolic.decompile(1)[1]
+	local sources = symbolic.decompile(1)
 	print("[sym] listing begin")
-	print(listing)
+	print(sources[1])
 	print("[sym] listing end")
+	-- the coroutine's program
+	print("[sym] other begin")
+	print(sources[2])
+	print("[sym] other end")
 end)

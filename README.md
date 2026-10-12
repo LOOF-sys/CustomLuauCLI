@@ -196,16 +196,23 @@ the container and slot a vwrite wrote, and the exact history pathway its walk
 took -- before that history is let go. Each level is its own engine,
 with its own T-sym, events and output, so `symbolic.decompile(2)` is the inner
 program alone. `symbolic.tsym_remove(LX, ...)` takes junk out of a level's
-T-sym, `symbolic.tsym_reset(LX)` clears all of it (for the next nested VM on a
-clean slate), and `symbolic.rh_poison(...)` voids what a walk surfaces past a
-poisoned history index. `xdebug.fire_event(instance, ...)` fires an event the
-program connected, as the engine would, and
-`xdebug.set_readonly_property(instance, member, value)` sets any member.
+T-sym, `symbolic.tsym_reset(LX)` clears the calling thread's (for the next
+nested VM on a clean slate), and `symbolic.rh_poison(...)` voids what a walk
+surfaces past a poisoned history index. `xdebug.fire_event(instance, ...)` fires
+an event the program connected, as the engine would,
+`xdebug.set_readonly_property(instance, member, value)` sets any member, and
+`xdebug.interrupt(thread | nil, cb)` stops one thread or all of them, wherever
+each stands, once the calling callback returns.
 
-A C-symbolic entry is kept as its instruction's bytes and its symbol
+A C-symbolic entry is stored as its instruction's bytes and its symbol
 information -- where it ran, which entries fed it, the virtual register and
-value it moved; its disassembly is made from those bytes when it is asked for.
-History and the output are kept whole, in memory, with no limit and no disk.
+value it moved; its disassembly is made from those bytes when it is read.
+Memory is bounded: register history keeps 1.5 GB in memory, free slots
+included, and reads stored history back through a 100 MB region, the
+C-symbolic output the same (50 MB segments, the oldest to disk past 1.5 GB,
+then its index), and the guest's buffers past
+`--buffer-memory` (1.5 GB) are views of a file with `--buffer-readin` (100 MB)
+of them read in.
 The debugger's own Lua garbage is collected apart from the guest's before the
 guest is re-entered, so a callback per event costs no memory and never moves
 the guest's collector. See

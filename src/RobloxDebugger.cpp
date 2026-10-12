@@ -13,6 +13,7 @@
 #include "ldebug.h"
 #include "lfunc.h"
 #include "lgc.h"
+#include "lmem.h"
 #include "lstate.h"
 #include "lapi.h"
 #include "ldo.h"
@@ -101,6 +102,7 @@ enum class Kind
     Error,          // connect("monitor", cb, "error")
     Timer,          // connect("timer", cb, "clock"|"count", amount)
     Symbolic,       // a symbolic-engine level's callback: symbolic.vregs/vcontext(LX, cb, ...)
+    Interrupt,      // xdebug.interrupt(thread | nil, cb): one stop per thread
 };
 
 // connect("monitor", cb, "globals", mode, ...): which global accesses fire.
@@ -145,6 +147,7 @@ enum class Access
     case Kind::Error: return "error";
     case Kind::Timer: return "timer";
     case Kind::Symbolic: return "symbolic";
+    case Kind::Interrupt: return "interrupt";
     }
     return "unknown";
 }
@@ -244,6 +247,11 @@ struct Session
     int firingCallbackRef = LUA_NOREF;
     bool exitRequested = false;
     std::string exitMessage;
+    // xdebug.interrupt on a thread that is not running: its callback runs on
+    // the thread's own stack while it is suspended, where an exit() cannot
+    // raise. It is raised when the thread next runs an instruction instead.
+    bool deferExit = false;
+    bool pendingExit = false;
 
     // Line watches fire once per line, not once per instruction on it.
     int lastLine = -1;
@@ -835,6 +843,7 @@ struct Debugger::Impl
             case Kind::Error:
             case Kind::Timer: // process-wide, kept in Impl::timers
             case Kind::Symbolic: // never a watch: the engine fires it
+            case Kind::Interrupt: // never a watch: xdebug.interrupt fires it
                 break;
             }
         }
@@ -903,6 +912,21 @@ struct Debugger::Impl
     // once the stop that asked has handed the thread back to the guest.
     std::vector<int> pendingFires;
     void flushFiredEvents(lua_State* state);
+
+    // xdebug.interrupt(thread | nil, cb): delivered at the same point.
+    struct InterruptRequest
+    {
+        int id = 0;
+        int threadRef = LUA_NOREF; // the thread; LUA_NOREF: every thread
+        int callbackRef = LUA_NOREF;
+    };
+    std::vector<InterruptRequest> pendingInterrupts;
+    int nextInterruptId = 1;
+    void deliverInterrupts(lua_State* state);
+    void interruptThread(lua_State* state, lua_State* thread, const InterruptRequest& request);
+    // What is queued for the end of the step.
+    [[nodiscard]] bool deferredWork() const { return !pendingFires.empty() || !pendingInterrupts.empty(); }
+    void flushDeferred(lua_State* state);
 };
 
 // ---------------------------------------------------------- context plumbing
@@ -2097,7 +2121,12 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     --session.fireDepth;
     --gDebuggerCallbackDepth;
 
-    if (session.exitRequested)
+    if (session.exitRequested && session.deferExit)
+    {
+        session.exitRequested = false;
+        session.pendingExit = true;
+    }
+    else if (session.exitRequested)
     {
         session.exitRequested = false;
         const std::string message = session.exitMessage;
@@ -3231,14 +3260,27 @@ void Debugger::Impl::onDebugStep(lua_State* state, lua_Debug* ar)
         int exceptions = std::uncaught_exceptions();
         ~FireQueued()
         {
-            if (std::uncaught_exceptions() == exceptions && !impl->pendingFires.empty())
-                impl->flushFiredEvents(state);
+            if (std::uncaught_exceptions() == exceptions && impl->deferredWork())
+                impl->flushDeferred(state);
         }
     } fireQueued{impl, state};
     DebuggerAllocationScope allocation(state);
 
     if (impl->hardExit && !impl->elevated)
         luaL_error(state, "%s", impl->hardExitReason.c_str());
+
+    // An exit() an interrupt asked for while this thread was suspended: it
+    // unwinds now, the first thing the thread does.
+    if (Session* exiting = impl->existingSession(state); exiting && exiting->pendingExit && !exiting->inCallback)
+    {
+        exiting->pendingExit = false;
+        const std::string message = exiting->exitMessage;
+        std::fwrite(message.data(), 1, message.size(), stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+        lua_pushlstring(state, message.data(), message.size());
+        lua_error(state);
+    }
 
     // The symbolic engine decodes the instruction before any registration
     // fires, so a handler sees this instruction's symbols and can call
@@ -3274,6 +3316,171 @@ void Debugger::Impl::onDebugStep(lua_State* state, lua_Debug* ar)
     // Timers last: after every symbolic and registration event for this
     // instruction has been delivered and has completed.
     impl->checkTimers(state, *session);
+}
+
+// What a stop queued for the end of its step: interrupts first, then events;
+// an interrupt's callback may queue more of either.
+void Debugger::Impl::flushDeferred(lua_State* state)
+{
+    for (int round = 0; round < 16 && deferredWork(); ++round)
+    {
+        if (hardExit || symbolic::speculating() || debuggerInCallback())
+            return;
+        if (!pendingInterrupts.empty())
+            deliverInterrupts(state);
+        if (!pendingFires.empty())
+            flushFiredEvents(state);
+    }
+}
+
+namespace
+{
+// Every guest thread with a Lua frame to stop in that has not finished, the
+// running one first. Threads the debugger made (a probe's, its own) are not
+// the guest's.
+struct ThreadWalk
+{
+    global_State* g = nullptr;
+    bool sweeping = false;
+    std::vector<lua_State*> threads;
+};
+
+bool collectThread(void* context, lua_Page* page, GCObject* o)
+{
+    (void)page;
+    ThreadWalk& walk = *static_cast<ThreadWalk*>(context);
+    if (o->gch.tt != LUA_TTHREAD || (walk.sweeping && isdead(walk.g, o)) || o->gch.memcat == kDebuggerMemoryCategory)
+        return false;
+    walk.threads.push_back(gco2th(o));
+    return false;
+}
+
+std::vector<lua_State*> interruptibleThreads(lua_State* state)
+{
+    ThreadWalk walk;
+    walk.g = state->global;
+    walk.sweeping = walk.g->gcstate == GCSsweep;
+    luaM_visitgco(state, &walk, &collectThread);
+    std::vector<lua_State*> result{state};
+    for (lua_State* thread : walk.threads)
+    {
+        if (thread == state || thread->ci == thread->base_ci)
+            continue;
+        const int status = lua_costatus(state, thread);
+        if (status == LUA_COFIN || status == LUA_COERR)
+            continue;
+        result.push_back(thread);
+    }
+    return result;
+}
+} // namespace
+
+// *** xdebug.interrupt: EVERY THREAD (OR ONE) STOPS, IN TURN. *** (owner,
+// 2026-10-12) Delivered once the callback that asked has returned, at the end
+// of the step: the running thread stops where it stands, as any stop; a
+// thread that is not running -- suspended in a yield, parked in the
+// scheduler, or waiting in the resume of the thread that runs -- stops where
+// it waits, with its callback run on its own stack, made the running thread
+// for the duration. Each callback(context) is a stop of its thread: frames,
+// locals, registers, writable as always. Then every thread goes on as it
+// would have: the running one with its next operation, the others when they
+// are resumed.
+void Debugger::Impl::deliverInterrupts(lua_State* state)
+{
+    std::vector<InterruptRequest> requests = std::move(pendingInterrupts);
+    pendingInterrupts.clear();
+    for (const InterruptRequest& request : requests)
+    {
+        std::vector<lua_State*> targets;
+        if (request.threadRef == LUA_NOREF)
+        {
+            targets = interruptibleThreads(state);
+        }
+        else
+        {
+            debuggerGetRef(state, request.threadRef);
+            lua_State* thread = lua_tothread(state, -1);
+            lua_pop(state, 1);
+            if (thread)
+                targets.push_back(thread);
+        }
+        // The threads stay referenced on the stack while they are interrupted.
+        {
+            DebuggerAllocationScope allocation(state);
+            lua_checkstack(state, static_cast<int>(targets.size()) + 1);
+            for (lua_State* thread : targets)
+            {
+                setthvalue(state, state->top, thread);
+                state->top++;
+            }
+        }
+        const int anchored = lua_gettop(state) - static_cast<int>(targets.size());
+        for (lua_State* thread : targets)
+            interruptThread(state, thread, request);
+        lua_settop(state, anchored);
+        if (request.threadRef != LUA_NOREF)
+            debuggerUnref(state, request.threadRef);
+        // the callback stays referenced: context.step() may re-invoke it
+    }
+}
+
+void Debugger::Impl::interruptThread(lua_State* state, lua_State* thread, const InterruptRequest& request)
+{
+    if (thread != state)
+    {
+        if (thread->ci == thread->base_ci)
+            return; // never started, or nothing left to stop in
+        const int status = lua_costatus(state, thread);
+        if (status == LUA_COFIN || status == LUA_COERR)
+            return;
+    }
+    Session& session = sessionFor(thread);
+    if (session.inCallback || session.fireDepth >= 4)
+        return; // already stopped, in the debugger's hands
+    const char* status = thread == state ? "running"
+                         : thread->status == LUA_YIELD ? "suspended"
+                                                       : "normal";
+    Watch watch;
+    watch.id = request.id;
+    watch.kind = Kind::Interrupt;
+    watch.callbackRef = request.callbackRef;
+    watch.name = "interrupt";
+    const auto decorate = [&](lua_State* on, int context) {
+        lua_createtable(on, 0, 3);
+        lua_pushinteger(on, request.id);
+        lua_setfield(on, -2, "id");
+        lua_pushstring(on, status);
+        lua_setfield(on, -2, "status");
+        lua_pushboolean(on, request.threadRef == LUA_NOREF);
+        lua_setfield(on, -2, "all");
+        lua_setfield(on, context, "interrupt");
+    };
+    if (thread == state)
+    {
+        fire(state, session, watch, "interrupt", decorate);
+        return;
+    }
+    // A thread that is not running is made the running one for the callback:
+    // active (the collector's barriers assume it), not yielded, and given back
+    // exactly as it was, its stack too.
+    GuestStackGuard stackGuard(thread);
+    const std::uint8_t savedStatus = thread->status;
+    const bool savedActive = thread->isactive;
+    thread->status = LUA_OK;
+    thread->isactive = true;
+    luaC_threadbarrier(thread);
+    session.deferExit = true;
+    try
+    {
+        fire(thread, session, watch, "interrupt", decorate);
+    }
+    catch (const std::exception& error)
+    {
+        std::fprintf(stderr, "xdebug.interrupt: %s\n", error.what());
+    }
+    session.deferExit = false;
+    thread->status = savedStatus;
+    thread->isactive = savedActive;
 }
 
 // *** xdebug.fire_event: THE EVENT FIRES WHEN THE DEBUGGER LETS GO. *** Fired
@@ -4736,6 +4943,29 @@ int lSetReadonlyProperty(lua_State* state)
 {
     return Environment::setReadonlyProperty(state);
 }
+
+// xdebug.interrupt(thread | nil, callback) -> id: once the callback that asked
+// has returned, stop that thread -- or, with nil, every thread, the one that
+// asked included -- and call callback(context) as a stop of it
+// (Debugger::Impl::deliverInterrupts).
+int lInterrupt(lua_State* state)
+{
+    Debugger::Impl* impl = activeImpl();
+    if (!impl)
+        luaL_error(state, "xdebug.interrupt: the debugger is not running");
+    if (!lua_isnoneornil(state, 1) && !lua_isthread(state, 1))
+        luaL_error(state, "xdebug.interrupt: expected a thread or nil, got %s", luaL_typename(state, 1));
+    if (!lua_isfunction(state, 2))
+        luaL_error(state, "xdebug.interrupt: expected a callback function, got %s", luaL_typename(state, 2));
+    Debugger::Impl::InterruptRequest request;
+    request.id = impl->nextInterruptId++;
+    if (lua_isthread(state, 1))
+        request.threadRef = debuggerRef(state, 1);
+    request.callbackRef = debuggerRef(state, 2);
+    impl->pendingInterrupts.push_back(request);
+    lua_pushinteger(state, request.id);
+    return 1;
+}
 } // namespace
 
 void Debugger::install()
@@ -4764,6 +4994,7 @@ void Debugger::install()
     set("setrequestform", &lSetRequestForm);
     set("fire_event", &lFireEvent);
     set("set_readonly_property", &lSetReadonlyProperty);
+    set("interrupt", &lInterrupt);
 
     // Into the REGISTRY, never a global. See kDebuggerApiRegistryKey: a guest
     // that can reach `xdebug` can inspect and disarm the thing watching it, and

@@ -3,6 +3,7 @@
 #include "Decompiler.hpp"
 #include "HttpClient.hpp"
 #include "LuauRuntime.hpp"
+#include "BufferStore.hpp"
 #include "RobloxDebugger.hpp"
 #include "lua.h"
 
@@ -274,6 +275,8 @@ int main(int argc, char** argv)
         printVersion();
         return 0;
     }
+
+    custom_luau::setBufferBudget(options.bufferMemoryMb << 20, options.bufferReadInMb << 20);
 
     if (options.decompilePath)
         return runDecompile(options);

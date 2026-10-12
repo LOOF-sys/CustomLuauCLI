@@ -813,11 +813,12 @@ instruction dispatch and almost no real work:
 |---|---|---|
 | No `--debugger` | 0.09s | 1.0x |
 | `--debugger`, nothing registered | 0.80s | 9x |
-| `--debugger`, `symbolic.accelerate(LX, true)`, history cut at a horizon | 11.2s | 124x |
+| `--debugger`, `symbolic.accelerate(LX, true)`, history cut at the horizon (`spill = false`) | 11.2s | 124x |
+| `--debugger`, `symbolic.accelerate(LX, true)` (history past half its memory budget goes to disk; measured with the 1 GB budget) | 18.8s | 209x |
 
 The symbolic engine records the history of every instruction from the moment it
-is enabled. This loop's accumulator is live for the whole run, so with no
-horizon its entire history is kept, in memory.
+is enabled. This loop's accumulator is live for the whole run, so its entire
+history is kept, and most of it is written to disk (1.5 million records here).
 
 Most of the floor is Luau's own hook machinery rather than anything this engine
 does: for every instruction the VM computes the current line and checks the
@@ -867,6 +868,7 @@ why that is not a mode you can turn off.
 | `useragent([mode])` / `setrequestform([form])` | The shape of `--online` requests. |
 | `fire_event(target, ...)` | Fire an event the way the engine does — an Instance's own (`BindableEvent`, `RemoteEvent`, `BindableFunction`, `RemoteFunction`, `.Changed` for anything else) or any signal — once the stop returns. |
 | `set_readonly_property(instance, member, value)` | `instance[member]` reads `value` from now on, read-only, computed or not a member at all. |
+| `interrupt(thread \| nil, callback)` | Once the calling callback returns, stop that thread — or every thread, the caller's included — and call `callback(context)` as a stop of each. |
 
 And beside it, `symbolic` — the symbolic-execution engine; see
 [Symbolic execution](#symbolic-execution-the-symbolic-table).
@@ -875,18 +877,19 @@ And beside it, `symbolic` — the symbolic-execution engine; see
 
 The table above is the index; this is the reference. For each routine: what it
 is **for**, what it does **inside**, and its part in keeping the debugger
-**undetectable** to the program it watches. Twenty `xdebug` functions, all of
-them reachable **only from the debugger's own environment**:
+**undetectable** to the program it watches. Twenty-one `xdebug` functions, all
+of them reachable **only from the debugger's own environment**:
 
 ```
 connect  disconnect  end  fend  fexit  fire_event  getaddress  getfenv
-hookfunc  isdbghooked  ishooked  islocked  lock  onend  restorefunc
-secure_call  set_readonly_property  setrequestform  unlock  useragent
+hookfunc  interrupt  isdbghooked  ishooked  islocked  lock  onend
+restorefunc  secure_call  set_readonly_property  setrequestform  unlock
+useragent
 ```
 
-Eleven are the debugger's own (`connect`, `disconnect`, `end`, `onend`, `fend`,
+Twelve are the debugger's own (`connect`, `disconnect`, `end`, `onend`, `fend`,
 `fexit`, `getfenv`, `useragent`, `setrequestform`, `fire_event`,
-`set_readonly_property`, created by `Debugger::install`); nine are added by the
+`set_readonly_property`, `interrupt`, created by `Debugger::install`); nine are added by the
 executor environment onto the same table (`hookfunc`, `restorefunc`,
 `ishooked`, `isdbghooked`, `lock`, `unlock`, `islocked`, `secure_call`,
 `getaddress`). Beside `xdebug` the environment has `symbolic`, the
@@ -1256,6 +1259,55 @@ ends it: from then on it reads what the script wrote, and the assignment fires
 
 **Undetectability.** Nothing of it is in the guest's registry or its memory
 category: the value is held in the debugger's private reference table.
+
+#### `xdebug.interrupt(thread | nil, callback)` → id
+
+**Purpose.** Stop a thread, or every thread, now, wherever it stands
+(owner, 2026-10-12): `callback(context)` is called once for each, as a stop of
+that thread. `thread` is a thread; `nil` is every thread of the guest — the
+one whose callback asked included. Returns the interrupt's id; raises
+`xdebug.interrupt: expected a thread or nil, got <type>` /
+`expected a callback function, got <type>`.
+
+**When.** After the callback that called it has returned — at the end of that
+instruction's step, the same point [`fire_event`](#xdebugfire_eventtarget---the-member-it-fires)
+fires, before the instruction runs. Then every thread goes on as it would have:
+the running one with its next operation, the others when they are next
+resumed. A request made after the run is over (from `fend`) is never
+delivered.
+
+**What each stop is.** The standard [context](#the-context) of the thread —
+its frames, its locals, upvalues and registers (writable, as at any stop),
+`fn`, `line`, `env`, `traceback` — with `context.event` and `context.kind`
+`"interrupt"` and `context.interrupt`: `id`, `all` (whether it was every
+thread) and `status`:
+
+| `status` | the thread | where it stops |
+|---|---|---|
+| `"running"` | the one running when the interrupt is delivered — first | on its instruction |
+| `"suspended"` | a coroutine suspended in a yield, a task parked in the scheduler (`task.wait`, a signal's `Wait`) | the Lua frame that yielded: the line of the `yield`/`wait` |
+| `"normal"` | one waiting in the `coroutine.resume` of a thread that runs | the Lua frame that called `resume` |
+
+`context.resume()` and `context.step()` work as anywhere (`step` stops the
+thread at its next line, when it runs); `context.exit(s)` on a thread that is
+not running unwinds it **when it next runs an instruction** — its resumer gets
+the error, as from a raise there; `context.fexit` ends the run. Threads that
+have finished, that have no frame yet (a coroutine never resumed), that are
+already in a stop, or that the debugger made itself (a callback probe's) are
+not interrupted.
+
+**Internals.** `nil` walks the heap's threads (`luaM_visitgco`, the dead ones
+of a sweep skipped). A thread that is not running has its callback run on its
+own stack, made the running thread for the duration — active and not yielded,
+as the collector's barriers expect — and given back exactly as it was, its
+stack size too. Its debugger session is made if it had none.
+
+**Undetectability.** A stop like any other: the callback, the context and what
+it builds are the debugger's; the thread's stack comes back to the size it had.
+
+`tests/debugger_interrupt_runtime.cmake` interrupts a running thread, two
+suspended coroutines and a parked task, rewrites a local of one coroutine and
+makes the other exit.
 
 #### The context's methods
 
@@ -1668,9 +1720,9 @@ argument bound to it.
 So the walk goes back until there is nothing further: a constant (`load(3)`), a
 global (`load(global print)`, or `load(env#1["x"][2])` for one that tracked code
 assigned), a new table or closure, a call with no inputs, or a value written by
-C or by another coroutine. History is
-[kept whole, in memory](#history-memory-reference-counts). `symbolic.history`
-prints it in this form:
+C or by another coroutine. History too old for memory is
+[stored to disk](#history-memory-reference-counts-and-the-disk) and read back
+when a walk reaches it. `symbolic.history` prints it in this form:
 
 ```
 R2: add(R1[1], 1)[0]!
@@ -1689,7 +1741,7 @@ behind it is let go. Only what a walk actually went through is eliminated.
 `a = 0; b = a; a = 123; V[4] = a` emits `a`'s second state alone; `a`'s first
 state, which `b` was copied from, stays until something uses `b`.
 
-#### History memory: reference counts
+#### History memory: reference counts and the disk
 
 **Reference counts.** Every entry counts what refers to it: later entries that
 read it, and registers, table and buffer slots and upvalues whose *current*
@@ -1704,38 +1756,124 @@ instruction in flight — a pending call's arguments, a suspended coroutine's ca
 — keeps what it holds. The count is one byte; an entry referenced 255 times
 stays until a backup trace (every million entries) finds it unreachable.
 
-**Everything else is kept, in memory.** (The owner, 2026-10-11.) Reference
-counts free what nothing uses; what everything uses — the full history of a
-value that lives, a loop counter, a decryption state, the VM's own pc — is kept
-whole, however much that is: a Luraph build had 12 million live entries after a
-minute. There is no memory budget, no disk and, by default, no horizon, so every
-operation runs at the speed of memory. `horizon = n` cuts history older than n
-entries instead: an entry that old keeps itself, its inputs become `#seq` text,
-and what lies beyond is let go. Two root sets are still bounded: past 65,536
-table slots with a history the oldest half lose theirs, and past 65,536 buffer
-runs the buffers written longest ago lose theirs.
+**Memory and the disk.** Reference counts free what nothing uses; they cannot
+bound what everything uses. The full history of a value that lives — a loop
+counter, a decryption state, the VM's own pc — is everything that ever fed it,
+and on a real VM that is the whole run: a Luraph build had 12 million live
+entries after a minute, and climbing. So history has a memory budget, `memory`
+(default 1.5 GB), and history read back from disk a read-in region of its own,
+`readin` (default 100 MB) — 1.5 GB + 100 MB in all (the owner, 2026-10-12; the
+first budget, 1 GB + 50 MB on 2026-10-11, was removed the same day and then
+put back at this size). The
+budget counts everything history holds: every entry's slot (a heap block of its
+own), what a live entry holds, and the operand buffers and strings a free slot
+keeps for the next entry.
 
-**The C-symbolic output is kept whole, in memory, too.** A C-symbolic entry is
-**its instruction's bytes** — the instruction word, and its aux word when it has
-one — **and its symbol information**: where it ran (prototype, pc, address,
-line, activation), and the runtime facts the bytes cannot give: which entry
-produced each input, the virtual register a read or write named and the value it
-moved, a jump's side, a call's callee. The opcode and a jump's targets are taken
-from the bytes when the entry is made; the disassembly text is never kept — it
-is made from the bytes when a level's callback, `csymlist`, `symbolized` or
-`decompile` asks for it. Entries are held in blocks that never move.
+- **Free slots.** A slot freed by a collection, by a count reaching zero or by
+  storing is kept for the next entry while history is within its budget; past
+  four fifths of it, a collection gives the free slots' blocks back until
+  history is at four fifths (a slot given back is an 8-byte pointer until it is
+  used again). (Until 2026-10-12 a slot was never given back, and the next
+  collection was timed from a total that counted the free ones, so every
+  collection set the next one higher: a loop whose history is all live held
+  2.4 GB under a 16 MB budget. `tests/symbolic_budgets_runtime.cmake` keeps
+  1.2 M entries live under 16 MB and requires history to stay within it.)
 
-(Until 2026-10-11 history past 1 GB, the C-symbolic output past 1 GB and guest
-buffers past 1 GB went to disk, each read back through a 50 MB region, under a
-4 GB process limit. The owner had all of it removed: every operation at native
-speed comes first.)
+- **Storing.** History is estimated as it grows; at 90% of the budget a
+  collection runs, and past four fifths the oldest entries are written to disk,
+  oldest first, until it is back to three fifths, in segment files of
+  `spillsegment` bytes (default 50 MB). An entry a register, slot or instruction in flight holds directly stays
+  in memory; a stored entry that read one names it by seq, and it is *pinned* —
+  kept, and counted as referenced — until it goes to disk itself. Entries that
+  read a stored one now hold where it is on disk. Nothing is cut.
+- **Loading.** When a C-sym walk or `symbolic.history` reaches a stored entry,
+  it is read back through the read-in region, in chunks of 1 MB, the least
+  recently used chunk going first. (Read a whole segment at a time, a region the
+  size of one segment held one: a reader going between two old segments read
+  one back every time — 64,206 times in one IronBrew run's decompile, against
+  5,309 chunk reads now.) What the walk emits is exactly what it would emit from
+  memory: `tests/symbolic_spill_runtime.cmake` stores about 70,000 of a
+  90,000-entry history in over 300 segments under a 2 MB budget with a 128 KB
+  read-in region, reads them back, and requires every emitted entry to match a
+  run that kept everything in memory.
+- **Where.** In `spilldir` (default the system temp directory), under
+  `custom-luau-history-<pid>` (`custom-luau-history-<pid>-L<n>` for
+  [VM level](#vm-levels-nested-vms) `n` past the first: each level keeps its
+  own history), removed when the process exits — also after a `fexit`. A
+  process that is killed leaves it behind.
 
-**Measuring.** `stats(LX, true).memory` reports what each of the engine's stores
-holds (an estimate, heap blocks included), the process's committed bytes
-(`process`), the Luau heap and the host's part of it, and the host's
-collections (see [Invisibility](#invisibility)); `stats(LX, "heap")` also walks
-the heaps (`heapbusy`, `heapfree`, `heapblocks`, and `heapsizes`, the block
-sizes holding the most).
+**The C-symbolic output goes to disk the same way.** (The owner, 2026-10-12.)
+A C-symbolic entry is stored as **its instruction's bytes** — the instruction
+word, and its aux word when it has one — **and its symbol information**: where it
+ran (prototype, pc, address, line, activation), and the runtime facts the bytes
+cannot give: which entry produced each input, the virtual register a read or
+write named and the value it moved, a jump's side, a call's callee. Nothing
+derived is stored: the opcode, a jump's targets and the disassembly text are
+made from the bytes when the entry is read — by a level's callback, `csymlist`,
+`symbolized` or `decompile` — and every field is written only when the entry
+has it. About 120 bytes an entry on a Luraph run (an entry held every field,
+and its text, in about 730).
+
+The output is held in segments of `outputsegment` bytes (default 50 MB). Once
+the output in memory — its segments and its index — reaches `outputmemory`
+(default 1.5 GB, as history) the oldest segment is written to a file of its own
+(`output<n>.bin`, beside the history's segments) and freed. A stored entry is
+read back through the output's own read-in region, `outputreadin` (default
+100 MB), in 1 MB chunks as history is. `decompile` splits the output by thread
+from the index, without reading the entries back, and each thread's program
+reads its entries back one at a time as it is rebuilt.
+
+**The index goes to disk too.** (The owner, 2026-10-12.) The index says, for
+every entry, where its record is (8 bytes) and its thread (4 bytes), and finds
+an entry by its seq. Those are held in pages of 1 MB, and the seq index as a
+hash of the newest entries that becomes, every million entries (sooner under a
+small budget), a run of seqs sorted with their entries. Once every segment
+but the one being written is on disk and the output is still at
+`outputmemory`, the oldest runs and pages go to disk (`outputseq<n>.bin`,
+`outputwhere.bin`, `outputthreads.bin`) and are read back through the same
+read-in region; a seq is looked for in the hash, then in the runs, newest
+first, whose seqs span it. (Until then the index stayed in memory whatever the
+budget, about 37 bytes an entry: 1.2 GB of a 1.7 GB output at 33.5 M entries.)
+`tests/symbolic_budgets_runtime.cmake` has three threads emit 420,000
+interleaved entries under a 4 MB output budget: the output must stay within it,
+and each thread's program must be byte for byte that of a run in memory.
+`tests/symbolic_storage_runtime.cmake`
+stores nearly every segment of a run with 4 KB segments and requires
+`symbolized`, `csymlist`, the listing and the assembly to be byte for byte those
+of a run that kept everything in memory; an IronBrew 2 run of 981,599 entries
+through 35 stored segments gives the same listing, assembly, bytes and symbol
+information as one in memory.
+
+**The budgets are the limits.** History, the output and the guest's buffers
+each stay within theirs — 1.5 GB in memory and 100 MB read back, each. There is
+no process-wide limit (the 2026-10-11 `--memory-limit` is gone). Outside the
+budgets: the Luau heap, the engine's smaller tables (`stats(LX, true).memory`
+names each), freed blocks the system heap keeps committed, and `decompile`'s
+working memory while it runs (0.6-1.0 GB on 7-33 M entries). The disk the
+stores use is not limited. The engine's own
+stores are measured by `stats(LX, true).memory`, the process's committed bytes
+by `.process`, the Luau heap and the host's part of it by `.luaheap` and
+`.luahost`; `stats(LX, "heap")` also walks the heaps (`heapbusy`, `heapfree`,
+`heapblocks`, and `heapsizes`, the block sizes holding the most).
+
+**Guest buffers too.** A `buffer` larger than Luau's small objects (1024 bytes)
+is kept in memory while the buffers in memory stay under `--buffer-memory <MB>`
+(default 1536); past it, it is a view of a temporary file
+(`custom-luau-buffers-<pid>.bin`, deleted when the process ends however it ends)
+that the system pages in and out and that is not the process's committed
+memory, and every 100 ms, once the buffers in the file are more than
+`--buffer-readin <MB>` (default 100), their pages in memory are let go: the next
+access reads them back in. The program cannot tell — `tests/buffer_store_runtime.cmake`
+moves 32 buffers through the file under a 4 MB budget and requires the program
+to print what it prints with every buffer in memory. (A private copy of Luau's
+`VM/src/lbuffer.cpp` marks a buffer's allocation for the allocator; the fetched
+Luau is not modified.) `stats(LX, true).memory` reports `buffersmemory`,
+`buffersdisk`, `bufferviews`, `bufferstored` and `buffertrims`.
+
+With `spill = false` the budget is not used, and history is kept in memory
+whole, however much that is — or, with `horizon = n`, history older than n
+entries is cut: an entry that old keeps itself, its inputs become `#seq` text,
+and what lies beyond is let go.
 
 **The engine's state.** What a walk runs over:
 
@@ -1891,9 +2029,12 @@ end)
   registers, table slots and buffer bits the instructions wrote, exactly as at
   L1 — L2's vregs are table slots or buffer bytes like any others — so each
   level's walk follows the exact operations that led to its own vreg's value,
-  just from its own events. Each level keeps that history itself, from the
-  moment the level is made: make a level early — `vcontext(2)` with no
-  locations — if its walks should reach back before its context is known.
+  just from its own events. Each level keeps that history itself (its own
+  segments on disk, `custom-luau-history-<pid>-L<n>`), from the moment the
+  level is made: make a level early — `vcontext(2)` with no locations — if
+  its walks should reach back before its context is known.
+  `tests/symbolic_spill_runtime.cmake` declares one context at two levels and
+  requires both to C-symbolize exactly the same entries, on disk or not.
 - **Explorations stay in their level.** A jump is explored by the level it is
   symbolic at (`jcc(LX, ...)`, that level's `autojcc`). While one level's probe
   runs, the other levels are paused — they neither see its instructions nor are
@@ -2045,7 +2186,7 @@ inherit it). From then on every instruction is tracked and its history
 recorded. Enable it from the hook that captures the vregs, so the run's
 entry into the VM is not part of the history. Turning it off clears the
 history: every register, table slot, buffer and upvalue lets go of its
-history, and the memory is freed. The output
+history, the segments on disk are deleted, and the memory is freed. The output
 stays, as do the registrations and any T-sym a register still holds. Turning it
 on again starts history at the next instruction.
 
@@ -2275,10 +2416,12 @@ takes the junk out of the walks instead.
 
 #### `symbolic.tsym_reset(LX)` → count
 
-**Purpose.** Clear every T-symbol level `LX` holds (owner, 2026-10-12): no
-register, table slot or upvalue is T-sym there any more, on any thread — what
-the instruction in flight is about to write included — so nothing is
-transparently symbolized until a declared container is read again. For a VM
+**Purpose.** Clear the calling thread's T-symbols at level `LX` (owner,
+2026-10-12): every thread runs an engine of its own, so it is that thread's
+cache alone — none of its registers is T-sym any more, what its instruction in
+flight is about to write included, and none of the table slots and upvalues
+its instructions made T-sym — so nothing is transparently symbolized on it
+until a declared container is read again. Other threads keep theirs. For a VM
 that runs one nested VM and then another on the same level: reset when the
 first is done, and the second's `vregs`/`vcontext` start on a clean slate.
 
@@ -2287,14 +2430,17 @@ first is done, and the second's `vregs`/`vcontext` start on a clean slate.
 - **History stays.** It is native and cannot be reset: every state keeps the
   write it came from. So the first operations on the new context can still
   reach back, through history, to what came before — on the same thread, as
-  far back as the previous VM's last C-symbolic event. (Another thread's
-  engine state is its own.)
+  far back as the previous VM's last C-symbolic event.
+- **Which thread**: the one the handler or callback is stopped on (from the
+  setup script, the main thread). A table slot or upvalue is the cache of the
+  thread whose instruction made it T-sym.
 - **Other levels are not touched.**
 
 Returns how many T-symbols were cleared. On a probe's path, the reset is put
 back with the rest of the path. `tests/symbolic_tsymreset_runtime.cmake`: a
 print of a value read from the context is an event before the reset and not
-after it (register and table slot alike), and a fresh read is T-sym again.
+after it (register and table slot alike), a fresh read is T-sym again, and a
+coroutine's own T-sym register and table slot outlive the main thread's reset.
 
 #### `symbolic.rh_poison(location, from, to [, void])` → count
 
@@ -2373,10 +2519,18 @@ location, because then closure *values* resolve too (`closure(F7)` in
 | `skipimpure` | `true` | on an exploration, an impure call is replaced by a stub returning nothing; `false` ends the path there instead |
 | `userdatareads` | `true` | an exploration may index userdata; `false` ends the path at the first one |
 | `pure` | — | a list of C functions to treat as pure on explorations |
-| `maxoutput` | `0` (no limit) | optional: at most this many entries are kept, later ones counted in `stats().dropped`; `0` keeps every one, which is the default. The output is kept in memory, whole; an entry keeps the values it moved, rendered up to `rendermax` characters each |
+| `maxoutput` | `0` (no limit) | optional: at most this many entries are kept, later ones counted in `stats().dropped`; `0` keeps every one, which is the default. Past `outputmemory` the output goes to disk, so it does not fill memory; an entry keeps the values it moved, rendered up to `rendermax` characters each |
 | `rendermax` | 4,000 | how many characters of a string a rendered value keeps (`"..."..` past it). Every entry keeps its operands' renderings and a non-printable byte renders as four characters, so a program that grinds through binary strings (a decoder, a decompressor) needs a small one; a string literal in `decompile` is cut at it too |
 | `only` | — | a list of virtual functions — the values the `symbolic.vpc` vfunction location holds (an opcode array, say) — and only activations of these make events. Every other activation is tracked as usual (T-sym, history), so an event that depends on it still reaches into it, but none of its own instructions is an event. For an obfuscator's runtime helpers (Luraph's constant decryptor) that run thousands of statements per string. `false` or `{}` clears it; reported as a count |
-| `horizon` | `0` (none) | history older than this many entries is cut (`#seq`); `0`, the default, keeps it all, in memory |
+| `memory` | 1.5 GB | bytes of history in memory — every entry slot, what live entries hold, what free slots keep; near it the oldest history goes to disk and free slots give their blocks back |
+| `readin` | 100 MB | history read back from disk: 1 MB chunks, least recently used out |
+| `spill` | `true` | store old history to disk; `false`: cut it at `horizon` instead |
+| `spillsegment` | 50 MB | the size of a history segment file |
+| `outputmemory` | 1.5 GB | the C-symbolic output in memory (its segments and its index); past it the oldest segment goes to disk, then the oldest of the index |
+| `outputsegment` | 50 MB | the size of an output segment |
+| `outputreadin` | 100 MB | output read back from disk: 1 MB chunks, least recently used out |
+| `spilldir` | system temp | where the segments go (in a `custom-luau-history-<pid>` directory, `-L<n>` for level `n` past the first, removed at exit) |
+| `horizon` | `0` (none) | with `spill = false`: history older than this many entries is cut (`#seq`); `0` keeps it all |
 | `maxhistory` | 100,000 | a chain deeper than this (counting only what is not yet emitted) is cut, its tail becoming an origin; `0`: no limit |
 
 Options are a level's own. A level `vregs`/`vcontext` make starts with level
@@ -2644,11 +2798,11 @@ the instruction bytes — both made from the entry's stored bytes as it is read.
 See [Output](#output). Entries are appended in bursts, one burst per concrete
 event.
 
-**Read a large output a page at a time.** Every entry `symbolized` hands out
-is a Lua table of its own — about 1.7 KB of them an entry — so the whole of a
-3-million-entry run held at once is several GB. Take `count` entries at a time —
-`symbolized(1, 1, from, 100000)` — and let each page go before the next: the
-host's collection frees it before the guest runs again.
+**Read a large output a page at a time.** The output is on disk past its
+budget, but every entry `symbolized` hands out is a Lua table of its own: the
+whole of a 3-million-entry run is 4.6 GB of them (measured on a Luraph v15 run,
+whose `decompile` itself took 450 MB). Take `count` entries at a time —
+`symbolized(1, 1, from, 100000)` — and let each page go before the next.
 
 #### `symbolic.decompile(LX [, { minblock = n }])` → sources, assemblies
 
@@ -2790,16 +2944,26 @@ which argument it was), `proto`, `pc`, `vpc`, `explored`
 
 `stats(LX)` → `{ level, enabled, voided, poisons, removed, instructions, nodes, live, symbolized, dropped,
 heapshadows, containers, explorations, threads, historynodes, rcfreed,
-reclaims, held, gctime, livebytes, slots, buffers, bufferruns }`: entries created
+reclaims, held, gctime, livebytes, spilled, spilledbytes, segments,
+segmentloads, loadedbytes, slots, buffers, bufferruns, outputsegments,
+outputstored, outputstoredbytes, outputloads, outputbytes, outputreadinbytes,
+outputindexbytes }`:
+entries created
 (`nodes`, of which `historynodes` were history), live after the last trace and
 their bytes, freed by count (`rcfreed`, over `reclaims` safe points, `held` kept
 by an instruction in flight at the last), and seconds spent tracing (`gctime`).
-Then the table slots with a history, and the buffers with one and their runs of
-bits. With a second argument, `stats(LX, true)`, a `memory` table also says what
-each of the engine's stores holds in bytes, the process's committed bytes
-(`process`), the Luau heap (`luaheap`) and the host's part of it (`luahost`), and
-the host's collections (`hostcollections`, `hostfreed`, `hostgctime`; see
-[Invisibility](#invisibility)); `stats(LX, "heap")` also walks the heaps. `voided` counts the entries
+Then the disk store: records and bytes written, segment files, segments read
+back (1 MB chunks), and bytes of them in memory now (the read-in region). Then the table
+slots with a history, and the buffers with one and their runs of bits. Then the
+C-symbolic output's segments: how many, how many on disk and their bytes (the
+index's stored pages and runs among them), segments read back, bytes in memory
+and in its read-in region, and the bytes of its index in memory. With a
+second argument, `stats(LX, true)`, a `memory` table also says what each of the
+engine's stores holds in bytes, the process's committed bytes (`process`), the
+Luau heap (`luaheap`) and the host's part of it (`luahost`), the host's
+collections (`hostcollections`, `hostfreed`, `hostgctime`; see
+[Invisibility](#invisibility)) and the guest's buffers (see
+[Memory and the disk](#the-model)); `stats(LX, "heap")` also walks the heaps. `voided` counts the entries
 walks used up without surfacing ([`rh_poison`](#symbolicrh_poisonlocation-from-to--void--count)),
 `poisons` the poisons the level holds, `removed` the slots and buffers
 [`tsym_remove`](#symbolictsym_removelx-location---count) took out of its context.
@@ -3077,9 +3241,9 @@ apart, one program per thread; `clear(LX)` starts the numbering again.
 
 `payload` is the instruction as annotated assembly
 (`ADD R8 R9 R10 ; + #3, #4`) or, with format 0, its bytes (4, or 8 for a
-two-word instruction). An entry is kept as those bytes and its symbol
-information (see [History memory](#history-memory-reference-counts)); the text
-is made from them when it is asked for. An entry no longer carries `closure`, `depth`, `thread`
+two-word instruction). An entry is stored as those bytes and its symbol
+information (see [Memory and the disk](#the-model)); the text is made from them
+when the entry is read. An entry no longer carries `closure`, `depth`, `thread`
 or the scope fields (`jcc`, `branch`, `first`, `jccpc`, `scopepc`, `jccdepth`,
 `jccframe`).
 
@@ -3200,10 +3364,11 @@ and none of the history can be let go.
 |---|---|---|
 | no debugger | 0.09 s | — |
 | `--debugger`, nothing registered | 0.80 s | 1.0x |
-| `accelerate`, history cut at a horizon | 11.2 s | 14x |
+| `accelerate`, history cut at the horizon (`spill = false`) | 11.2 s | 14x |
+| `accelerate` (the default: past half its memory, history goes to disk) | 18.8 s | 24x |
 
-With no horizon (the default) the accumulator's whole history is kept in
-memory. The IronBrew fixture devirtualizes in 0.24 s. The
+In the default run, 24 million entries were freed by count and 1.5 million were
+written to disk. The IronBrew fixture devirtualizes in 0.24 s. The
 history is the extraction, so there is no cheaper mode that still recovers
 anything. To keep the cost to the VM, enable the engine from the hook that
 captures the vregs rather than at the start of the run. A *wrong* context guess
@@ -3243,20 +3408,21 @@ the engine enabled), and put a timer on any run you are not sure ends.
   than the table and buffer library, and at a value passed between coroutines.
   It stops at a buffer written by `buffer.writestring` with a number instead of
   a string, and past 4,096 slots in one `table.insert`/`remove`/`move`/`sort`/
-  `clear`. With a `horizon` it also stops at anything past it
+  `clear`. With `spill = false` it also stops at anything past the horizon
   (`#seq`). The 65,536 most recent table slot writes and closed upvalues are
   kept as roots, and older ones lose their link. When more than 65,536 runs of
   buffer bits are live, the buffers written longest ago lose theirs.
-- **Memory grows with the run.** History and the output are kept whole, in
-  memory: a value that lives for the whole run keeps everything that ever fed
-  it. `stats(LX, true).memory` says where it is; a `horizon` bounds history.
+- **The disk store grows with the run.** Stored history is never rewritten:
+  what a long run stores stays on disk until the process exits. A walk deep
+  into stored history reads segments back one at a time, which is disk-bound;
+  `stats().segmentloads` says how often it happened.
 - **History starts when the engine is enabled.** `accelerate(true)` records
   every write from that instruction on, bound or not. Enabled at the start of
   the run, it also records the way into the VM. Enabled from the hook that
   captures the vregs, it does not. `accelerate(false)` clears it.
 - **Every level is a whole engine.** Each [VM level](#vm-levels-nested-vms)
   runs on every instruction and keeps its own history: two levels cost about
-  twice one, in time and in memory. A level's callback
+  twice one, in time and in memory (`memory` is per level). A level's callback
   builds a full context each time it is called — once per instruction that
   C-symbolized something there — so on a level with a lot of output it is the
   callback, not the engine, that dominates. Remove it (`csymcb(LX, nil)`) once
@@ -3353,9 +3519,13 @@ callee's code (which follows it in the log, as the callee ran).
 | `symbolic-calls` | the call rule (C-closure + T-sym register; a constant `print` and a discarded Lua call never appear; a used Lua call appears inside its statement) and the `debug` get/set modelling |
 | `symbolic-timer` | `count` and `clock` timers end an endless run, and the listing survives the `fexit` |
 | `symbolic-threads` | 300 coroutines each get an engine, and lose it when collected, while their output stays |
+| `symbolic-spill` | under a 2 MB budget, most of a 90,000-entry history goes to disk in 64 KB segments and comes back, within a 128 KB read-in region, when the walk reaches it; the output (itself in 256 KB segments, most stored to disk) is identical to keeping it all in memory; the files are gone after the run. The same context declared at a second level: it spills to its own segments and C-symbolizes exactly what level 1 does |
 | `symbolic-history` | `symbolic.history` names registers `R7` (another activation's `R7/17`), with no call depth. Slices reach back to constants. Table-index histories (`T3[13]: load(R7[3])[0]{1}`) and per-bit buffer histories (a read inside a write, a read over two writes, `writebits`) are in their format. `table.sort`/`remove`/`move` write slots, including `load(nil)`. A store into a vreg's table is not an event but is in the slice that reads it. A branch nothing used is kept apart; nothing is emitted twice. Replaced states are freed by count and never while reachable (`SYMBOLIC_RCCHECK`). `history = false` is refused, and disabling the engine clears the history. |
 | `symbolic-reuse` | 3000 short-lived tables whose addresses the allocator reuses: each is a table of its own and its first slot write is index 0 (a freed table's slot history at the same address went on before: 97) |
 | `host-gc` | 40,000 `csymcb` callbacks over a guest that allocates nothing: the host's own collection frees its sentinel table and nearly all the callbacks' contexts and datas, keeps the host's part of the heap under 32 MB, and leaves the guest's weak table exactly as it is with no debugger |
+| `symbolic-budgets` | history: 1.2 M live entries under a 16 MB budget stay within it (free slots given back); the output: 420,000 entries of three interleaved threads under a 4 MB output budget stay within it, the index's pages and seq runs on disk, and each thread's program is byte for byte that of a run in memory; the files are gone after the run |
+| `symbolic-storage` | the C-symbolic output in 4 KB segments: 21 of 23 stored to disk and read back; `symbolized`, `csymlist` of the oldest entries, the listing and the assembly byte for byte those of a run that kept it in memory; the files are gone after the run |
+| `buffer-store` | guest buffers under `--buffer-memory 4 --buffer-readin 1`: 32 of them through the file, freed and its space reused, copied to and from memory buffers and through a string, their pages let go and read back; the program prints what it prints with every buffer in memory |
 | `symbolic-globals` | every descriptor type parses; a declared global through `GETGLOBAL`/`SETGLOBAL`, the environment table, `rawget`/`rawset` and `GETIMPORT`; `vcontext_update` moving it and `nil` voiding it |
 | `symbolic-rollback` | explorations leave the program byte-identical to a run with no debugger |
 | `symbolic-toyvm` | a hand-written VM, devirtualized with both table and register contexts |
@@ -3368,7 +3538,8 @@ callee's code (which follows it in the log, as the callee ran).
 | `symbolic-callbacks` | callback inspection: probes, a branch inside one, the nesting limit, a probe that raises, the empty callback; `callbacks(0)` probes nothing |
 | `symbolic-cbthread` | a probe runs on a thread of its own (its jump is asked about off the registering thread, with only the function's closure on its stack), called with what the callbacks callback returned and with the constant it changed, both for the probe only; `cb_nested_max` and `jcc_nested_max` each gate their kind, on `jcc` paths and in probes |
 | `symbolic-threadout` | one program per thread: two coroutines resumed a virtual instruction at a time and the main thread each decompile to their own program, whole, in order and alone, and `symbolized()` tags the same entries with the same number |
-| `symbolic-tsymreset` | `tsym_reset`: a print of a value read from the context is an event before it and not after it (a register and a table slot), a fresh read of the context is T-sym again; the control run keeps all three |
+| `symbolic-tsymreset` | `tsym_reset`: a print of a value read from the context is an event before it and not after it (a register and a table slot), a fresh read of the context is T-sym again, and a coroutine's T-symbols outlive the main thread's reset; the control run keeps all four |
+| `debugger-interrupt` | `xdebug.interrupt`: nothing stops until the asking callback returns; `nil` stops the running thread first, then each suspended coroutine and the parked task where it waits; a local written in a suspended thread's interrupt is what it sees when resumed, and its `exit()` unwinds it when it next runs |
 | `debugger-fireevent` | `xdebug.fire_event` on a BindableEvent, RemoteEvent, BindableFunction, RemoteFunction, StringValue, Part and a signal fires each after the stop, each handler on its own thread with `debug.info(2, "f")` nil; `set_readonly_property` on `game.PlaceId`, `ClassName`, `Name` and a member that does not exist, until the script's own write |
 | `debugger-lifecycle` | `end`/`onend` for finished, errored and suspended threads; `fend` once, after deferred work; `fexit` calling `fend` with its reason |
 | `symbolic-realmode` | `vmexit`/`vmenter`: every real-mode instruction an event as it ran, its writes indexed continuously and leading nowhere, nothing outside real mode reaching into it |
