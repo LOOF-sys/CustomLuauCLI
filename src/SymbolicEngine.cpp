@@ -109,12 +109,15 @@ constexpr std::uint8_t kPlumbing = 2;     // unpack/select/rawget...: the VM mov
 constexpr std::uint8_t kSkipped = 4;      // an impure call a speculative path did not perform
 constexpr std::uint8_t kHostStore = 8;    // a store a C __newindex receives: the call rule
 constexpr std::uint8_t kReal = 16;        // an instruction run in real mode (symbolic.vmexit)
-// symbolic.rh_poison: the write is a poisoned history index. Two bits: 0 none,
-// else the poison's `void` + 1 (see Engine::concretize).
-constexpr std::uint8_t kPoisonShift = 5;
-constexpr std::uint8_t kPoisonBits = 3 << kPoisonShift;
+// a store or load whose only T-sym input is the value it moves: the value
+// moved as it is, which keeps its T-symbol's limits (TsymState)
+constexpr std::uint8_t kMoved = 32;
 // walked by a C-sym walk and used up, but kept from the output by a poison
 constexpr std::uint8_t kVoided = 128;
+// A write's mark (Node::poison): 0 none; 1-3 symbolic.history_void's mode
+// 0-2, plus one; kForget symbolic.history_forget (see
+// Engine::concretizePoisoned).
+constexpr std::uint8_t kForget = 4;
 
 // One input of a node. `sym` is the node that produced it; when there is none
 // the operand was concrete and `text` is its rendered value.
@@ -165,6 +168,8 @@ struct Node
     Kind kind = Kind::Op;
     std::uint8_t flags = 0;
     std::uint8_t branch = 0; // 1 = reached by the jump, 2 = by falling through
+    // the write's history_void / history_forget mark (kForget), 0 none
+    std::uint8_t poison = 0;
     std::uint8_t opcode = 0;
     std::uint32_t insn = 0;
     std::uint32_t aux = 0;
@@ -1130,7 +1135,7 @@ struct SpilledOperand
 struct Spilled
 {
     std::uint64_t seq = 0;
-    std::uint8_t kind = 0, flags = 0, branch = 0, opcode = 0;
+    std::uint8_t kind = 0, flags = 0, branch = 0, opcode = 0, poison = 0;
     bool concrete = false;
     std::uint32_t insn = 0, aux = 0;
     std::uint64_t proto = 0, thread = 0, closure = 0, vfunc = 0, owner = 0, address = 0;
@@ -2387,6 +2392,30 @@ struct ObjectInfo
     std::uint32_t id = 0;
 };
 
+// *** A T-SYMBOL'S LIMITS. *** (owner, 2026-10-12) symbolic.options(LX,
+// { tsym_transfers = n, tsym_csymlimit = n }) and symbolic.tsym_status. A
+// T-symbol is the node a container holds; a C-symbolic read (a vread) makes a
+// fresh one, with the options' limits. `transfers`: how many more times it may
+// make a new T-symbol -- each operation that makes one from it takes one, and
+// the new one starts with what it left. `csyms`: in how many more C-symbolic
+// events it may take part; at zero it is a T-symbol no more, in every
+// container holding it. kNoTsymLimit: no limit. A T-symbol with no entry has
+// none at all. A value moved as it is -- MOVE, GETUPVAL, GETVARARGS (a Move
+// node, with `moves` on), a store into or load from a table slot by a
+// concrete table and key (kMoved) -- is the symbol it moved, limits and all,
+// as it is with `moves` off and as a returned value is: moving a value is not
+// an operation on it.
+constexpr std::uint32_t kNoTsymLimit = 0xffffffffu;
+struct TsymState
+{
+    std::uint32_t transfers = kNoTsymLimit;
+    std::uint32_t csyms = kNoTsymLimit;
+    // its first placement in a container (the transfer) is done
+    bool placed = false;
+    // its csyms ran out, or it was made from T-symbols with no transfers left
+    bool off = false;
+};
+
 struct Spec
 {
     std::vector<std::string> trace;
@@ -2429,6 +2458,9 @@ struct Spec
     std::unordered_set<const void*> objectJournaled;
     std::vector<std::pair<const void*, std::optional<BufferHist>>> bufferJournal;
     std::unordered_set<const void*> bufferJournaled;
+    // T-symbol limits a path changed (Engine::tsymPut), to put back
+    std::vector<std::pair<SymId, std::optional<TsymState>>> tsymJournal;
+    std::unordered_set<SymId> tsymJournaled;
 };
 
 struct SpecAbort
@@ -2490,6 +2522,10 @@ struct Options
     int callbackJccNest = 0;
     bool skipImpure = true;
     bool userdataReads = true;
+    // options({ tsym_transfers = n, tsym_csymlimit = n }): the limits a fresh
+    // T-symbol (a vread) starts with -- see TsymState. 0: no limit.
+    std::uint32_t tsymTransfers = 0;
+    std::uint32_t tsymCsyms = 0;
     // options({ maxoutput = n }): keep at most n entries, count the rest in
     // stats().dropped. 0 (the default): no limit -- it is only ever a choice.
     std::size_t maxOutput = 0;
@@ -2533,9 +2569,9 @@ struct Options
 
 constexpr const char* kApiRegistryKey = "CustomLuau.Debugger.Symbolic";
 
-// A poisoned range of one register's, slot's or buffer range's history
-// indices (symbolic.rh_poison): writes `from`..`to` of it, and `mode` its void
-// + 1.
+// A marked range of one register's, slot's or buffer range's history indices
+// (symbolic.history_void, symbolic.history_forget): writes `from`..`to` of it
+// -- one index, as both take it -- and `mode` the mark (Node::poison).
 struct Poison
 {
     std::int32_t from = 0;
@@ -2617,7 +2653,7 @@ struct Engine
     {
         std::size_t output = static_cast<std::size_t>(-1);
         std::uint64_t seq = 0;
-        std::uint8_t status = 0; // 0 surfaced, 1 voided, 2 the poisoned write, 3 surfaced past maxoutput
+        std::uint8_t status = 0; // 0 surfaced, 1 voided, 2 the voided write, 3 surfaced past maxoutput, 4 forgotten
         Entry entry;             // when it is not in the output
     };
     struct Walk
@@ -2643,6 +2679,153 @@ struct Engine
     std::map<std::pair<std::uint32_t, std::string>, std::vector<Poison>> slotPoisons;
     std::unordered_map<std::uint32_t, std::vector<BufferPoison>> bufferPoisons;
     bool anyPoison = false;
+
+    // T-symbol limits, by node: only T-symbols that have one (a vread made
+    // while a limit was set, one made from those, one tsym_status set).
+    std::unordered_map<SymId, TsymState> tsymStates;
+    std::vector<SymId> tsymScratch;
+
+    TsymState freshTsym() const
+    {
+        TsymState s;
+        s.transfers = opt.tsymTransfers ? opt.tsymTransfers : kNoTsymLimit;
+        s.csyms = opt.tsymCsyms ? opt.tsymCsyms : kNoTsymLimit;
+        return s;
+    }
+
+    // The symbol whose limits these are: a moved value's, the one it moved.
+    SymId tsymOwner(SymId sym) const
+    {
+        for (int hops = 0; sym && hops < 256 && (nodes[sym].kind == Kind::Move || (nodes[sym].flags & kMoved)); ++hops)
+        {
+            SymId moved = 0;
+            int inputs = 0;
+            for (const Operand& op : nodes[sym].operands)
+                if (op.sym)
+                {
+                    moved = op.sym;
+                    ++inputs;
+                }
+            if (inputs != 1)
+                break;
+            sym = moved;
+        }
+        return sym;
+    }
+
+    TsymState tsymStateOf(SymId sym) const
+    {
+        if (const auto it = tsymStates.find(tsymOwner(sym)); it != tsymStates.end())
+            return it->second;
+        return TsymState{};
+    }
+
+    bool tsymOff(SymId sym) const
+    {
+        if (tsymStates.empty())
+            return false;
+        const auto it = tsymStates.find(tsymOwner(sym));
+        return it != tsymStates.end() && it->second.off;
+    }
+
+    void tsymPut(SymId sym, const TsymState& state)
+    {
+        sym = tsymOwner(sym);
+        if (spec.active && spec.tsymJournaled.insert(sym).second)
+        {
+            const auto it = tsymStates.find(sym);
+            spec.tsymJournal.emplace_back(sym, it == tsymStates.end() ? std::nullopt : std::optional<TsymState>(it->second));
+        }
+        tsymStates[sym] = state;
+    }
+
+    // The T-symbols a node was made from: its operands' symbols (a moved one's
+    // owner), once each.
+    const std::vector<SymId>& tsymSources(SymId sym)
+    {
+        tsymScratch.clear();
+        for (const Operand& op : nodes[sym].operands)
+        {
+            const SymId owner = op.sym ? tsymOwner(op.sym) : 0;
+            if (owner && owner != sym && std::find(tsymScratch.begin(), tsymScratch.end(), owner) == tsymScratch.end())
+                tsymScratch.push_back(owner);
+        }
+        return tsymScratch;
+    }
+
+    // *** A T-SYMBOL'S FIRST PLACEMENT IS ITS TRANSFER. *** A node made from
+    // T-symbols becomes one when it is put in a container (a register, a table
+    // slot, an upvalue): each T-symbol it was made from that has transfers
+    // left gives one up, and the new one starts with the most any of them has
+    // left, and the most C-symbolic events any has left. None with transfers
+    // left: it is not a T-symbol (its history stays). A symbol already placed
+    // (a value moved on as it is -- a store into a table, a return) carries
+    // its limits unchanged; a vread starts fresh. Returns what to hold: the
+    // symbol, or 0.
+    SymId admitTsym(SymId sym)
+    {
+        if (!sym || (tsymStates.empty() && !opt.tsymTransfers && !opt.tsymCsyms))
+            return sym;
+        // moved as it is: the symbol it moved, which was placed already
+        if (tsymOwner(sym) != sym)
+            return tsymOff(sym) ? 0 : sym;
+        if (const auto it = tsymStates.find(sym); it != tsymStates.end())
+        {
+            if (it->second.off)
+                return 0;
+            if (it->second.placed || nodes[sym].kind == Kind::VRead)
+                return sym;
+        }
+        else if (nodes[sym].kind == Kind::VRead)
+            return sym;
+        const std::vector<SymId>& from = tsymSources(sym);
+        bool limited = false;
+        for (const SymId s : from)
+            limited = limited || tsymStates.count(s) != 0;
+        if (!limited)
+            return sym; // made from T-symbols with no limits: it has none
+        TsymState made;
+        made.placed = true;
+        made.transfers = 0;
+        made.csyms = 0;
+        bool transferred = false;
+        for (const SymId s : from)
+        {
+            TsymState st = tsymStateOf(s);
+            if (st.transfers != kNoTsymLimit)
+            {
+                if (st.transfers == 0)
+                    continue;
+                --st.transfers;
+                tsymPut(s, st);
+            }
+            transferred = true;
+            made.transfers = std::max(made.transfers, st.transfers);
+            made.csyms = std::max(made.csyms, st.csyms);
+        }
+        made.off = !transferred || made.csyms == 0;
+        tsymPut(sym, made);
+        return made.off ? 0 : sym;
+    }
+
+    // A C-symbolic event: every T-symbol it read gives up one of its events;
+    // one with none left is a T-symbol no more.
+    void chargeEvent(SymId root)
+    {
+        if (!root || tsymStates.empty() || !nodes[root].live || nodes[root].concrete)
+            return;
+        for (const SymId s : tsymSources(root))
+        {
+            const auto it = tsymStates.find(s);
+            if (it == tsymStates.end() || it->second.off || it->second.csyms == kNoTsymLimit)
+                continue;
+            TsymState st = it->second;
+            if (st.csyms > 0)
+                --st.csyms;
+            st.off = st.csyms == 0;
+            tsymPut(s, st);
+        }
+    }
     // entries a walk reached and consumed without surfacing them
     std::uint64_t voided = 0;
 
@@ -3021,6 +3204,8 @@ struct Engine
         Node& n = nodes[id];
         if (!voidedBySeq.empty())
             voidedBySeq.erase(n.seq);
+        if (!tsymStates.empty())
+            tsymStates.erase(id);
         n.live = false;
         n.queued = false;
         for (const Operand& operand : n.operands)
@@ -3243,6 +3428,9 @@ struct Engine
         n = Node{};
         n.operands = std::move(operands);
         finishNode(L, ts, id, kind);
+        // a C-symbolic read: a fresh T-symbol, with the options' limits
+        if (kind == Kind::VRead && (opt.tsymTransfers || opt.tsymCsyms))
+            tsymPut(id, freshTsym());
         return id;
     }
 
@@ -3606,6 +3794,7 @@ struct Engine
             if (r.vfunc && !onlyVfuncs.count(r.vfunc))
                 return;
         }
+        chargeEvent(root);
         if (anyPoison)
         {
             concretizePoisoned(root);
@@ -3685,21 +3874,28 @@ struct Engine
         finishWalk(walk, rootSeq);
     }
 
-    // *** A POISONED HISTORY INDEX SPLITS A WALK (symbolic.rh_poison). ***
+    // *** A VOIDED HISTORY INDEX SPLITS A WALK (symbolic.history_void). ***
+    // (owner, 2026-10-12, replacing rh_poison)
     //
-    // What the walk reaches without passing a poisoned write is its BEFORE
-    // side -- computed nearer the event; what it reaches only past one is that
-    // poison's AFTER side -- farther back in history. The walk still goes to
-    // the end of everything and uses all of it up (a later walk stops there,
-    // as at anything C-symbolized), but a side is surfaced only when the
-    // poisons allow it:
-    //   void 0  neither side;
-    //   void 1  the side before it, not the one after;
-    //   void 2  the side after it, not the one before.
-    // A side met by several poisons is surfaced only if all of them let it be:
-    // the before side when every poison it meets has void 1, a poison's after
-    // side when that poison has void 2 and every poison met behind it void 1.
-    // The poisoned write itself is never surfaced.
+    // What the walk reaches without passing a voided write is its NEAR side --
+    // the event and what was computed between the voided write and it; what it
+    // reaches only past one is that write's FAR side -- the history before
+    // that index. The walk still goes to the end of everything and uses all of
+    // it up (a later walk stops there, as at anything C-symbolized), but only
+    // this surfaces:
+    //   mode 0  nothing of the walk;
+    //   mode 1  the history before the voided write, without the event;
+    //   mode 2  the same, with the event.
+    // The voided write itself never surfaces, nor anything between it and the
+    // event. Several met: a mode 0 anywhere voids the whole walk; a far side
+    // surfaces unless another voided write lies behind it (then only the
+    // farthest one's does); the event only when every voided write met is
+    // mode 2.
+    //
+    // *** A FORGOTTEN INDEX ENDS ITS BRANCH (symbolic.history_forget). *** The
+    // write is voided like any, and the walk goes no further back on that
+    // branch: nothing behind it is walked, used up or surfaced by this walk,
+    // and the history it held on to is let go.
     void concretizePoisoned(SymId root)
     {
         const bool recording = callbackRef != LUA_NOREF;
@@ -3716,22 +3912,26 @@ struct Engine
         {
             SymId id = 0;               // in memory, or
             std::size_t record = 0;     // records[record - 1], on disk
-            int region = -1;            // -1: a poisoned write
+            int region = -1;            // -1: a voided write, -2: a forgotten one
         };
         std::vector<Region> regions(1);
         regions[0].work.push_back(root);
+        bool voidAll = false;      // a mode 0 was met
+        bool eventAllowed = true;  // every voided write met is mode 2
         std::vector<Visit> visits;
         std::vector<Spilled> records;
         std::vector<SymId> unlink;
         std::unordered_map<SymId, std::uint8_t> metNode;
         std::unordered_map<std::uint64_t, std::uint8_t> metStored;
+        // (modes as stored: 1-3 are history_void's 0-2)
         const auto meet = [&](int r, std::uint8_t mode) {
-            if (mode != 2) // anything but void 1 voids the side in front of it
-                regions[static_cast<std::size_t>(r)].blocked = true;
+            regions[static_cast<std::size_t>(r)].blocked = true; // the side in front of it never surfaces
+            voidAll = voidAll || mode == 1;
+            eventAllowed = eventAllowed && mode == 3;
         };
         const auto open = [&](std::uint8_t mode) {
             Region next;
-            next.allowed = mode == 3; // void 2
+            next.allowed = mode != 1;
             regions.push_back(std::move(next));
             return static_cast<int>(regions.size() - 1);
         };
@@ -3754,6 +3954,12 @@ struct Engine
                     if (!loadSpilled(at, record) || record.concrete || output.contains(record.seq))
                         continue;
                     const std::uint8_t mode = poisonOf(record);
+                    if (mode == kForget)
+                    {
+                        records.push_back(std::move(record));
+                        visits.push_back({0, records.size(), -2});
+                        continue;
+                    }
                     int into = static_cast<int>(r);
                     if (mode)
                     {
@@ -3794,6 +4000,12 @@ struct Engine
                 }
                 n.concrete = true;
                 const std::uint8_t mode = poisonOf(n);
+                if (mode == kForget)
+                {
+                    visits.push_back({id, 0, -2});
+                    unlink.push_back(id);
+                    continue;
+                }
                 int into = static_cast<int>(r);
                 if (mode)
                 {
@@ -3817,9 +4029,12 @@ struct Engine
         }
         for (const Visit& visit : visits)
         {
-            const bool surfaced = visit.region >= 0 && regions[static_cast<std::size_t>(visit.region)].allowed
+            bool surfaced = !voidAll && visit.region >= 0 && regions[static_cast<std::size_t>(visit.region)].allowed
                 && !regions[static_cast<std::size_t>(visit.region)].blocked;
-            const std::uint8_t status = visit.region < 0 ? 2 : 1;
+            // the event itself: with the near side, or by every voided write met
+            if (!voidAll && visit.region == 0 && visit.id == root && eventAllowed)
+                surfaced = true;
+            const std::uint8_t status = visit.region == -2 ? 4 : visit.region < 0 ? 2 : 1;
             if (!surfaced)
             {
                 ++voided;
@@ -4071,6 +4286,7 @@ struct Engine
         w.put<std::uint8_t>(n.branch);
         w.put<std::uint8_t>(n.opcode);
         w.put<std::uint8_t>(n.concrete ? 1 : 0);
+        w.put<std::uint8_t>(n.poison);
         w.put<std::uint32_t>(n.insn);
         w.put<std::uint32_t>(n.aux);
         w.put<std::uint64_t>(reinterpret_cast<std::uintptr_t>(n.proto));
@@ -4260,6 +4476,7 @@ struct Engine
         r.branch = in.get<std::uint8_t>();
         r.opcode = in.get<std::uint8_t>();
         r.concrete = in.get<std::uint8_t>() != 0;
+        r.poison = in.get<std::uint8_t>();
         r.insn = in.get<std::uint32_t>();
         r.aux = in.get<std::uint32_t>();
         r.proto = in.get<std::uint64_t>();
@@ -4738,7 +4955,7 @@ struct Engine
         lastPart = 0;
         if (!sh.sym)
             return 0;
-        if (!nodes[sh.sym].live || !sameValue(&sh.value, L->stack + slot))
+        if (!nodes[sh.sym].live || !sameValue(&sh.value, L->stack + slot) || tsymOff(sh.sym))
         {
             unref(sh.sym);
             sh.sym = 0;
@@ -4752,6 +4969,7 @@ struct Engine
     {
         if (slot < 0 || slot >= L->stacksize)
             return;
+        sym = admitTsym(sym);
         ensureStack(ts, L);
         Shadow& sh = ts.stack[slot];
         if (sh.sym != sym)
@@ -4843,19 +5061,17 @@ struct Engine
     static void setPoison(Node& n, std::uint8_t mode)
     {
         if (mode)
-            n.flags = static_cast<std::uint8_t>((n.flags & ~kPoisonBits) | (mode << kPoisonShift));
+            n.poison = mode;
     }
-
-    static std::uint8_t poisonMode(std::uint8_t flags) { return static_cast<std::uint8_t>((flags & kPoisonBits) >> kPoisonShift); }
 
     // The poison of a write by what it wrote: its register state, its table
     // slot or its buffer bits. A write made after the poison was declared
     // carries it already; this finds the ones made before.
-    std::uint8_t poisonOfWrite(std::uint8_t flags, int dest, std::int32_t destVersion, std::uint64_t destFrame,
+    std::uint8_t poisonOfWrite(std::uint8_t own, int dest, std::int32_t destVersion, std::uint64_t destFrame,
         std::uint32_t object, std::int32_t objectVersion, const std::string& slot, double firstBit, bool numberSlot) const
     {
-        if (const std::uint8_t mode = poisonMode(flags))
-            return mode;
+        if (own)
+            return own;
         if (!anyPoison)
             return 0;
         if (dest >= 0 && destVersion >= 0)
@@ -4882,13 +5098,13 @@ struct Engine
 
     std::uint8_t poisonOf(const Node& n) const
     {
-        return poisonOfWrite(n.flags, n.dest, n.destVersion, n.destFrame, n.object, n.objectVersion,
+        return poisonOfWrite(n.poison, n.dest, n.destVersion, n.destFrame, n.object, n.objectVersion,
             n.object ? slotText(n) : std::string(), n.slotKind == 1 ? n.slotNumber : -1, n.slotKind == 1);
     }
 
     std::uint8_t poisonOf(const Spilled& r) const
     {
-        return poisonOfWrite(r.flags, r.dest, r.destVersion, r.destFrame, r.object, r.objectVersion, r.slot,
+        return poisonOfWrite(r.poison, r.dest, r.destVersion, r.destFrame, r.object, r.objectVersion, r.slot,
             r.keyKind == 1 ? r.keyNumber : -1, r.keyKind == 1);
     }
 
@@ -5369,8 +5585,8 @@ struct Engine
     // returned) carries that instruction: its place, level and scope.
     static void stampLike(Node& n, const Node& like)
     {
-        // a poison is the write's own, not the instruction's
-        n.flags = static_cast<std::uint8_t>(like.flags & ~kPoisonBits);
+        // a mark is the write's own (Node::poison), not the instruction's
+        n.flags = like.flags;
         n.branch = like.branch;
         n.opcode = like.opcode;
         n.insn = like.insn;
@@ -5501,6 +5717,7 @@ struct Engine
     void heapSet(const HeapKey& key, SymId sym, const TValue* expected, const TValue* keyValue, std::uint16_t part = 0)
     {
         journal(key);
+        sym = admitTsym(sym);
         if (!sym)
         {
             const auto it = heap.find(key);
@@ -5536,7 +5753,7 @@ struct Engine
         const auto it = heap.find(k);
         if (it == heap.end())
             return 0;
-        if (!nodes[it->second.s.sym].live || !sameValue(&it->second.s.value, luaH_get(t, key)))
+        if (!nodes[it->second.s.sym].live || !sameValue(&it->second.s.value, luaH_get(t, key)) || tsymOff(it->second.s.sym))
             return 0;
         lastPart = it->second.s.part;
         return it->second.s.sym;
@@ -5603,7 +5820,8 @@ struct Engine
         }
         const HeapKey key = upvalueKey(cl, index);
         const auto it = heap.find(key);
-        if (it == heap.end() || !nodes[it->second.s.sym].live || !sameValue(&it->second.s.value, upvalueValue(cl, index)))
+        if (it == heap.end() || !nodes[it->second.s.sym].live || !sameValue(&it->second.s.value, upvalueValue(cl, index))
+            || tsymOff(it->second.s.sym))
             return 0;
         return it->second.s.sym;
     }
@@ -6107,6 +6325,14 @@ struct Engine
             else
                 heap.erase(it->key);
         }
+        // what the path's transfers and events took from T-symbols
+        for (auto it = spec.tsymJournal.rbegin(); it != spec.tsymJournal.rend(); ++it)
+        {
+            if (it->second)
+                tsymStates[it->first] = *it->second;
+            else
+                tsymStates.erase(it->first);
+        }
         for (const Shadow& sh : ts.stack)
         {
             unref(sh.sym);
@@ -6219,7 +6445,7 @@ struct Engine
         if (slot < 0 || static_cast<std::size_t>(slot) >= ts.stack.size() || slot >= L->stacksize)
             return false;
         const Shadow& sh = ts.stack[slot];
-        return sh.sym && nodes[sh.sym].live && sameValue(&sh.value, L->stack + slot);
+        return sh.sym && nodes[sh.sym].live && sameValue(&sh.value, L->stack + slot) && !tsymOff(sh.sym);
     }
 
     Operand regOperand(lua_State* L, ThreadState& ts, int reg)
@@ -7467,6 +7693,8 @@ void Engine::handleLoad(lua_State* L, ThreadState& ts, Pending& P, int dest, int
                     ops.push_back(std::move(slot));
             }
             result = newNode(L, ts, Kind::Load, std::move(ops));
+            if (stored && !tableOp.sym && !keyOp.sym)
+                nodes[result].flags |= kMoved;
             if (ttistable(t) && key)
                 nodes[result].value = renderValue(luaH_get(hvalue(t), key));
         }
@@ -7562,9 +7790,14 @@ void Engine::handleStore(lua_State* L, ThreadState& ts, Pending& P, int srcReg, 
     {
         if (opt.moves || keyOp.sym)
         {
+            const bool moved = !tableOp.sym && !keyOp.sym;
             std::vector<Operand> ops{tableOp, keyOp, valueOp};
             shadow = newNode(L, ts, Kind::Store, std::move(ops));
             nodes[shadow].value = renderValue(v);
+            // the value stored as it is (what `moves` off would hold): its
+            // T-symbol's limits, not a transfer
+            if (moved)
+                nodes[shadow].flags |= kMoved;
         }
         else
         {
@@ -7749,6 +7982,8 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
                 ops.push_back(s);
             }
             calleeOp.sym = newNode(L, ts, Kind::Load, std::move(ops));
+            if (stored && !objectOp.sym)
+                nodes[calleeOp.sym].flags |= kMoved;
             nodes[calleeOp.sym].label = methodKey && ttisstring(methodKey) ? std::string(":") + getstr(tsvalue(methodKey)) : "";
         }
         else
@@ -8484,6 +8719,7 @@ void Engine::process(lua_State* L, ThreadState& ts, int depth, Closure* cl, Prot
                 st.sym = stored;
                 std::vector<Operand> ops{textOperand("_ENV"), valueOperand(key), st};
                 s = newNode(L, ts, Kind::Load, std::move(ops));
+                nodes[s].flags |= kMoved;
             }
             writeReg(L, ts, P, A, s);
             ts.cur.event = s;
@@ -12128,6 +12364,20 @@ int lOptions(lua_State* L)
         if (lua_isnumber(L, -1))
             o.maxExplorations = static_cast<std::size_t>(lua_tointeger(L, -1));
         lua_pop(L, 1);
+        // a fresh T-symbol's limits (TsymState): 0 (or math.huge) is no limit
+        const auto tsymLimit = [&](const char* name, std::uint32_t& field) {
+            lua_getfield(L, 1, name);
+            if (!lua_isnil(L, -1))
+            {
+                const double v = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : -1;
+                if (!(v >= 0) || (v != std::floor(v) && !std::isinf(v)))
+                    luaL_error(L, "symbolic.options: %s is a whole number >= 0 (0: no limit)", name);
+                field = v >= static_cast<double>(kNoTsymLimit) ? 0 : static_cast<std::uint32_t>(v);
+            }
+            lua_pop(L, 1);
+        };
+        tsymLimit("tsym_transfers", o.tsymTransfers);
+        tsymLimit("tsym_csymlimit", o.tsymCsyms);
         lua_getfield(L, 1, "tracepaths");
         if (lua_isnumber(L, -1))
             o.tracePaths = static_cast<int>(lua_tointeger(L, -1));
@@ -12242,6 +12492,10 @@ int lOptions(lua_State* L)
     lua_setfield(L, -2, "maxhistory");
     lua_pushnumber(L, static_cast<double>(o.maxExplorations));
     lua_setfield(L, -2, "maxexplorations");
+    lua_pushnumber(L, static_cast<double>(o.tsymTransfers));
+    lua_setfield(L, -2, "tsym_transfers");
+    lua_pushnumber(L, static_cast<double>(o.tsymCsyms));
+    lua_setfield(L, -2, "tsym_csymlimit");
     return 1;
 }
 
@@ -15122,11 +15376,25 @@ int lStats(lua_State* L)
     lua_setfield(L, -2, "enabled");
     lua_pushnumber(L, static_cast<double>(e.voided));
     lua_setfield(L, -2, "voided");
-    std::size_t poisons = e.slotPoisons.size() + e.regPoisons.size();
+    // history_void and history_forget declarations
+    std::size_t poisons = 0;
+    std::size_t forgets = 0;
+    const auto countMark = [&](const Poison& mark) { ++(mark.mode == kForget ? forgets : poisons); };
+    for (const auto& [where, list] : e.regPoisons)
+        for (const Poison& mark : list)
+            countMark(mark);
+    for (const auto& [where, list] : e.slotPoisons)
+        for (const Poison& mark : list)
+            countMark(mark);
     for (const auto& [object, list] : e.bufferPoisons)
-        poisons += list.size();
+        for (const BufferPoison& mark : list)
+            countMark(mark.poison);
     lua_pushnumber(L, static_cast<double>(poisons));
     lua_setfield(L, -2, "poisons");
+    lua_pushnumber(L, static_cast<double>(forgets));
+    lua_setfield(L, -2, "forgotten");
+    lua_pushnumber(L, static_cast<double>(e.tsymStates.size()));
+    lua_setfield(L, -2, "tsymstates");
     lua_pushnumber(L, static_cast<double>(e.exemptSlots.size() + e.exemptBytes.size()));
     lua_setfield(L, -2, "removed");
     lua_pushnumber(L, static_cast<double>(e.instructions));
@@ -15874,95 +16142,267 @@ int lTsymReset(lua_State* L)
     return 1;
 }
 
-// *** symbolic.rh_poison(location, from, to [, void]) ***
+// *** WHICH WRITE: symbolic.history_void / symbolic.history_forget. ***
 //
-// Poisons history indices `from`..`to` of a location -- a register of the
-// stopped frame (its writes in this activation), {table, key}, or {buffer,
-// offset, width} (the writes whose first bit lies in those bytes) -- including
-// indices not written yet. A C-sym walk that reaches a poisoned write still
-// walks everything behind it and uses it up, but surfaces nothing of the walk
-// (void 0, the default), only what it reached before the poisoned write (void
-// 1), or only what lies behind it (void 2); see Engine::concretizePoisoned.
-// History is native, so every level takes the poison, each in its own history
-// (a register needs the level to be tracking its activation). Returns how many
-// levels took it.
-int lRhPoison(lua_State* L)
+// `index` > 0 is that exact history index; 0 the location's latest write; -n
+// the write n before it. A relative index is resolved against what the level
+// holds now: a register's writes in the stopped activation, a table slot's,
+// and each written bit-slot of a buffer range on its own (a buffer's history
+// is kept by the first bit each write wrote). An exact index may be one not
+// written yet. Returns how many slot histories were marked, and why none was.
+struct HistoryMark
 {
-    const char* routine = "symbolic.rh_poison";
+    int marked = 0;
+    std::string missing;
+};
+
+HistoryMark markHistory(lua_State* L, Engine& e, ThreadState& ts, const SlotArgument& where, std::uint8_t mode,
+    lua_Integer index, const char* routine)
+{
+    HistoryMark out;
+    const auto exact = [&] {
+        return static_cast<std::int32_t>(std::min<lua_Integer>(index, std::numeric_limits<std::int32_t>::max()));
+    };
+    const auto resolve = [&](std::int32_t latest, std::int32_t& at) {
+        if (index > 0)
+        {
+            at = exact();
+            return true;
+        }
+        if (latest < 0)
+        {
+            out.missing = "it has not been written yet; give an exact index (>= 1)";
+            return false;
+        }
+        if (static_cast<lua_Integer>(latest) + index < 0)
+        {
+            out.missing = "its latest write is index " + std::to_string(latest) + ", so " + std::to_string(index)
+                + " is before its first";
+            return false;
+        }
+        at = static_cast<std::int32_t>(latest + index);
+        return true;
+    };
+    switch (where.what)
+    {
+    case 0:
+    {
+        const int reg = stoppedRegisterOf(L, ts, where, routine);
+        // the register's activation, as this level tracks it
+        const int depth = ts.cur.depth;
+        if (!e.enabled || depth < 0 || depth >= static_cast<int>(ts.frames.size()) || ts.frames[depth].closure != ts.cur.closure
+            || ts.frames[depth].base != ts.cur.baseOff || !ts.frames[depth].serial)
+        {
+            out.missing = "the level is not tracking the stopped activation";
+            break;
+        }
+        const std::uint64_t frame = ts.frames[depth].serial;
+        const std::ptrdiff_t slot = ts.cur.baseOff + reg;
+        const Shadow* sh = slot >= 0 && static_cast<std::size_t>(slot) < ts.stack.size() ? &ts.stack[slot] : nullptr;
+        std::int32_t at = 0;
+        if (!resolve(sh && sh->frame == frame ? sh->version : -1, at))
+            break;
+        e.regPoisons[{frame, reg}].push_back({at, at, mode});
+        if (sh && sh->hist && sh->frame == frame && sh->version == at && e.nodes[sh->hist].live)
+            Engine::setPoison(e.nodes[sh->hist], mode);
+        ++out.marked;
+        break;
+    }
+    case 1:
+    {
+        const std::uint32_t id = e.objectFor(&where.object).id;
+        HeapKey k;
+        const bool keyed = makeKey(where.object.value.gc, &where.key, k);
+        const auto it = keyed ? e.slotWrites.find(k) : e.slotWrites.end();
+        const bool current = it != e.slotWrites.end() && it->second.object == id;
+        std::int32_t at = 0;
+        if (!resolve(current ? it->second.version : -1, at))
+            break;
+        e.slotPoisons[{id, e.slotKeyText(&where.key)}].push_back({at, at, mode});
+        if (current && it->second.node && it->second.version == at && e.nodes[it->second.node].live)
+            Engine::setPoison(e.nodes[it->second.node], mode);
+        ++out.marked;
+        break;
+    }
+    case 2:
+    {
+        const std::uint32_t id = e.objectFor(&where.object).id;
+        const std::uint64_t first = static_cast<std::uint64_t>(where.offset) * 8;
+        const std::uint64_t end = first + static_cast<std::uint64_t>(where.width) * 8;
+        BufferHist* h = e.bufferHistFor(L, &where.object, false);
+        const auto declare = [&](std::uint64_t from, std::uint64_t to, std::int32_t at) {
+            BufferPoison b;
+            b.first = from;
+            b.end = to;
+            b.poison = {at, at, mode};
+            e.bufferPoisons[id].push_back(b);
+            if (h)
+                for (const auto& [runFirst, run] : h->runs)
+                    if (run.slot >= from && run.slot < to && run.version == at && run.node && e.nodes[run.node].live)
+                        Engine::setPoison(e.nodes[run.node], mode);
+            ++out.marked;
+        };
+        if (index > 0)
+        {
+            declare(first, end, exact());
+            break;
+        }
+        if (h)
+            for (const auto& [slotBit, latest] : h->versions)
+            {
+                std::int32_t at = 0;
+                if (slotBit >= first && slotBit < end && resolve(latest, at))
+                    declare(slotBit, slotBit + 1, at);
+            }
+        if (!out.marked && out.missing.empty())
+            out.missing = "no byte of it has been written";
+        break;
+    }
+    default:
+        break;
+    }
+    if (out.marked)
+        e.anyPoison = true;
+    return out;
+}
+
+// *** symbolic.history_void(location, mode, index) *** (owner, 2026-10-12,
+// replacing rh_poison)
+//
+// Voids one history index of a location -- a register of the stopped frame
+// (its number or a local's name), {table, key}, or {buffer, offset, width}:
+// `index` as markHistory takes it. A C-sym walk that reaches the voided write
+// still walks everything behind it and uses it up, and surfaces nothing of the
+// walk (mode 0), the history before the voided write without the event (mode
+// 1), or the same with the event (mode 2); see Engine::concretizePoisoned.
+// History is native, so every level takes it, each in its own history (a
+// register needs the level to be tracking its activation). Returns how many
+// levels took it.
+int lHistoryVoid(lua_State* L)
+{
+    const char* routine = "symbolic.history_void";
     const SlotArgument where = slotArgument(L, 1, routine, false);
-    const lua_Integer from = luaL_checkinteger(L, 2);
-    const double last = luaL_checknumber(L, 3);
-    const lua_Integer mode = luaL_optinteger(L, 4, 0);
-    if (from < 0 || last < static_cast<double>(from))
-        luaL_error(L, "%s: expected 0 <= from <= to (to may be math.huge: every index from `from` on)", routine);
+    const lua_Integer mode = luaL_checkinteger(L, 2);
+    const lua_Integer index = luaL_checkinteger(L, 3);
     if (mode < 0 || mode > 2)
-        luaL_error(L, "%s: void is 0 (surface nothing), 1 (the side before the poisoned write) or 2 (the side after it)", routine);
-    Poison poison;
-    poison.from = static_cast<std::int32_t>(std::min<lua_Integer>(from, std::numeric_limits<std::int32_t>::max()));
-    poison.to = last >= static_cast<double>(std::numeric_limits<std::int32_t>::max()) ? std::numeric_limits<std::int32_t>::max()
-                                                                                       : static_cast<std::int32_t>(last);
-    poison.mode = static_cast<std::uint8_t>(mode + 1);
-    const auto inRange = [&](std::int32_t version) { return version >= poison.from && version <= poison.to; };
+        luaL_error(L, "%s: mode is 0 (void the whole walk), 1 (the history before the voided write, without the event) or 2 "
+                      "(the same, with the event)", routine);
     DebuggerAllocationScope scope(L);
     int applied = 0;
+    std::string missing;
     const std::size_t count = (engine(), levels().size());
     for (std::size_t i = 0; i < count; ++i)
     {
         Engine& e = *levels()[i];
-        ThreadState& ts = apiThread(L, e);
-        switch (where.what)
-        {
-        case 0:
-        {
-            const int reg = stoppedRegisterOf(L, ts, where, routine);
-            // the register's activation, as this level tracks it
-            const int depth = ts.cur.depth;
-            if (!e.enabled || depth < 0 || depth >= static_cast<int>(ts.frames.size()) || ts.frames[depth].closure != ts.cur.closure
-                || ts.frames[depth].base != ts.cur.baseOff || !ts.frames[depth].serial)
-                continue;
-            const std::uint64_t frame = ts.frames[depth].serial;
-            e.regPoisons[{frame, reg}].push_back(poison);
-            const std::ptrdiff_t slot = ts.cur.baseOff + reg;
-            if (slot >= 0 && static_cast<std::size_t>(slot) < ts.stack.size())
-            {
-                const Shadow& sh = ts.stack[slot];
-                if (sh.hist && sh.frame == frame && inRange(sh.version) && e.nodes[sh.hist].live)
-                    Engine::setPoison(e.nodes[sh.hist], poison.mode);
-            }
-            break;
-        }
-        case 1:
-        {
-            const std::uint32_t id = e.objectFor(&where.object).id;
-            e.slotPoisons[{id, e.slotKeyText(&where.key)}].push_back(poison);
-            HeapKey k;
-            if (makeKey(where.object.value.gc, &where.key, k))
-                if (const auto it = e.slotWrites.find(k); it != e.slotWrites.end() && it->second.object == id && it->second.node
-                                                           && inRange(it->second.version) && e.nodes[it->second.node].live)
-                    Engine::setPoison(e.nodes[it->second.node], poison.mode);
-            break;
-        }
-        case 2:
-        {
-            const std::uint32_t id = e.objectFor(&where.object).id;
-            BufferPoison b;
-            b.first = static_cast<std::uint64_t>(where.offset) * 8;
-            b.end = b.first + static_cast<std::uint64_t>(where.width) * 8;
-            b.poison = poison;
-            e.bufferPoisons[id].push_back(b);
-            if (BufferHist* h = e.bufferHistFor(L, &where.object, false))
-                for (const auto& [first, run] : h->runs)
-                    if (run.slot >= b.first && run.slot < b.end && inRange(run.version) && run.node && e.nodes[run.node].live)
-                        Engine::setPoison(e.nodes[run.node], poison.mode);
-            break;
-        }
-        default:
-            break;
-        }
-        e.anyPoison = true;
-        ++applied;
+        const HistoryMark marked = markHistory(L, e, apiThread(L, e), where, static_cast<std::uint8_t>(mode + 1), index, routine);
+        if (marked.marked)
+            ++applied;
+        else if (missing.empty())
+            missing = marked.missing;
     }
+    if (!applied)
+        luaL_error(L, "%s: no write to void: %s", routine, missing.c_str());
     lua_pushinteger(L, applied);
+    return 1;
+}
+
+// *** symbolic.history_forget(LX, location, index) *** (owner, 2026-10-12)
+//
+// Forgets one history index of a location at level LX, `index` as
+// markHistory takes it: a walk that reaches that write sees it as voided and
+// goes no further back on that branch -- for a chain an anti-symbolic-
+// execution script fills with junk. Returns how many slot histories were
+// marked (one, but for a buffer range given a relative index: each written
+// bit-slot of it).
+int lHistoryForget(lua_State* L)
+{
+    const char* routine = "symbolic.history_forget";
+    Engine& e = levelArgument(L, routine);
+    ThreadState& ts = apiThread(L, e);
+    const SlotArgument where = slotArgument(L, 1, routine, false);
+    const lua_Integer index = luaL_checkinteger(L, 2);
+    DebuggerAllocationScope scope(L);
+    const HistoryMark marked = markHistory(L, e, ts, where, kForget, index, routine);
+    if (!marked.marked)
+        luaL_error(L, "%s: no write to forget: %s", routine, marked.missing.c_str());
+    lua_pushinteger(L, marked.marked);
+    return 1;
+}
+
+// *** symbolic.tsym_status(LX, container [, limits]) -> limits | nil ***
+// (owner, 2026-10-12)
+//
+// The T-symbol a container holds at level LX -- a register of the stopped
+// frame, {table, key} or {function, upvalue} -- and its limits:
+// { tsym_csymlimit, tsym_transferlimit } (also [1], [2]), how many C-symbolic
+// events and transfers it has left, math.huge for no limit. Given a table,
+// sets the ones it names first (a count, 0 included, or math.huge); a
+// tsym_csymlimit of 0 takes its T-symbol status away. nil when the container
+// holds no T-symbol.
+int lTsymStatus(lua_State* L)
+{
+    const char* routine = "symbolic.tsym_status";
+    Engine& e = levelArgument(L, routine);
+    ThreadState& ts = apiThread(L, e);
+    const SlotArgument where = slotArgument(L, 1, routine, true);
+    if (!lua_isnoneornil(L, 2) && !lua_istable(L, 2))
+        luaL_error(L, "%s: expected a table of limits or nil", routine);
+    SymId sym = 0;
+    switch (where.what)
+    {
+    case 0:
+        sym = e.slotSym(ts, L, ts.cur.baseOff + stoppedRegisterOf(L, ts, where, routine));
+        break;
+    case 1:
+        sym = e.heapTableRead(hvalue(&where.object), &where.key);
+        break;
+    case 3:
+        sym = e.upvalueSym(ts, L, where.closure, where.upvalue);
+        break;
+    default:
+        luaL_error(L, "%s: a buffer's bytes keep history, not a T-symbol; give a register, {table, key} or {function, upvalue}",
+            routine);
+    }
+    if (!sym)
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+    DebuggerAllocationScope scope(L);
+    TsymState state = e.tsymStateOf(sym);
+    if (lua_istable(L, 2))
+    {
+        const auto field = [&](int index, const char* name, std::uint32_t& out) {
+            lua_rawgeti(L, 2, index);
+            if (lua_isnil(L, -1))
+            {
+                lua_pop(L, 1);
+                lua_getfield(L, 2, name);
+            }
+            if (!lua_isnil(L, -1))
+            {
+                const double v = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : -1;
+                if (!(v >= 0) || (v != std::floor(v) && !std::isinf(v)))
+                    luaL_error(L, "%s: %s is a count >= 0, or math.huge for no limit", routine, name);
+                out = v >= static_cast<double>(kNoTsymLimit) ? kNoTsymLimit : static_cast<std::uint32_t>(v);
+            }
+            lua_pop(L, 1);
+        };
+        field(1, "tsym_csymlimit", state.csyms);
+        field(2, "tsym_transferlimit", state.transfers);
+        state.placed = true;
+        state.off = state.csyms == 0;
+        e.tsymPut(sym, state);
+    }
+    lua_createtable(L, 2, 2);
+    const auto put = [&](std::uint32_t v, int index, const char* name) {
+        lua_pushnumber(L, v == kNoTsymLimit ? HUGE_VAL : static_cast<double>(v));
+        lua_pushvalue(L, -1);
+        lua_rawseti(L, -3, index);
+        lua_setfield(L, -2, name);
+    };
+    put(state.csyms, 1, "tsym_csymlimit");
+    put(state.transfers, 2, "tsym_transferlimit");
     return 1;
 }
 
@@ -16061,10 +16501,12 @@ void pushDelivery(lua_State* L, const Engine& e, std::size_t from, std::size_t t
 
     // *** THE EVENTS, EACH WITH THE EXACT PATHWAY ITS WALK TOOK. *** Every
     // entry the walk went through, in walk order, with its status: surfaced
-    // (the same table as in `entries`), voided or the poisoned write (by
-    // rh_poison: walked and used up, not surfaced), or surfaced past maxoutput.
-    // The history behind them is still there while the callback runs.
-    static const char* const kStatus[] = {"surfaced", "voided", "poisoned", "dropped"};
+    // (the same table as in `entries`), voided or the voided write itself
+    // ("poisoned": by history_void, walked and used up, not surfaced),
+    // surfaced past maxoutput, or forgotten (history_forget: the walk went no
+    // further on that branch). The history behind them is still there while
+    // the callback runs.
+    static const char* const kStatus[] = {"surfaced", "voided", "poisoned", "dropped", "forgotten"};
     lua_createtable(L, static_cast<int>(walks.size()), 0);
     int eventNumber = 0;
     for (const Engine::Walk& walk : walks)
@@ -16096,7 +16538,7 @@ void pushDelivery(lua_State* L, const Engine& e, std::size_t from, std::size_t t
                 lua_pushstring(L, entry.text.c_str());
                 lua_setfield(L, -2, "text");
             }
-            lua_pushstring(L, kStatus[step.status < 4 ? step.status : 0]);
+            lua_pushstring(L, kStatus[step.status < 5 ? step.status : 0]);
             lua_setfield(L, -2, "status");
             if (step.seq == walk.root)
             {
@@ -16319,7 +16761,9 @@ void install(lua_State* L)
     set("csymlist", &lCsymlist);
     set("tsym_remove", &lTsymRemove);
     set("tsym_reset", &lTsymReset);
-    set("rh_poison", &lRhPoison);
+    set("history_void", &lHistoryVoid);
+    set("history_forget", &lHistoryForget);
+    set("tsym_status", &lTsymStatus);
     set("vpc", &lVpc);
     set("symbolize", &lSymbolize);
     set("jcc", &lJcc);

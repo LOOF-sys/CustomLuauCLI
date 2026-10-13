@@ -1198,6 +1198,17 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_budgets_runtime.cmake"
     )
 
+    # Every context -- an xdebug stop, a symbolic callback's -- names the
+    # register each local is in, and a write through either reaches it.
+    add_test(
+        NAME custom-luau-debugger-registers-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-registers-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_registers_runtime.cmake"
+    )
+
     add_test(
         NAME custom-luau-decompile-semantics-runtime
         COMMAND "${CMAKE_COMMAND}"
@@ -1283,6 +1294,17 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_poison_setup.luau"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-poison-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_poison_runtime.cmake"
+    )
+
+    # A T-symbol's limits: options tsym_transfers / tsym_csymlimit and
+    # symbolic.tsym_status, with a path's spending put back.
+    add_test(
+        NAME custom-luau-symbolic-tsymlimits-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-tsymlimits-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_tsymlimits_runtime.cmake"
     )
 
     # *** THIS TEST AND ITS FIXTURES WERE ALL PRESENT AND NEVER RAN. ***

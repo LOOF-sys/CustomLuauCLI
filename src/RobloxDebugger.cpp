@@ -947,55 +947,143 @@ Debugger::Impl* activeImpl()
     return debugger ? debugger->implForCallbacks() : nullptr;
 }
 
+// The stops whose handlers are still running, innermost last. Every record --
+// a local, an upvalue, a register -- and the context itself carry the stop
+// they were built for (__stop). While that stop is open a record's `value` is
+// read from the frame, so a write through one view shows in every other: a
+// local and the register it lives in are one slot, and so are a write stop's
+// `value` and its source register. A write reaches the stopped thread's frame
+// whichever thread the handler writes from. Once the stop has returned its
+// frame is gone, or another call's: a record keeps the value it last read or
+// wrote, and writing it changes only the record.
+struct OpenStop
+{
+    int serial = 0;
+    lua_State* thread = nullptr;
+};
+std::vector<OpenStop> gOpenStops;
+int gStopSerial = 0;
+
+class OpenStopScope
+{
+public:
+    explicit OpenStopScope(lua_State* thread)
+        : serial(++gStopSerial)
+        , size_(gOpenStops.size())
+    {
+        gOpenStops.push_back({serial, thread});
+    }
+    ~OpenStopScope()
+    {
+        close();
+    }
+    OpenStopScope(const OpenStopScope&) = delete;
+    OpenStopScope& operator=(const OpenStopScope&) = delete;
+    void close()
+    {
+        if (gOpenStops.size() > size_)
+            gOpenStops.resize(size_);
+    }
+    const int serial;
+
+private:
+    const std::size_t size_;
+};
+
+// The stopped thread and frame depth of a record whose stop is still open, or
+// null.
+lua_State* openStopOf(lua_State* state, int record, int* depth)
+{
+    const int top = lua_gettop(state);
+    lua_rawgetfield(state, record, "__stop");
+    lua_rawgetfield(state, record, "depth");
+    const bool numbers = lua_isnumber(state, -2) && lua_isnumber(state, -1);
+    const int serial = numbers ? static_cast<int>(lua_tointeger(state, -2)) : 0;
+    *depth = numbers ? static_cast<int>(lua_tointeger(state, -1)) : -1;
+    lua_settop(state, top);
+    if (!numbers || *depth < 0)
+        return nullptr;
+    for (auto stop = gOpenStops.rbegin(); stop != gOpenStops.rend(); ++stop)
+    {
+        if (stop->serial != serial)
+            continue;
+        lua_State* thread = stop->thread;
+        return thread->base_ci + *depth <= thread->ci ? thread : nullptr;
+    }
+    return nullptr;
+}
+
+// The register a record stands for, while its stop is open: a local's or a
+// register's `register`, a write stop's `__valueregister`. Null once the stop
+// has returned, for a record with no register (an upvalue), or when the frame
+// has no such register.
+TValue* openSlot(lua_State* state, int record, lua_State** thread)
+{
+    int depth = -1;
+    lua_State* owner = openStopOf(state, record, &depth);
+    if (!owner)
+        return nullptr;
+    lua_rawgetfield(state, record, "register");
+    if (lua_isnil(state, -1))
+    {
+        lua_pop(state, 1);
+        lua_rawgetfield(state, record, "__valueregister");
+    }
+    const int slot = lua_isnumber(state, -1) ? static_cast<int>(lua_tointeger(state, -1)) : -1;
+    lua_pop(state, 1);
+    CallInfo* ci = owner->base_ci + depth;
+    if (slot < 0 || !ttisfunction(ci->func) || clvalue(ci->func)->isC || slot >= clvalue(ci->func)->l.p->maxstacksize)
+        return nullptr;
+    if (thread)
+        *thread = owner;
+    return ci->base + slot;
+}
+
 // `value` is deliberately not a raw key on any of these tables: Lua only calls
 // __newindex for a key that is absent, so storing it raw would make every
 // write-through silently do nothing. It lives under __value and is served by
-// this __index instead.
+// this __index instead -- from the frame while the stop is open.
 int lValueProxyIndex(lua_State* state)
 {
     const char* key = lua_tostring(state, 2);
-    if (key && std::strcmp(key, "value") == 0)
+    if (!key || std::strcmp(key, "value") != 0)
     {
-        lua_getfield(state, 1, "__value");
+        lua_pushnil(state);
         return 1;
     }
-    lua_pushnil(state);
+    if (const TValue* slot = openSlot(state, 1, nullptr))
+    {
+        lua_checkstack(state, 2);
+        luaC_threadbarrier(state);
+        setobj2s(state, state->top, slot);
+        state->top++;
+        // what the record reads once its stop has returned
+        lua_pushvalue(state, -1);
+        lua_rawsetfield(state, 1, "__value");
+        return 1;
+    }
+    lua_rawgetfield(state, 1, "__value");
     return 1;
 }
 
-// The frame a record came from, as an absolute depth. A relative level would go
-// stale the moment the callback pushes its own frames.
-int recordCoordinates(lua_State* state, int recordIndex, int* level, int* index)
-{
-    lua_getfield(state, recordIndex, "depth");
-    const int depth = static_cast<int>(lua_tointeger(state, -1));
-    lua_pop(state, 1);
-    lua_getfield(state, recordIndex, "index");
-    *index = static_cast<int>(lua_tointeger(state, -1));
-    lua_pop(state, 1);
-
-    const int current = static_cast<int>(state->ci - state->base_ci);
-    *level = current - depth;
-    return *index > 0 && *level >= 0;
-}
-
-int lLocalRecordNewIndex(lua_State* state)
+// A local, a register, and a write stop's `value` are each one register of
+// the stopped frame, written directly while the stop is open.
+int lSlotNewIndex(lua_State* state)
 {
     const char* key = lua_tostring(state, 2);
     if (key && std::strcmp(key, "value") == 0)
     {
-        int level = 0;
-        int index = 0;
-        if (recordCoordinates(state, 1, &level, &index))
+        lua_State* owner = nullptr;
+        if (TValue* slot = openSlot(state, 1, &owner))
         {
-            lua_pushvalue(state, 3);
-            lua_setlocal(state, level, index); // pops the value it stores
+            luaC_threadbarrier(owner);
+            setobj(owner, slot, state->base + 2);
         }
+        lua_pushvalue(state, 3);
+        lua_rawsetfield(state, 1, "__value");
+        return 0;
     }
-    if (key && std::strcmp(key, "value") == 0)
-        lua_pushliteral(state, "__value");
-    else
-        lua_pushvalue(state, 2);
+    lua_pushvalue(state, 2);
     lua_pushvalue(state, 3);
     lua_rawset(state, 1);
     return 0;
@@ -1006,83 +1094,26 @@ int lUpvalueRecordNewIndex(lua_State* state)
     const char* key = lua_tostring(state, 2);
     if (key && std::strcmp(key, "value") == 0)
     {
-        int level = 0;
-        int index = 0;
-        if (recordCoordinates(state, 1, &level, &index))
+        int depth = -1;
+        lua_rawgetfield(state, 1, "index");
+        const int index = lua_isnumber(state, -1) ? static_cast<int>(lua_tointeger(state, -1)) : 0;
+        lua_pop(state, 1);
+        if (lua_State* owner = openStopOf(state, 1, &depth); owner && index > 0)
         {
-            lua_Debug info{};
-            if (lua_getinfo(state, level, "f", &info) != 0)
+            CallInfo* ci = owner->base_ci + depth;
+            if (ttisfunction(ci->func))
             {
-                const int functionIndex = lua_gettop(state);
+                lua_checkstack(state, 2);
+                luaC_threadbarrier(state);
+                setobj2s(state, state->top, ci->func);
+                state->top++;
                 lua_pushvalue(state, 3);
-                lua_setupvalue(state, functionIndex, index);
-                lua_remove(state, functionIndex);
+                lua_setupvalue(state, -2, index);
+                lua_pop(state, 1);
             }
         }
-    }
-    if (key && std::strcmp(key, "value") == 0)
-        lua_pushliteral(state, "__value");
-    else
-        lua_pushvalue(state, 2);
-    lua_pushvalue(state, 3);
-    lua_rawset(state, 1);
-    return 0;
-}
-
-int lRegisterRecordNewIndex(lua_State* state)
-{
-    const char* key = lua_tostring(state, 2);
-    if (key && std::strcmp(key, "value") == 0)
-    {
-        int level = 0;
-        int index = 0;
-        if (recordCoordinates(state, 1, &level, &index) && state->ci - level >= state->base_ci)
-        {
-            CallInfo* ci = state->ci - level;
-            const int count = static_cast<int>(ci->top - ci->base);
-            if (index >= 1 && index <= count)
-            {
-                // The stack is a GC root, so writing a register needs no barrier.
-                setobj(state, ci->base + (index - 1), state->base + 2);
-            }
-        }
-    }
-    if (key && std::strcmp(key, "value") == 0)
-        lua_pushliteral(state, "__value");
-    else
-        lua_pushvalue(state, 2);
-    lua_pushvalue(state, 3);
-    lua_rawset(state, 1);
-    return 0;
-}
-
-// Assigning `context.value` during a write stop rewrites the value the pending
-// store is about to commit. The register belongs to the interrupted frame, which
-// is still live below the callback's own frames, so it is reached through the
-// recorded depth rather than the current base.
-int lContextNewIndex(lua_State* state)
-{
-    const char* key = lua_tostring(state, 2);
-    if (key && std::strcmp(key, "value") == 0)
-    {
-        lua_getfield(state, 1, "__valueregister");
-        const bool haveRegister = lua_isnumber(state, -1);
-        const int slot = haveRegister ? static_cast<int>(lua_tointeger(state, -1)) : -1;
-        lua_pop(state, 1);
-
-        lua_getfield(state, 1, "depth");
-        const int depth = static_cast<int>(lua_tointeger(state, -1));
-        lua_pop(state, 1);
-
-        if (haveRegister && slot >= 0 && depth > 0 && state->base_ci + depth <= state->ci)
-        {
-            CallInfo* ci = state->base_ci + depth;
-            if (ci->base + slot < ci->top)
-                setobj(state, ci->base + slot, state->base + 2);
-        }
-        lua_pushliteral(state, "__value");
         lua_pushvalue(state, 3);
-        lua_rawset(state, 1);
+        lua_rawsetfield(state, 1, "__value");
         return 0;
     }
     lua_pushvalue(state, 2);
@@ -1143,17 +1174,47 @@ void pushFrames(lua_State* state, int startLevel)
     }
 }
 
-// Named locals of one frame. Assigning a record's `value` writes the local.
-void pushLocals(lua_State* state, int level)
+// A Lua frame's prototype, and the pc lua_getlocal reads its locals at. Null
+// for a C frame.
+Proto* frameProto(CallInfo* ci, int* pc)
+{
+    if (!ttisfunction(ci->func) || clvalue(ci->func)->isC || !clvalue(ci->func)->l.p)
+        return nullptr;
+    Proto* proto = clvalue(ci->func)->l.p;
+    *pc = pcRel(ci->savedpc, proto);
+    return proto;
+}
+
+// Named locals of one frame, each with the register it lives in. Assigning a
+// record's `value` writes the local.
+//
+// *** A LOCAL'S NUMBER IS NOT ITS REGISTER, NOR ITS DECLARATION ORDER. ***
+// lua_getlocal numbers the locals active at the pc in the order the compiler
+// listed them, which is the order their scopes END: inside `do local z ... end`
+// z is local 1 and the function's first parameter local 2, while z lives in R4.
+// Code is written in locals and an instruction names registers, so each local
+// says its register (`registers[register + 1]` is the same slot) and each
+// register the local it holds.
+void pushLocals(lua_State* state, int level, int stop)
 {
     lua_newtable(state);
+    int pc = 0;
+    Proto* proto = level >= 0 && state->ci - level >= state->base_ci ? frameProto(state->ci - level, &pc) : nullptr;
     int written = 0;
     for (int index = 1; index <= 255; ++index)
     {
         const char* name = lua_getlocal(state, level, index);
         if (!name)
             break;
-        lua_createtable(state, 0, 5);
+        lua_createtable(state, 0, 8);
+        // the same lookup lua_getlocal made, for the register it read
+        if (const LocVar* variable = proto ? luaF_getlocal(proto, index, pc) : nullptr)
+        {
+            lua_pushinteger(state, variable->reg);
+            lua_setfield(state, -2, "register");
+        }
+        lua_pushinteger(state, stop);
+        lua_setfield(state, -2, "__stop");
         lua_pushinteger(state, index);
         lua_setfield(state, -2, "index");
         lua_pushinteger(state, level);
@@ -1167,7 +1228,7 @@ void pushLocals(lua_State* state, int level)
         lua_setfield(state, -2, "__value");
         lua_pushboolean(state, 1);
         lua_setfield(state, -2, "live");
-        pushRecordMetatable(state, kLocalRecordMeta, &lLocalRecordNewIndex);
+        pushRecordMetatable(state, kLocalRecordMeta, &lSlotNewIndex);
         lua_setmetatable(state, -2);
         lua_remove(state, -2);
         lua_rawseti(state, -2, ++written);
@@ -1245,7 +1306,7 @@ int lContextGetLocals(lua_State* state)
         pushDeclaredLocals(state, 1);
         return 1;
     }
-    pushLocals(state, level);
+    pushLocals(state, level, static_cast<int>(lua_tointeger(state, lua_upvalueindex(2))));
     return 1;
 }
 
@@ -1265,7 +1326,7 @@ int lContextSetLocal(lua_State* state)
     return 1;
 }
 
-void pushUpvalues(lua_State* state, int level)
+void pushUpvalues(lua_State* state, int level, int stop)
 {
     lua_newtable(state);
     lua_Debug info{};
@@ -1287,6 +1348,8 @@ void pushUpvalues(lua_State* state, int level)
         lua_setfield(state, -2, "depth");
         lua_pushstring(state, *name ? name : "");
         lua_setfield(state, -2, "name");
+        lua_pushinteger(state, stop);
+        lua_setfield(state, -2, "__stop");
         lua_pushvalue(state, -2);
         lua_setfield(state, -2, "__value");
         pushRecordMetatable(state, kUpvalueRecordMeta, &lUpvalueRecordNewIndex);
@@ -1297,27 +1360,67 @@ void pushUpvalues(lua_State* state, int level)
     lua_remove(state, functionIndex);
 }
 
-void pushRegisters(lua_State* state, int level)
+void pushRegisters(lua_State* state, int level, int stop)
 {
     lua_newtable(state);
     if (level < 0 || state->ci - level < state->base_ci)
         return;
     CallInfo* ci = state->ci - level;
-    const int count = static_cast<int>(ci->top - ci->base);
+    int pc = 0;
+    Proto* proto = frameProto(ci, &pc);
+    // A Lua frame's registers are its prototype's maxstacksize. A step hook
+    // sets the frame's top LUA_MINSTACK past the stack's (29 slots for a
+    // function of 7 registers), and the slots above the frame's held whatever
+    // was last there -- the handler's own strings from earlier stops among
+    // them -- so they are not the frame's and are not listed.
+    int count = static_cast<int>(ci->top - ci->base);
+    if (proto)
+        count = std::min(count, static_cast<int>(proto->maxstacksize));
+    else if (level > 0)
+        count = std::min(count, static_cast<int>((ci + 1)->func - ci->base));
+
+    // The local each register holds at the frame's pc, numbered as
+    // lua_getlocal and context.locals number them.
+    std::vector<std::pair<int, const LocVar*>> holder(std::max(count, 0), {0, nullptr});
+    if (proto)
+    {
+        int number = 0;
+        for (int index = 0; index < proto->sizelocvars; ++index)
+        {
+            const LocVar& variable = proto->locvars[index];
+            if (pc < variable.startpc || pc >= variable.endpc)
+                continue;
+            ++number;
+            if (variable.reg < count)
+                holder[variable.reg] = {number, &variable};
+        }
+    }
+
     for (int index = 0; index < count; ++index)
     {
-        lua_createtable(state, 0, 4);
+        lua_createtable(state, 0, 8);
         lua_pushinteger(state, index + 1);
         lua_setfield(state, -2, "index");
+        lua_pushinteger(state, index);
+        lua_setfield(state, -2, "register");
         lua_pushinteger(state, level);
         lua_setfield(state, -2, "level");
         lua_pushinteger(state, static_cast<int>(state->ci - state->base_ci) - level);
         lua_setfield(state, -2, "depth");
+        lua_pushinteger(state, stop);
+        lua_setfield(state, -2, "__stop");
+        if (const LocVar* variable = holder[index].second; variable && variable->varname)
+        {
+            lua_pushlstring(state, getstr(variable->varname), variable->varname->len);
+            lua_setfield(state, -2, "name");
+            lua_pushinteger(state, holder[index].first);
+            lua_setfield(state, -2, "localindex");
+        }
         lua_checkstack(state, 1);
         setobj2s(state, state->top, ci->base + index);
         state->top++;
         lua_setfield(state, -2, "__value");
-        pushRecordMetatable(state, kRegisterRecordMeta, &lRegisterRecordNewIndex);
+        pushRecordMetatable(state, kRegisterRecordMeta, &lSlotNewIndex);
         lua_setmetatable(state, -2);
         lua_rawseti(state, -2, index + 1);
     }
@@ -1778,6 +1881,8 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     // The context, its closures and whatever the callback builds are the
     // debugger's -- see kDebuggerMemoryCategory.
     DebuggerAllocationScope allocation(state);
+    // closed before an exit() unwinds, below
+    OpenStopScope openStop(state);
     ++watch.hits;
     ++session.fireDepth;
     const bool wasInCallback = session.inCallback;
@@ -1859,6 +1964,8 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     lua_setfield(state, context, "depth");
     lua_pushinteger(state, sourceLevel);
     lua_setfield(state, context, "__sourcelevel");
+    lua_pushinteger(state, openStop.serial);
+    lua_setfield(state, context, "__stop");
     lua_pushthread(state);
     lua_setfield(state, context, "thread");
 
@@ -1867,11 +1974,11 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     // whole context is built from sourceLevel instead.
     pushFrames(state, sourceLevel);
     lua_setfield(state, context, "frames");
-    pushLocals(state, sourceLevel);
+    pushLocals(state, sourceLevel, openStop.serial);
     lua_setfield(state, context, "locals");
-    pushUpvalues(state, sourceLevel);
+    pushUpvalues(state, sourceLevel, openStop.serial);
     lua_setfield(state, context, "upvalues");
-    pushRegisters(state, sourceLevel);
+    pushRegisters(state, sourceLevel, openStop.serial);
     lua_setfield(state, context, "registers");
 
     // The function that was stopped at, so a callback never has to work out a
@@ -1888,7 +1995,8 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
 
     const int stoppedDepth = static_cast<int>(state->ci - state->base_ci) - sourceLevel;
     lua_pushinteger(state, stoppedDepth);
-    lua_pushcclosure(state, &lContextGetLocals, "context.getlocals", 1);
+    lua_pushinteger(state, openStop.serial);
+    lua_pushcclosure(state, &lContextGetLocals, "context.getlocals", 2);
     lua_setfield(state, context, "getlocals");
     lua_pushinteger(state, stoppedDepth);
     lua_pushcclosure(state, &lContextSetLocal, "context.setlocal", 1);
@@ -2000,7 +2108,7 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     if (decorate)
         decorate(state, context);
 
-    pushRecordMetatable(state, kContextMeta, &lContextNewIndex);
+    pushRecordMetatable(state, kContextMeta, &lSlotNewIndex);
     lua_setmetatable(state, context);
 
     debuggerGetRef(state, watch.callbackRef);
@@ -2120,6 +2228,7 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     session.inCallback = wasInCallback;
     --session.fireDepth;
     --gDebuggerCallbackDepth;
+    openStop.close();
 
     if (session.exitRequested && session.deferExit)
     {

@@ -284,7 +284,7 @@ changes a live local.
 | `aux` | the following AUX word, only on two-word instructions, else `nil` |
 | `env` | the running closure's environment (writable) |
 | `fn`, `stacklevel`, `depth` | the stopped function, the level raw `debug.info` needs for it, its absolute depth |
-| `frames`, `locals`, `upvalues`, `registers` | the frame, numbered from the stopped frame |
+| `frames`, `locals`, `upvalues`, `registers` | the frame, numbered from the stopped frame; each local names its register and each register the local it holds (see [Locals and registers](#locals-and-registers)) |
 | `getlocals(fn)`, `setlocal(fn, i, v)` | read/write locals, live or from a prototype |
 | `globals`, `registry`, `thread`, `traceback`, `report` | the surrounding state; `report` is what the last `resume(t)` passed |
 | `callee`, `calleename`, `calleepath`, `args`, `namecall` | call stops |
@@ -316,7 +316,8 @@ write whose real key was a string. Nothing raises and nothing is `nil`.
 Two further traps, both of which have cost real time here:
 
 * **`registers` and `constants` are 1-based, and their entries are records.**
-  Register `N` is `registers[N + 1]`, and the value is its `__value` field.
+  Register `N` is `registers[N + 1]` (its `register` field is `N`), and the
+  value is its `value` field.
   Indexing with the raw operand returns an unrelated entry rather than an error.
 * **The watch fires *before* the instruction executes.** On a write that is what
   you want -- `R[a]` already holds the value about to be stored. On a **read**
@@ -344,7 +345,7 @@ first reads as "this program has no local debug info":
 
 | | Shape |
 |---|---|
-| `context.locals`, `context.getlocals(level)` | an **array of records**: `name`, `index`, `level`, `depth`, `__value`, `live` |
+| `context.locals`, `context.getlocals(level)` | an **array of records**: `name`, `index`, `register`, `level`, `depth`, `value`, `live` |
 | `debug.getlocals(level or fn)` | the values, plus `n`, **also keyed by name** |
 
 So a context local is `ctx.locals[i].name` and `ctx.locals[i].__value` -- not
@@ -355,6 +356,53 @@ which is an error and both of which look like missing names.
 `context.getlocals(n)` takes a **frame level** counted from the stopped frame,
 so `getlocals(1)` is the caller. That is the cheap way to walk outward: the
 callback fires once and reads several frames, rather than watching more events.
+
+### Locals and registers
+
+(The owner, 2026-10-12.) Code is written in locals; an instruction names
+registers (`context.a`, `b`, `c`, `aux`). Every context -- an `xdebug` stop, a
+`symbolic` callback's -- says which register each local is in:
+
+| record | fields |
+|---|---|
+| `context.locals[i]` | `name`, `index` (= `i`, the number `lua_getlocal` and `context.setlocal` use), `register` (its register: `registers[register + 1]` is the same slot), `value` |
+| `context.registers[N + 1]` | `register` (= `N`), `value`, and when a local lives in it at this instruction, `name` and `localindex` (`locals[localindex]` is that local) |
+
+```lua
+for _, l in ipairs(context.locals) do
+    if l.name == "key" then l.value = 0 end          -- the register it lives in
+end
+local r = context.registers[context.a + 1]           -- what this instruction writes
+print(r.name or "a temporary", r.value)
+```
+
+- **A local's number is neither its register nor its declaration order.**
+  `lua_getlocal` numbers the locals active at the instruction in the order the
+  compiler listed them, which is the order their scopes **end**: inside
+  `do local z = ... end`, `z` is local 1 and the function's first parameter
+  local 2, while `z` is in R4. Find a local by `name`, never by position.
+- **A local appears from the instruction after its initializer.** On the
+  instruction that computes `local x = a + b`, the register it writes has no
+  name yet; on the next, it is `x`.
+- **One slot, every view.** While the stop is open, a record's `value` is read
+  from the frame, so a write through any view shows in all of them: a local and
+  its register, and a write stop's `context.value` and its source register
+  (`MARK = y` stores register `y`, so rewriting its `value` rewrites `y`). A
+  write reaches the stopped thread's frame whichever thread the handler writes
+  from (a coroutine of its own included).
+- **After the stop.** A record kept past its stop keeps the value it last read
+  or wrote; writing it changes only the record. The frame is gone by then, or
+  another call is at that depth. (Before 2026-10-12 a kept local record wrote
+  into whatever frame was at its depth.)
+- **Only the frame's registers.** `registers` has the prototype's
+  `maxstacksize` entries. (A step hook sets the frame's top `LUA_MINSTACK`
+  past the stack's -- 29 slots for a function of 7 registers -- and the
+  slots above the frame's were listed too, holding whatever was last there,
+  the handler's own strings from earlier stops among them.)
+
+`tests/debugger_registers_runtime.cmake` checks the pairing at every
+instruction of a function and in a callbacks probe's context, and writes
+through each view.
 
 
 ## Control flow
@@ -1343,7 +1391,7 @@ Built afresh for each stop (in the debugger's memory category):
 | `fn` | the stopped function |
 | `thread` | the stopped thread |
 | `frames` | `{ level, source, line, name, what }` per frame, outward from the stopped one |
-| `locals`, `upvalues`, `registers` | records of the stopped frame (`registers[N + 1]` is register `N`); assigning a record's `value` writes the local/upvalue/register |
+| `locals`, `upvalues`, `registers` | records of the stopped frame (`registers[N + 1]` is register `N`); a local carries its `register`, a register the `name` and `localindex` of the local it holds; assigning a record's `value` writes the local/upvalue/register while the stop is open (see [Locals and registers](#locals-and-registers)) |
 | `constants` | the prototype's constants (1-based) |
 | `instruction`, `a`, `b`, `c`, `aux` | the raw instruction word, its operand bytes, its AUX word (two-word instructions only; a double, so bit 31 stays positive) |
 | `env` | the stopped closure's environment, as the same full-access proxy `xdebug.getfenv()` returns |
@@ -1618,7 +1666,7 @@ end)
 invisible to the guest in every mode — see
 [The engine's invisibility](#the-engines-invisibility).
 
-Every routine but `levels`, `profile`, `profiled` and `rh_poison` names a **VM
+Every routine but `levels`, `profile`, `profiled` and `history_void` names a **VM
 level** first, `LX`: 1 is the outermost VM, 2 a VM that VM runs, and so on —
 see [VM levels](#vm-levels-nested-vms). Each level is its own engine; a
 setup with one VM only ever says `1`.
@@ -2050,8 +2098,9 @@ end)
   [`csymcb`](#symboliccsymcblx-callback--previous-callback) for when it is
   called and what it is handed.
 - **What is not per level.** `profile`/`profiled` profile native table traffic,
-  which is the same at every level (it is L1's profiler). `rh_poison` poisons
-  native history, so every level takes it, each in its own history.
+  which is the same at every level (it is L1's profiler). `history_void` voids
+  a write of native history, so every level takes it, each in its own history
+  (`history_forget` is per level).
 
 `tests/symbolic_levels_runtime.cmake` runs a VM inside a VM: L1's callback
 finds the inner register file in L1's vwrite `R[2] := {}` — before the store
@@ -2334,8 +2383,10 @@ nothing skipped or repeated:
 went through, in walk order — the event first — each with `status`:
 `"surfaced"` (it is in the output; the same table as in `entries`),
 `"voided"` (walked and used up, but kept from the output by a
-[poison](#symbolicrh_poisonlocation-from-to--void--count)), `"poisoned"` (the
-poisoned write itself) or `"dropped"` (surfaced past `maxoutput`). An entry's
+[voided write](#symbolichistory_voidlocation-mode-index--count)), `"poisoned"` (the
+voided write itself), `"forgotten"` (a [forgotten](#symbolichistory_forgetlx-location-index--count)
+write: the walk went no further back on that branch) or `"dropped"` (surfaced
+past `maxoutput`). An entry's
 `operands` say which earlier states it read (`register`/`version`, `slot`,
 `history`, `seq`), so the pathway is the chain itself, step by step. A vread or
 vwrite entry also has `object` (the table or buffer itself, while it lives) and
@@ -2411,8 +2462,11 @@ instruction before its handlers run — that T-sym is in a register now, and if
 the program stores it back into the slot it is T-sym there again, as storage.
 Remove a slot before the first instruction that reads it, and a register once
 it holds the value (`tests/symbolic_poison_runtime.cmake`). Where removing the
-T-sym is not enough, [`rh_poison`](#symbolicrh_poisonlocation-from-to--void--count)
-takes the junk out of the walks instead.
+T-sym is not enough, [`history_void`](#symbolichistory_voidlocation-mode-index--count) and
+[`history_forget`](#symbolichistory_forgetlx-location-index--count) take the junk out of the walks instead,
+and [`tsym_status`](#symbolictsym_statuslx-container--limits--limits--nil) and the `tsym_transfers` and
+`tsym_csymlimit` [options](#symbolicoptionslx--table--current-options) bound how far a T-symbol
+spreads.
 
 #### `symbolic.tsym_reset(LX)` → count
 
@@ -2442,44 +2496,134 @@ print of a value read from the context is an event before the reset and not
 after it (register and table slot alike), a fresh read is T-sym again, and a
 coroutine's own T-sym register and table slot outlive the main thread's reset.
 
-#### `symbolic.rh_poison(location, from, to [, void])` → count
 
-**Purpose.** Poison history indices `from`..`to` of a location — its writes
-numbered as `symbolic.history` numbers them, `to` may be `math.huge`, and
-indices not written yet are poisoned too: a register of the stopped frame (its
-number or a local's name; its writes in this activation), `{table, key}`, or
-`{buffer, offset, width}` (the writes whose first bit lies in those bytes).
+#### `symbolic.tsym_status(LX, container [, limits])` → limits | nil
 
-When a C-sym walk reaches a poisoned write it still walks everything behind it
-to the end and uses it up — a later walk stops there, as at anything
-C-symbolized — but what it surfaces is split there. The **before** side is what
-the walk reached before the poisoned write: nearer the event. The **after**
-side is what it reached only past it: computed farther back in history.
+(The owner, 2026-10-12.) **Purpose.** Read or change the limits of the
+T-symbol a container holds at level `LX`: a register of the stopped frame (its
+number or a local's name), `{table, key}` or `{function, upvalue}`. A buffer's
+bytes keep history, not a T-symbol, and are refused.
 
-| `void` | surfaced |
-|---|---|
-| `0` (the default) | nothing of the walk: the event is gone from the output |
-| `1` | the before side only |
-| `2` | the after side only |
+**T-symbol limits.** A T-symbol comes from a C-symbolic read — a read of a
+vreg or of vcontext — and every such read makes a fresh one, with the limits
+the [options](#symbolicoptionslx--table--current-options) give (`tsym_transfers`, `tsym_csymlimit`;
+0 is no limit):
 
-The poisoned write itself never is. A side met by several poisons surfaces only
-if all of them let it: the before side when every poison it meets has void 1,
-a poison's after side when that poison has void 2 and every poison met behind
-it void 1. History is native, so **every level takes the poison**, each in its
-own history (a register needs the level to be tracking its activation); it
-returns how many levels did. `stats(LX).voided` counts the entries walks used up
-without surfacing, `stats(LX).poisons` the poisons; the level's
-[callback](#symboliccsymcblx-callback--previous-callback) sees every step of a
-walk with its status.
+- **Transfers.** An operation that makes a new T-symbol from T-symbols
+  (arithmetic, a concatenation, a call's results, a load through a table that
+  came out of one, ...) takes one transfer from each of them that has one left,
+  and the new one starts with the most any of them has left. Made only from
+  T-symbols with none left, its result is no T-symbol (its history stays, and
+  walks still reach it). **Moving a value is not an operation on it**: a MOVE,
+  GETUPVAL or GETVARARGS (a `move` entry), a store into a table slot and the
+  load back by a concrete table and key, a return — the value is the same
+  T-symbol, with the same limits, so passing a value to a function or keeping
+  it in a table costs nothing, and the `moves` option changes nothing.
+- **C-symbolic events.** Each C-symbolic event takes one from every T-symbol
+  it read. One with none left is a T-symbol no more, in every container holding
+  it: a later read of it is concrete. A T-symbol made from others starts with
+  the most events any of them had left.
+- **Explorations.** What a jcc path or a callback probe takes from a T-symbol
+  is put back with everything else when the path ends.
+
+`limits` is `{ tsym_csymlimit, tsym_transferlimit }` — by name or as `[1]`,
+`[2]` — the events and transfers left, each a count or `math.huge` for no
+limit. **Unlike the options, 0 here means none left**: a `tsym_csymlimit` of 0
+takes the T-symbol status away, a `tsym_transferlimit` of 0 leaves the
+T-symbol as it is but makes nothing from it a T-symbol. A field left out is
+not changed; `nil` changes nothing. It returns the limits after the change,
+both ways (`state.tsym_csymlimit`, `state[1]`), or `nil` when the container
+holds no T-symbol. A value moved to another register shares its source's
+limits, so reading or setting either is the same.
 
 ```lua
--- the walk of whatever reads scratch.t: show what led to the store, not
--- the junk computed before it
-symbolic.rh_poison({ scratch, "t" }, 0, math.huge, 1)
+symbolic.options(1, { tsym_transfers = 3 })
+-- in a handler, once `key` holds a value read from the VM's context:
+print(symbolic.tsym_status(1, "key").tsym_transferlimit)  --> 3
+symbolic.tsym_status(1, "key", { tsym_transferlimit = 0 }) -- nothing made from it is symbolic
 ```
 
-`tests/symbolic_poison_runtime.cmake` poisons a table slot with each `void` and
-a register by name, and checks what each walk surfaced and what it voided.
+`tests/symbolic_tsymlimits_runtime.cmake` checks transfers running out along a
+chain, events running out, a second read of the same vcontext slot starting
+fresh, a value kept in a table and loaded back costing nothing, an explored
+path's spending put back, and `tsym_status` reading, setting and refusing.
+
+#### `symbolic.history_void(location, mode, index)` → count
+
+(The owner, 2026-10-12; it replaces `rh_poison`, whose ranges and before/after
+sides are gone.) **Purpose.** Void one history index of a location: a register
+of the stopped frame (its number or a local's name; its writes in this
+activation), `{table, key}`, or `{buffer, offset, width}` (the writes whose
+first bit lies in those bytes). `index` is:
+
+| `index` | the write |
+|---|---|
+| `> 0` | that exact history index, as `symbolic.history` numbers it — one not written yet included |
+| `0` | the location's latest write |
+| `-n` | the write `n` before the latest |
+
+A relative index is resolved when the call is made, against what the level
+holds then (a buffer range: each written bit-slot of it on its own, since a
+buffer's history is kept by the first bit each write wrote). Index 0 itself —
+a location's first write — is named `0` while it is the latest and `-n` after.
+A relative index that names no write raises: `symbolic.history_void: no write
+to void: it has not been written yet; give an exact index (>= 1)`, or `...: its
+latest write is index 0, so -1 is before its first`.
+
+When a C-sym walk reaches the voided write it still walks everything behind it
+to the end and uses it up — a later walk stops there, as at anything
+C-symbolized — but surfaces only this:
+
+| `mode` | surfaced |
+|---|---|
+| `0` | nothing of the walk: the event is gone from the output |
+| `1` | the history before the voided write — what it was computed from — without the event |
+| `2` | the same, with the event |
+
+The voided write itself never surfaces, nor anything the walk reached between
+it and the event. Several met by one walk: a mode 0 anywhere voids the whole
+walk; the history before a voided write surfaces unless another voided write
+lies behind it (then only the farthest one's does); the event surfaces only
+when every voided write the walk met is mode 2. Any other `mode` raises.
+
+History is native, so **every level takes it**, each in its own history (a
+register needs the level to be tracking its activation); it returns how many
+levels did, and raises when none could. `stats(LX).voided` counts the entries
+walks used up without surfacing, `stats(LX).poisons` the voided indices; the
+level's [callback](#symboliccsymcblx-callback--previous-callback) sees every step of a walk with its
+status.
+
+```lua
+-- whatever reads scratch.t: keep what the stored value was computed from and
+-- the event, not the junk between the store and it
+symbolic.history_void({ scratch, "t" }, 2, 0)
+```
+
+#### `symbolic.history_forget(LX, location, index)` → count
+
+(The owner, 2026-10-12.) **Purpose.** Break a history chain an
+anti-symbolic-execution script fills with junk. The location and `index` are
+`history_void`'s; it applies at level `LX` only. A walk that reaches the
+forgotten write sees it as voided — it does not surface, `stats(LX).voided`
+counts it, its pathway status is `"forgotten"` — and **goes no further back on
+that branch**: nothing behind it is walked, used up or surfaced by that walk,
+and the history the forgotten write held on to is let go. The rest of the walk
+is untouched. The host has to forget the right write: what lies behind it is
+gone from every walk that passes through it. Returns how many slot histories
+it marked (1; for a buffer range given a relative index, each written bit-slot
+of it), and raises like `history_void` when the index names no write.
+`stats(LX).forgotten` counts the forgotten indices.
+
+```lua
+-- the junk loop wrote R7 a million times before the value the VM uses:
+-- its history ends at that value's write
+symbolic.history_forget(1, 7, 0)
+```
+
+`tests/symbolic_poison_runtime.cmake` voids a table slot's latest write with
+each `mode` and a register's by name, forgets the slot's, and checks what each
+walk surfaced, voided and never walked, and that bad modes and indices are
+refused.
 
 #### `symbolic.vpc(LX, location [, vfunction])` → true
 
@@ -2515,6 +2659,8 @@ location, because then closure *values* resolve too (`closure(F7)` in
 | `callbacknest` | `0` | inside a callback probe, how many levels of the callbacks it registers are probed in turn: `0` only the ones the run registers (`symbolic.callbacks`' `cb_nested_max`) |
 | `callbackjccnest` | `0` | inside a callback probe, how many levels of its jumps are explored: `0` none (`symbolic.callbacks`' `jcc_nested_max`) |
 | `maxexplorations` | `0` | stop exploring after this many (0 = no limit) |
+| `tsym_transfers` | `0` | how many times a fresh T-symbol (a vread) may make a new one: each operation that makes a T-symbol from it takes one, and the new one starts with what it left; moving a value is no transfer. `0` (or `math.huge`): no limit. See [`tsym_status`](#symbolictsym_statuslx-container--limits--limits--nil) |
+| `tsym_csymlimit` | `0` | in how many C-symbolic events a fresh T-symbol may take part before it is one no more; what is made from it carries what it has left. `0` (or `math.huge`): no limit |
 | `tracepaths` | `0` | record each exploration's first N instructions (`pc OPCODE depth=d -> callee`) in `explored()[i].trace` (`true` = 256) |
 | `skipimpure` | `true` | on an exploration, an impure call is replaced by a stub returning nothing; `false` ends the path there instead |
 | `userdatareads` | `true` | an exploration may index userdata; `false` ends the path at the first one |
@@ -2777,7 +2923,7 @@ R3/17: load(global tostring)[1]!->call(tostring, R4/17[1])[2]!
 state (a register, a slot, a buffer run) is not counted. It is shown while the
 entry is in memory. `*` marks a T-sym entry (a value of the virtual program),
 `!` one already C-symbolized (where a walk now stops), `~` one a walk used up
-but a [poison](#symbolicrh_poisonlocation-from-to--void--count) kept from the
+but a [voided write](#symbolichistory_voidlocation-mode-index--count) kept from the
 output (shown with what lies behind it until the level's
 [callback](#symboliccsymcblx-callback--previous-callback) has seen the walk),
 and `[?]` a state written by something the engine did not see. A register of an activation other than the
@@ -2942,7 +3088,7 @@ which argument it was), `proto`, `pc`, `vpc`, `explored`
 
 #### `symbolic.stats(LX)` / `symbolic.clear(LX)`
 
-`stats(LX)` → `{ level, enabled, voided, poisons, removed, instructions, nodes, live, symbolized, dropped,
+`stats(LX)` → `{ level, enabled, voided, poisons, forgotten, tsymstates, removed, instructions, nodes, live, symbolized, dropped,
 heapshadows, containers, explorations, threads, historynodes, rcfreed,
 reclaims, held, gctime, livebytes, spilled, spilledbytes, segments,
 segmentloads, loadedbytes, slots, buffers, bufferruns, outputsegments,
@@ -2964,8 +3110,10 @@ Luau heap (`luaheap`) and the host's part of it (`luahost`), the host's
 collections (`hostcollections`, `hostfreed`, `hostgctime`; see
 [Invisibility](#invisibility)) and the guest's buffers (see
 [Memory and the disk](#the-model)); `stats(LX, "heap")` also walks the heaps. `voided` counts the entries
-walks used up without surfacing ([`rh_poison`](#symbolicrh_poisonlocation-from-to--void--count)),
-`poisons` the poisons the level holds, `removed` the slots and buffers
+walks used up without surfacing ([`history_void`](#symbolichistory_voidlocation-mode-index--count),
+[`history_forget`](#symbolichistory_forgetlx-location-index--count)), `poisons` the voided indices the level
+holds and `forgotten` the forgotten ones, `tsymstates` how many T-symbols carry
+[limits](#symbolictsym_statuslx-container--limits--limits--nil), `removed` the slots and buffers
 [`tsym_remove`](#symbolictsym_removelx-location---count) took out of its context.
 `clear(LX)` drops the level's output and its exploration records
 (registrations and live symbols stay); its callback starts again from nothing.
@@ -3533,7 +3681,8 @@ callee's code (which follows it in the log, as the callee ran).
 | `symbolic-jccnest` | `jcc(LX, count, 0, jcc_nested_max)` at 0, 1 and 2 explores exactly as deep as it may (0: the run's own jumps only), each side not taken a nested `if not (<what held>) then ... end`, and the program is unchanged |
 | `symbolic-jcccb` | the jcc callback: `true` explores as configured, `false` nothing, `{limit, cb_nested_max, jcc_nested_max}` for a failed key check (found with `csymlist`) runs the program behind it to its end and is asked again on the path with the limits it gave; `"!"` inverts the key check on the run (the guest prints its program's output, the entry is `inverted`, the listing says so) and a comparison only `__lt` decides (the negated comparison runs); `csymlist` by position and by `last`, from 0, matches `symbolized` |
 | `symbolic-levels` | a VM inside a VM: L2 declared from inside L1's `csymcb` callback, from L1's vwrite of the inner register file (`object`, `key`, `rawvalue`, before the store runs); each level's output names only its own context (L1: the 27 dispatch jumps; L2: the inner program's one jump and two prints); each callback gets every entry once, each on exactly one event's pathway; real mode per level; `decompile(2)` is the inner program and prints what the guest printed; levels are made in order and every routine names one |
-| `symbolic-poison` | `tsym_remove` takes a junk slot out of a level's context (no vread, vwrite or format call left) and a register out of T-sym (its print is no event); `rh_poison` on a table slot with `void` 0, 1 and 2 and on a register by name surfaces exactly the walk's whole, before or after side; the callback sees each walk's full pathway by status, and `history` the voided part (`~`) while it runs |
+| `symbolic-poison` | `tsym_remove` takes a junk slot out of a level's context (no vread, vwrite or format call left) and a register out of T-sym (its print is no event); `history_void` on a table slot's latest write with `mode` 0, 1 and 2 and on a register's by name surfaces nothing, the history before the write, or that and the event; `history_forget` on the slot's ends the walk there; bad modes and indices are refused; the callback sees each walk's full pathway by status, and `history` the voided part (`~`) while it runs |
+| `symbolic-tsymlimits` | `tsym_transfers` 2 ends a chain at its third link while moves (passing a value to print, a table store and load back) cost nothing; `tsym_csymlimit` 2 ends a T-symbol after its second event; a second vread is fresh; an explored path's spending is put back; `tsym_status` reads, sets and refuses |
 | `symbolic-repeat` | a flat VM (a virtual call only moves the pc): its function and its loop are rebuilt from repeated blocks, a jcc before the function's code stays above the call, copies back to back with no jcc are two calls, registers are the VM's shared state; the listing, run, prints what the program printed; at `minblock` 30 nothing repeats and it still does; decompile's second result is the same reconstruction as assembly (`F1:` once, `CALL F1` at its four copies, the loop between `LOOP` and `ENDLOOP`, `main:`) |
 | `symbolic-callbacks` | callback inspection: probes, a branch inside one, the nesting limit, a probe that raises, the empty callback; `callbacks(0)` probes nothing |
 | `symbolic-cbthread` | a probe runs on a thread of its own (its jump is asked about off the registering thread, with only the function's closure on its stack), called with what the callbacks callback returned and with the constant it changed, both for the probe only; `cb_nested_max` and `jcc_nested_max` each gate their kind, on `jcc` paths and in probes |
@@ -3544,6 +3693,7 @@ callee's code (which follows it in the log, as the callee ran).
 | `debugger-lifecycle` | `end`/`onend` for finished, errored and suspended threads; `fend` once, after deferred work; `fexit` calling `fend` with its reason |
 | `symbolic-realmode` | `vmexit`/`vmenter`: every real-mode instruction an event as it ran, its writes indexed continuously and leading nowhere, nothing outside real mode reaching into it |
 | `symbolic-luraphshape` | a toy VM shaped like Luraph 14.7: a self-patched opcode and constant read as code (`"code"`; the control run without it shows the symbolic dispatch), the vpc rule on a wrapper suspended in `pcall(interpreter)` when the engine was enabled (its activation has a serial; its helper's `...` is not its argument), a helper's concrete count staying concrete, and a virtual function the host enters twice as a metamethod being both runs, each with its return; the listing parses; `only = { main }` keeps the other function's events out while main's statements stay |
+| `debugger-registers` | every local of a stopped frame names its register and the register names it back, at each instruction and in a callbacks probe's context, with no slot past the frame's; a write through a local, a register, a coroutine and a write stop's `value` reaches the one slot; a record kept past its stop writes nothing |
 | `debugger-stealth` | the guest cannot observe the engine (338 observations) |
 | `hook-live-frame` | a function hooked while it runs (from a callee, or suspended in a coroutine) finishes as itself and later calls reach the hook; inside a debugger hook, `debug.info(2, "f")` is the function that called the hooked one |
 | `hook-forward` | a concealed hook on each of `getfenv`, `setfenv`, `debug.info`, `debug.getinfo`, `debug.traceback`, `error`, `assert` that forwards `orig(...)` leaves the guest's output unchanged |

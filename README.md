@@ -197,8 +197,11 @@ took -- before that history is let go. Each level is its own engine,
 with its own T-sym, events and output, so `symbolic.decompile(2)` is the inner
 program alone. `symbolic.tsym_remove(LX, ...)` takes junk out of a level's
 T-sym, `symbolic.tsym_reset(LX)` clears the calling thread's (for the next
-nested VM on a clean slate), and `symbolic.rh_poison(...)` voids what a walk
-surfaces past a poisoned history index. `xdebug.fire_event(instance, ...)` fires
+nested VM on a clean slate), `symbolic.history_void(...)` voids what a walk
+surfaces past one history index and `symbolic.history_forget(LX, ...)` ends a
+walk's branch there, and `symbolic.options(LX, { tsym_transfers = n,
+tsym_csymlimit = n })` with `symbolic.tsym_status(LX, ...)` bound how far a
+T-symbol spreads. `xdebug.fire_event(instance, ...)` fires
 an event the program connected, as the engine would,
 `xdebug.set_readonly_property(instance, member, value)` sets any member, and
 `xdebug.interrupt(thread | nil, cb)` stops one thread or all of them, wherever
