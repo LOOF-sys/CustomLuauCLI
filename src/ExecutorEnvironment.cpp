@@ -1,4 +1,5 @@
 #include "ExecutorEnvironment.hpp"
+#include "CustomLuauHost.h"
 #include "HttpClient.hpp"
 #include "VmCapture.hpp"
 #include "RobloxDebugger.hpp"
@@ -88,6 +89,10 @@ constexpr const char* kWorkspaceRoot = "workspace";
 // way a script can manufacture a C closure, so it is the only exclusion such a
 // log needs. Set when the executor surface is installed.
 const void* gForwardClosureFunction = nullptr;
+// The C hook trampoline and the registry key of its hook table, for
+// executorHookedByHost (outside the Impl, whose members it cannot name).
+lua_CFunction gCHookTrampolineFunction = nullptr;
+const char* gHookTableKeyName = nullptr;
 
 // Set from --no-sandbox. Lifts the ./workspace confinement for the file
 // routines; see useRealFiles() below for who can reach them at all.
@@ -928,6 +933,17 @@ struct ExecutorEnvironment::Impl
         }
         lua_pop(state, 1);
 
+        // Each of these stands for the guest's own function and calls it in
+        // its own frame: the frame is the guest's in Luau's call limits
+        // (src/luau_patch/CustomLuauHost.h), though the closure is the
+        // debugger's.
+        for (const lua_CFunction f : {&lStealthDebugInfo, &lStealthTraceback, &lStealthGetfenv, &lStealthSetfenv,
+                 &lStealthError, &lStealthAssert})
+            custom_luau_markguestfacing(f);
+        // ...and the C hook trampoline is the host's, in whatever closure.
+        custom_luau_markhostfunction(&lCHookTrampoline);
+        gCHookTrampolineFunction = &lCHookTrampoline;
+        gHookTableKeyName = kHookTableKey;
         setFunction("debug.info", &lStealthDebugInfo, true);
         setFunction("debug.getinfo", &lStealthDebugInfo, true);
         setFunction("debug.traceback", &lStealthTraceback, true);
@@ -2620,6 +2636,17 @@ struct ExecutorEnvironment::Impl
         lua_gettable(state, -2);
         if (!lua_isfunction(state, -1))
             return raiseLuaError(state, "hook dispatch found no hook");
+        // *** A HOOK THE DEBUGGER MADE COSTS THE GUEST ONE FRAME, THIS ONE. ***
+        // (D5) This trampoline is the host's (custom_luau_markhostfunction), so
+        // a hook the guest installed costs it its own body and original. A
+        // debugger's hook body is the host's, and so is the original it calls
+        // -- a copy made in the debugger's memory category -- so with this
+        // frame the host's too, a hooked C function cost the guest NO frame,
+        // where unhooked it costs one: a loader recursing to the limit went one
+        // level deeper. Measured with newproxy hooked: "1=ok" against the
+        // client's "1=overflow".
+        if (custom_luau_hostclosure(static_cast<const Closure*>(lua_topointer(state, -1))))
+            custom_luau_guestframe(state);
         lua_insert(state, 1);
         lua_pop(state, 2);
         lua_call(state, argc, LUA_MULTRET);
@@ -4446,6 +4473,28 @@ ExecutorEnvironment::Impl* ExecutorEnvironment::Impl::gHookOwner = nullptr;
 bool executorIsForwardedClosure(const void* function) noexcept
 {
     return function != nullptr && function == gForwardClosureFunction;
+}
+
+bool executorHookedByHost(lua_State* state, const void* closure)
+{
+    Closure* cl = static_cast<Closure*>(const_cast<void*>(closure));
+    if (!cl || !cl->isC || !gCHookTrampolineFunction || cl->c.f != gCHookTrampolineFunction)
+        return false;
+    if (!lua_checkstack(state, 2))
+        return false;
+    lua_getfield(state, LUA_REGISTRYINDEX, gHookTableKeyName);
+    if (!lua_istable(state, -1))
+    {
+        lua_pop(state, 1);
+        return false;
+    }
+    setclvalue(state, state->top, cl);
+    state->top++;
+    lua_rawget(state, -2);
+    const bool host = lua_isfunction(state, -1)
+        && custom_luau_hostclosure(static_cast<const Closure*>(lua_topointer(state, -1)));
+    lua_pop(state, 2);
+    return host;
 }
 
 ExecutorEnvironment::ExecutorEnvironment(

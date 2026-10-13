@@ -8,9 +8,11 @@
 # game.PlaceId, the part's ClassName and Name, and a member the part does not
 # have, with xdebug.set_readonly_property.
 #
-#   - fire_event answers the member it fires and queues it: nothing runs until
-#     the stop has returned; then each handler runs, in order, on a thread of
-#     its own with nothing of what fired it on its stack (debug.info(2, "f") is
+#   - fire_event answers the member it fires and queues it for the Roblox
+#     scheduler (D3, 2026-10-12): nothing runs until the program's thread has
+#     given the scheduler its turn -- here, at its end -- never between two of
+#     its instructions; then each handler runs, in order, on a thread of its
+#     own with nothing of what fired it on its stack (debug.info(2, "f") is
 #     nil); a ValueBase's Changed passes its Value; a Part's Changed passes the
 #     property named and fires that property's own signal; a signal can be
 #     fired itself
@@ -47,14 +49,6 @@ set(expected "[fire]\tEvent
 [bad]\tfalse\txdebug.fire_event: expected an Instance or an RBXScriptSignal, got number
 [bad]\tfalse\txdebug.set_readonly_property: expected an Instance, got table
 [queued]
-event\ta\t1\ttrue\ttrue
-client event\tr1\tr2
-invoke\t21
-client invoke\t5\ttrue
-value changed\thello
-part changed\tName
-name signal
-part changed\tSize
 after fire
 placeid\t4242\tnumber
 classname\tFake
@@ -65,8 +59,16 @@ name signal
 name\tMine
 write classname\tfalse\tUnable to assign property ClassName. Property is read only
 classname\tFake
+event\ta\t1\ttrue\ttrue
+client event\tr1\tr2
+invoke\t21
+client invoke\t5\ttrue
+value changed\thello
+part changed\tName
+name signal
+part changed\tSize
 ")
 if(NOT stdout STREQUAL expected)
     message(FATAL_ERROR "fire_event / set_readonly_property:\n--- expected\n${expected}--- got\n${stdout}\n${stderr}")
 endif()
-message(STATUS "debugger fire_event: every event kind fires after the stop, each handler on its own thread; set_readonly_property sets any member")
+message(STATUS "debugger fire_event: every event kind fires at the scheduler's next step, each handler on its own thread; set_readonly_property sets any member")

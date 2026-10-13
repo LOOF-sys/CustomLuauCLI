@@ -1,4 +1,5 @@
 #include "SymbolicEngine.hpp"
+#include "CustomLuauHost.h"
 
 #include "Ast.hpp"
 #include "AstPasses.hpp"
@@ -1066,6 +1067,8 @@ struct Snapshot
     std::vector<UpVal*> open;
     std::vector<std::ptrdiff_t> openSlots; // the stack slot each of `open` refers to
     unsigned short nCcalls = 0, baseCcalls = 0;
+    // the host's C calls and overflow marks (src/luau_patch/CustomLuauHost.h)
+    void* userdata = nullptr;
     std::uint8_t status = 0;
     bool isactive = false;
     int cachedslot = 0;
@@ -2069,7 +2072,8 @@ class EntryLog
 public:
     static constexpr std::size_t npos = SeqIndex::npos;
 
-    std::uint64_t memoryBytes = 1536ull << 20;
+    std::uint64_t memoryBytes = 1400ull << 20;
+    std::uint64_t writeBufferBytes = 100ull << 20;
     std::uint64_t segmentBytes = 50ull << 20;
     std::uint64_t readInBytes = 100ull << 20;
     // the directory the segment files go in; empty: they cannot be stored
@@ -2227,8 +2231,14 @@ private:
     // Past the budget, the oldest of what can go goes to disk: the segments
     // but the one being written first, then the index -- its runs of seqs,
     // then its pages of where each entry is and of its thread.
+    // *** THE WRITE BUFFER. *** (owner, 2026-10-12) Segments past the budget
+    // are not written one at a time as the budget is reached: they are held
+    // until `writeBufferBytes` more (100 MB) have gathered, then written
+    // together, down to the budget -- the disk sees large writes, seldom.
     void keepToBudget()
     {
+        if (refused_ || heldBytes() < memoryBytes + writeBufferBytes)
+            return;
         while (!refused_ && heldBytes() >= memoryBytes)
         {
             while (firstInMemory_ < segments_.size() && segments_[firstInMemory_].stored)
@@ -2545,23 +2555,28 @@ struct Options
     // `horizon` entries is cut. 0 (the default): no horizon.
     std::uint64_t horizon = 0;
     // *** HISTORY IS STORED TO DISK PAST A MEMORY BUDGET. *** At most `memory`
-    // bytes of history are in memory (owner, 2026-10-12: 1.5 GB, plus 100 MB
-    // of history read back, `readIn`; 1 GB + 50 MB on 2026-10-11, then no
-    // limit, then this): every entry slot, live or free, and what the live
-    // ones hold. Near the budget the oldest entries go to disk, in segments of
-    // `spillSegment` bytes, read back through a ReadIn region.
-    std::uint64_t memory = 1536ull << 20;
+    // bytes of history are in memory (owner, 2026-10-12: 1.4 GB, with a 100 MB
+    // write buffer, `writeBuffer`, and 100 MB of history read back, `readIn`;
+    // 1.5 GB + 100 MB earlier that day; 1 GB + 50 MB on 2026-10-11, then no
+    // limit): every entry slot, live or free, and what the live ones hold.
+    // Near the budget the oldest entries go to disk, in segments of
+    // `spillSegment` bytes, through a write buffer of `writeBuffer` bytes (the
+    // segment file's own, flushed whole), read back through a ReadIn region.
+    std::uint64_t memory = 1400ull << 20;
     bool spill = true;
     std::uint64_t spillSegment = 50ull << 20;
+    std::uint64_t writeBuffer = 100ull << 20;
     // History read back from disk is held apart from `memory`, in a read-in
     // region of this many bytes (1 MB chunks, least recently used out).
     std::uint64_t readIn = 100ull << 20;
     // *** THE C-SYMBOLIC OUTPUT GOES TO DISK TOO. *** (owner, 2026-10-12) In
     // segments of `outputSegment` bytes: past `outputMemory` bytes in memory
-    // (1.5 GB, as history: its segments and its indexes) the oldest segment is
-    // written out; read back through its own read-in region of
-    // `outputReadIn` bytes (100 MB, 1 MB chunks).
-    std::uint64_t outputMemory = 1536ull << 20;
+    // (1.4 GB, as history: its segments and its indexes) and a write buffer of
+    // `outputWriteBuffer` more (100 MB), the oldest segments are written out
+    // together, down to the budget; read back through its own read-in region
+    // of `outputReadIn` bytes (100 MB, 1 MB chunks).
+    std::uint64_t outputMemory = 1400ull << 20;
+    std::uint64_t outputWriteBuffer = 100ull << 20;
     std::uint64_t outputSegment = 50ull << 20;
     std::uint64_t outputReadIn = 100ull << 20;
     std::string spillDir;
@@ -3042,6 +3057,8 @@ struct Engine
 
     std::uint64_t instructions = 0;
     std::uint64_t nodesCreated = 0;
+    // chains maxhistory cut (cutHistory)
+    std::uint64_t historyCuts = 0;
     std::uint64_t emitted = 0;
     // The result index of the symbol the last slot/heap read returned.
     std::uint16_t lastPart = 0;
@@ -3529,20 +3546,13 @@ struct Engine
                 history = std::max(history, nodes[from].history);
         }
         n.history = history + 1;
-        if (opt.maxHistory && n.history > opt.maxHistory)
+        const bool cut = opt.maxHistory && n.history > opt.maxHistory;
+        if (cut && spec.active)
         {
-            // A chain this long is cut here: this node becomes an origin, so
-            // concretization stays bounded and the graph stays collectable.
+            // On a path the chain behind is the run's, which a path must not
+            // change: this node becomes the origin (a path is short).
             for (Operand& operand : n.operands)
-            {
-                const SymId from = operand.sym ? operand.sym : operand.hist;
-                if (!from)
-                    continue;
-                operand.text = "#" + std::to_string(nodes[from].seq);
-                operand.sym = 0;
-                operand.hist = 0;
-                operand.lazy = false;
-            }
+                cutOperand(operand);
             n.history = 1;
         }
         for (const Operand& operand : n.operands)
@@ -3550,10 +3560,86 @@ struct Engine
             ref(operand.sym);
             ref(operand.hist);
         }
+        if (cut && !spec.active)
+            for (int round = 0; round < 8 && nodes[id].history > opt.maxHistory; ++round)
+                cutHistory(id);
         // Nothing refers to it yet: kept only if something comes to.
         queueZero(id);
         ++sinceGc;
         ++nodesCreated;
+    }
+
+    // An input made an origin: named by its entry's seq, linked no more.
+    void cutOperand(Operand& operand)
+    {
+        const SymId from = operand.sym ? operand.sym : operand.hist;
+        if (!from)
+            return;
+        operand.text = "#" + std::to_string(nodes[from].seq);
+        operand.sym = 0;
+        operand.hist = 0;
+        operand.lazy = false;
+    }
+
+    // *** A CHAIN TOO DEEP LOSES ITS TAIL, NOT ITS HEAD. *** (owner,
+    // 2026-10-12; E2) The node just made used to become the origin, so all of
+    // the chain behind it went: the listing of a 99,999-step accumulation was
+    // one vwrite of one origin. Now the chain is cut half of maxhistory back
+    // from its newest node, following the deepest input: the node there
+    // becomes the origin -- its inputs named by seq, as an origin's are, and
+    // let go so what is behind it can be freed -- and the depths from it to the
+    // newest are counted again. A walk then sees between half of maxhistory and
+    // maxhistory of the newest entries, and the next cut is half of maxhistory
+    // away, so each costs its length once.
+    void cutHistory(SymId head)
+    {
+        const std::uint32_t keep = std::max<std::uint32_t>(1, opt.maxHistory / 2);
+        const auto deepestInput = [&](SymId at) {
+            SymId deepest = 0;
+            for (const Operand& operand : nodes[at].operands)
+            {
+                const SymId from = operand.sym ? operand.sym : operand.hist;
+                if (from && from < nodes.size() && nodes[from].live && !nodes[from].concrete
+                    && (!deepest || nodes[from].history > nodes[deepest].history))
+                    deepest = from;
+            }
+            return deepest;
+        };
+        std::vector<SymId> path{head};
+        while (path.size() < keep)
+        {
+            const SymId next = deepestInput(path.back());
+            if (!next)
+                break;
+            path.push_back(next);
+        }
+        Node& tail = nodes[path.back()];
+        std::vector<SymId> released;
+        for (Operand& operand : tail.operands)
+        {
+            if (operand.sym)
+                released.push_back(operand.sym);
+            if (operand.hist)
+                released.push_back(operand.hist);
+            cutOperand(operand);
+        }
+        tail.history = 1;
+        // newest last: each node's depth from its inputs, as newNode counts it
+        for (std::size_t i = path.size() - 1; i-- > 0;)
+        {
+            Node& n = nodes[path[i]];
+            std::uint32_t history = 0;
+            for (const Operand& operand : n.operands)
+            {
+                const SymId from = operand.sym ? operand.sym : operand.hist;
+                if (from && from < nodes.size() && nodes[from].live && !nodes[from].concrete)
+                    history = std::max(history, nodes[from].history);
+            }
+            n.history = history + 1;
+        }
+        for (const SymId id : released)
+            unref(id);
+        ++historyCuts;
     }
 
     // Returns whether the entry was kept (not past maxoutput).
@@ -3573,6 +3659,7 @@ struct Engine
     {
         e.thread = outputThreadOf(emitL);
         output.memoryBytes = opt.outputMemory;
+        output.writeBufferBytes = opt.outputWriteBuffer;
         output.segmentBytes = opt.outputSegment;
         output.readInBytes = opt.outputReadIn;
         if (!output.directory)
@@ -4426,6 +4513,9 @@ struct Engine
         store.file = openFile(path, "w+b");
         if (!store.file)
             return false;
+        // the write buffer: records reach the disk in writes this large (a read
+        // of this segment flushes it first, loadSpilled)
+        std::setvbuf(store.file, nullptr, _IOFBF, static_cast<std::size_t>(std::clamp<std::uint64_t>(opt.writeBuffer, 4096, 1ull << 30)));
         store.segments.push_back(path);
         store.size = 0;
         return true;
@@ -6214,6 +6304,7 @@ struct Engine
         }
         snap.nCcalls = L->nCcalls;
         snap.baseCcalls = L->baseCcalls;
+        snap.userdata = L->userdata;
         snap.status = L->status;
         snap.isactive = L->isactive;
         snap.cachedslot = L->cachedslot;
@@ -6295,6 +6386,7 @@ struct Engine
         L->base = L->stack + snap.base;
         L->nCcalls = snap.nCcalls;
         L->baseCcalls = snap.baseCcalls;
+        L->userdata = snap.userdata;
         L->status = snap.status;
         L->isactive = snap.isactive;
         L->cachedslot = snap.cachedslot;
@@ -6822,6 +6914,7 @@ struct Engine
     }
     void speculativeCallPolicy(lua_State* L, ThreadState& ts, Closure* callee, const TValue* calleeValue, int funcReg,
         int objectReg, int nargs, bool namecall);
+    bool specMayRun(lua_State* L, Builtin kind, const std::function<const TValue*(int)>& argAt, int argCount, int nest);
 };
 
 // The levels, L1 first. Like the single engine before them they live until the
@@ -7830,72 +7923,8 @@ void Engine::speculativeCallPolicy(lua_State* L, ThreadState& ts, Closure* calle
         const int reg = funcReg + 1 + i;
         return reg < funcReg + 1 + nargs ? L->base + reg : nullptr;
     };
-    switch (kind)
-    {
-    case Builtin::Pure:
-    case Builtin::Unpack:
-    case Builtin::Select:
-    case Builtin::Rawget:
-    case Builtin::Assert:
-    case Builtin::DebugGetLocal:
-    case Builtin::DebugGetLocals:
-    case Builtin::DebugGetStack:
-    case Builtin::DebugGetUpvalue:
-    case Builtin::DebugGetUpvalues:
+    if (specMayRun(L, kind, argAt, nargs + (namecall ? 1 : 0), 0))
         return;
-    case Builtin::DebugSetLocal:
-    case Builtin::DebugSetStack:
-        // a register of this thread's stack: the snapshot covers it
-        return;
-    case Builtin::DebugSetUpvalue:
-    {
-        const TValue* f = argAt(0);
-        const TValue* i = argAt(1);
-        if (!f || !i || !ttisfunction(f) || clvalue(f)->isC || !(ttisnumber(i) || ttisinteger(i)))
-            return;
-        Closure* cl = clvalue(f);
-        const int index = (ttisnumber(i) ? static_cast<int>(nvalue(i)) : static_cast<int>(i->value.l)) - 1;
-        if (index < 0 || index >= cl->nupvalues)
-            return;
-        TValue* ur = &cl->l.uprefs[index];
-        if (ttisupval(ur))
-        {
-            UpVal* uv = upvalue(ur);
-            if (uv->v == &uv->u.value || uv->v < L->stack || uv->v >= L->stack + L->stacksize)
-                snapshotUpvalue(uv);
-        }
-        else if (!spec.uprefs.count(ur))
-        {
-            spec.uprefs[ur] = {cl, *ur};
-        }
-        return;
-    }
-    case Builtin::Rawset:
-    case Builtin::Insert:
-    case Builtin::Remove:
-    case Builtin::Setmetatable:
-    case Builtin::MutateFirst:
-    case Builtin::Sort:
-    case Builtin::Clear:
-    case Builtin::Move:
-    case Builtin::BufferWrite:
-    case Builtin::BufferCopy:
-        // Every table and buffer argument, not just the one the call is
-        // documented to write: table.move writes argument 5 only when it is
-        // non-nil and argument 1 otherwise, and an explicit nil fifth argument
-        // (which a Luraph VM passes) made a narrower rule save the wrong one.
-        for (int i = 0; i < nargs + (namecall ? 1 : 0); ++i)
-            if (const TValue* a = argAt(i))
-            {
-                if (ttistable(a))
-                    snapshotTable(hvalue(a));
-                else if (ttisbuffer(a))
-                    snapshotBuffer(bufvalue(a));
-            }
-        return;
-    default:
-        break;
-    }
     // Anything else could reach outside the state the path can restore:
     // the scheduler, the DataModel, the filesystem, the RNG. Do not run it.
     if (!opt.skipImpure)
@@ -7912,6 +7941,115 @@ void Engine::speculativeCallPolicy(lua_State* L, ThreadState& ts, Closure* calle
         setclvalue(L, L->base + funcReg, stub);
     }
     (void)calleeValue;
+}
+
+// Whether a C function may run on a path, called as `kind` with these
+// arguments (argAt(i), 0-based); what it would write is saved first. False:
+// it could reach outside what the path can put back.
+bool Engine::specMayRun(lua_State* L, Builtin kind, const std::function<const TValue*(int)>& argAt, int argCount, int nest)
+{
+    switch (kind)
+    {
+    case Builtin::Pcall:
+    case Builtin::Xpcall:
+    {
+        // *** A PROTECTED CALL RUNS ON A PATH. *** (owner, 2026-10-12) pcall
+        // and xpcall call their function now, whatever follows, so on a path
+        // they are a call like a direct one -- not a callback to explore: a
+        // Lua function is traced as the path's own code, its calls under this
+        // same policy; a C function is decided here as if the path called it
+        // itself, and is replaced by the stub when it may not run (the
+        // protected call then returns true and nothing). xpcall's handler is
+        // decided the same way, for an error the function may raise.
+        const int shift = kind == Builtin::Pcall ? 1 : 2;
+        for (int i = 0; i < shift; ++i)
+        {
+            const TValue* f = argAt(i);
+            if (!f || !ttisfunction(f))
+                continue;
+            Closure* target = clvalue(f);
+            if (!target->isC)
+            {
+                if (target->l.p->memcat == kDebuggerMemoryCategory)
+                    throw SpecAbort{"debugger-code"};
+                continue;
+            }
+            if (target == stub)
+                continue;
+            const auto inner = [&](int j) -> const TValue* { return i == 0 ? argAt(j + shift) : nullptr; };
+            if (nest < 8 && specMayRun(L, builtinOf(target), inner, i == 0 ? std::max(0, argCount - shift) : 0, nest + 1))
+                continue;
+            if (!opt.skipImpure)
+                throw SpecAbort{"impure-call"};
+            if (stub)
+                setclvalue(L, const_cast<TValue*>(f), stub); // f is the argument's register
+        }
+        return true;
+    }
+    case Builtin::Pure:
+    case Builtin::Unpack:
+    case Builtin::Select:
+    case Builtin::Rawget:
+    case Builtin::Assert:
+    case Builtin::DebugGetLocal:
+    case Builtin::DebugGetLocals:
+    case Builtin::DebugGetStack:
+    case Builtin::DebugGetUpvalue:
+    case Builtin::DebugGetUpvalues:
+        return true;
+    case Builtin::DebugSetLocal:
+    case Builtin::DebugSetStack:
+        // a register of this thread's stack: the snapshot covers it
+        return true;
+    case Builtin::DebugSetUpvalue:
+    {
+        const TValue* f = argAt(0);
+        const TValue* i = argAt(1);
+        if (!f || !i || !ttisfunction(f) || clvalue(f)->isC || !(ttisnumber(i) || ttisinteger(i)))
+            return true;
+        Closure* cl = clvalue(f);
+        const int index = (ttisnumber(i) ? static_cast<int>(nvalue(i)) : static_cast<int>(i->value.l)) - 1;
+        if (index < 0 || index >= cl->nupvalues)
+            return true;
+        TValue* ur = &cl->l.uprefs[index];
+        if (ttisupval(ur))
+        {
+            UpVal* uv = upvalue(ur);
+            if (uv->v == &uv->u.value || uv->v < L->stack || uv->v >= L->stack + L->stacksize)
+                snapshotUpvalue(uv);
+        }
+        else if (!spec.uprefs.count(ur))
+        {
+            spec.uprefs[ur] = {cl, *ur};
+        }
+        return true;
+    }
+    case Builtin::Rawset:
+    case Builtin::Insert:
+    case Builtin::Remove:
+    case Builtin::Setmetatable:
+    case Builtin::MutateFirst:
+    case Builtin::Sort:
+    case Builtin::Clear:
+    case Builtin::Move:
+    case Builtin::BufferWrite:
+    case Builtin::BufferCopy:
+        // Every table and buffer argument, not just the one the call is
+        // documented to write: table.move writes argument 5 only when it is
+        // non-nil and argument 1 otherwise, and an explicit nil fifth argument
+        // (which a Luraph VM passes) made a narrower rule save the wrong one.
+        for (int i = 0; i < argCount; ++i)
+            if (const TValue* a = argAt(i))
+            {
+                if (ttistable(a))
+                    snapshotTable(hvalue(a));
+                else if (ttisbuffer(a))
+                    snapshotBuffer(bufvalue(a));
+            }
+        return true;
+    default:
+        return false;
+    }
 }
 
 void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, Proto* p, int funcReg, int nargsField,
@@ -8028,6 +8166,10 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
     if (spec.active && (!callee || callee->isC) && kind == Builtin::None)
         skipped = true;
     speculativeCallPolicy(L, ts, callee, calleeValue, funcReg, objectReg, nargs, namecall);
+    // a protected call whose C function the policy stubbed is that call, stubbed
+    if (spec.active && stub && (kind == Builtin::Pcall || kind == Builtin::Xpcall) && !argValues.empty()
+        && ttisfunction(argValues[0]) && clvalue(argValues[0]) == stub)
+        skipped = true;
 
     P.call = true;
     P.funcSlot = baseOff + funcReg;
@@ -8189,6 +8331,89 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
             }
         }
         break;
+    case Builtin::Move:
+        // *** table.move INTO A DECLARED CONTAINER IS THE VWRITE. *** (owner,
+        // 2026-10-12) a2[t + i] = a1[f + i], as rawset into it is: each slot
+        // of a declared container it writes is a vwrite of the value moved
+        // there -- its T-sym; a vread when a1 is declared too; else concrete,
+        // with the slot's history behind it (objectCall writes the slots'
+        // histories either way) -- and the call is how the VM made them.
+        // Luraph v15 writes a call's results and varargs into its register
+        // file this way. Every value is read before any is written: the copy
+        // is as if at once, overlapping or not.
+        if (argValues.size() >= 4 && ttistable(argValues[0]))
+        {
+            const TValue* src = argValues[0];
+            const TValue* dst = argValues.size() >= 5 && !ttisnil(argValues[4]) ? argValues[4] : src;
+            const double first = argNumber(1, 0);
+            const double last = argNumber(2, -1);
+            const double to = argNumber(3, 0);
+            if (ttistable(dst) && containerOf(L, ts, dst) >= 0 && last >= first && last - first < 4096
+                && first == std::floor(first) && last == std::floor(last) && to == std::floor(to))
+            {
+                struct Moved
+                {
+                    TValue key;
+                    TValue value;
+                    Operand op;
+                };
+                std::vector<Moved> moved;
+                for (double k = first; k <= last; ++k)
+                {
+                    Moved m;
+                    TValue from;
+                    setnvalue(&from, k);
+                    setnvalue(&m.key, to + (k - first));
+                    const TValue* current = luaH_get(hvalue(src), &from);
+                    m.value = *current;
+                    int vid = slotVreg(src, &from);
+                    const int scid = vid < 0 ? slotContainer(L, ts, src, &from) : -1;
+                    if (vid >= 0 || scid >= 0)
+                    {
+                        std::vector<Operand> none;
+                        m.op.sym = makeVRead(L, ts, vid >= 0 ? vid : scid, vid >= 0 ? nullptr : &from, current, std::move(none));
+                        nodes[m.op.sym].flags |= kPlumbing;
+                    }
+                    else if (const SymId s = heapTableRead(hvalue(src), &from))
+                    {
+                        m.op.sym = s;
+                        m.op.part = lastPart;
+                    }
+                    else
+                    {
+                        // the value as it is, its history the write that put
+                        // it in the slot
+                        m.op.text = renderOperandValue(current);
+                        if (const SlotWrite* w = slotWrite(src, &from, current))
+                        {
+                            m.op.hist = w->node;
+                            m.op.histPart = w->part;
+                            m.op.version = w->version;
+                        }
+                    }
+                    if (m.op.sym)
+                    {
+                        m.op.hist = m.op.sym;
+                        m.op.histPart = m.op.part;
+                    }
+                    moved.push_back(std::move(m));
+                }
+                for (Moved& m : moved)
+                {
+                    int vid = slotVreg(dst, &m.key);
+                    const int cid = vid < 0 ? slotContainer(L, ts, dst, &m.key) : -1;
+                    if (vid < 0 && cid < 0)
+                        continue;
+                    plumbing = true;
+                    std::vector<Operand> ops;
+                    if (vid < 0)
+                        ops.push_back(valueOperand(&m.key));
+                    ops.push_back(std::move(m.op));
+                    makeVWrite(L, ts, vid >= 0 ? vid : cid, vid >= 0 ? nullptr : &m.key, &m.value, std::move(ops));
+                }
+            }
+        }
+        break;
     case Builtin::Setmetatable:
     case Builtin::Assert:
         P.explicitResults = true;
@@ -8203,6 +8428,16 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
         P.protectedShift = kind == Builtin::Pcall ? 1 : 2;
         if (!argValues.empty() && ttisfunction(argValues[0]))
             P.protectedTarget = clvalue(argValues[0]);
+        // *** THE VM'S OWN PROTECTED CALL IS PLUMBING. *** (owner, 2026-10-12)
+        // pcall(f, ...) with pcall and f both concrete and f a Lua function --
+        // the VM running its interpreter or a helper, protected -- runs f now,
+        // as a call of f: f's parameters take the arguments' symbols (on
+        // entry, above), what f returns comes back as what f returned (the
+        // status concrete), and there is neither a call event nor a jump on
+        // the status. Called from a vreg it is the virtual program's own
+        // pcall, an ordinary call.
+        if (!calleeOp.sym && !args.empty() && !args[0].sym && !skipped && P.protectedTarget && !P.protectedTarget->isC)
+            plumbing = true;
     }
 
     // The executor's debug library reading or writing a register or an upvalue.
@@ -10817,6 +11052,9 @@ void Engine::explore(lua_State* L, ThreadState& ts, int limit, Budget inner)
     ci->top = ci->base + cur.proto->maxstacksize;
     L->top = ci->top;
     L->global->cb.interrupt = nullptr;
+    // the engine's own call into the path: the host's (CustomLuauHost.h), so
+    // the path has the C calls the program had at the jump
+    custom_luau_sethostccalls(L, custom_luau_hostccalls(L) + 1);
     ++L->nCcalls;
 
     try
@@ -12353,6 +12591,8 @@ int lOptions(lua_State* L)
             lua_pop(L, 1);
         };
         bytes("readin", o.readIn, 4096);
+        bytes("writebuffer", o.writeBuffer, 4096);
+        bytes("outputwritebuffer", o.outputWriteBuffer, 0);
         bytes("outputmemory", o.outputMemory, 4096);
         bytes("outputsegment", o.outputSegment, 4096);
         bytes("outputreadin", o.outputReadIn, 4096);
@@ -12474,6 +12714,10 @@ int lOptions(lua_State* L)
     lua_setfield(L, -2, "spillsegment");
     lua_pushnumber(L, static_cast<double>(o.readIn));
     lua_setfield(L, -2, "readin");
+    lua_pushnumber(L, static_cast<double>(o.writeBuffer));
+    lua_setfield(L, -2, "writebuffer");
+    lua_pushnumber(L, static_cast<double>(o.outputWriteBuffer));
+    lua_setfield(L, -2, "outputwritebuffer");
     lua_pushnumber(L, static_cast<double>(o.outputMemory));
     lua_setfield(L, -2, "outputmemory");
     lua_pushnumber(L, static_cast<double>(o.outputSegment));
@@ -15393,6 +15637,8 @@ int lStats(lua_State* L)
     lua_setfield(L, -2, "poisons");
     lua_pushnumber(L, static_cast<double>(forgets));
     lua_setfield(L, -2, "forgotten");
+    lua_pushnumber(L, static_cast<double>(e.historyCuts));
+    lua_setfield(L, -2, "historycuts");
     lua_pushnumber(L, static_cast<double>(e.tsymStates.size()));
     lua_setfield(L, -2, "tsymstates");
     lua_pushnumber(L, static_cast<double>(e.exemptSlots.size() + e.exemptBytes.size()));
@@ -15505,6 +15751,18 @@ int lStats(lua_State* L)
         lua_setfield(L, -2, "bufferstored");
         lua_pushnumber(L, static_cast<double>(buffers.trims));
         lua_setfield(L, -2, "buffertrims");
+        // every other allocation of the Luau state, the same way
+        const custom_luau::BufferUse luauHeap = custom_luau::heapUse();
+        lua_pushnumber(L, static_cast<double>(luauHeap.inMemory));
+        lua_setfield(L, -2, "luaumemory");
+        lua_pushnumber(L, static_cast<double>(luauHeap.onDisk));
+        lua_setfield(L, -2, "luaudisk");
+        lua_pushnumber(L, static_cast<double>(luauHeap.views));
+        lua_setfield(L, -2, "luauviews");
+        lua_pushnumber(L, static_cast<double>(luauHeap.stored));
+        lua_setfield(L, -2, "luaustored");
+        lua_pushnumber(L, static_cast<double>(luauHeap.trims));
+        lua_setfield(L, -2, "luautrims");
         if (walkHeaps)
         {
             // stats(LX, "heap"): also walk the heaps (slow)

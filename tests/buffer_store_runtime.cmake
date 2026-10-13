@@ -5,7 +5,7 @@
 # (and 20 throwaway ones, so the collector frees them), makes new ones in the
 # file space they left, copies between buffers and
 # through a string, waits for the read-in region to let pages go, and reads
-# every one back. With --buffer-memory 4 --buffer-readin 1 most of them are
+# every one back. With --buffer-memory 4 --buffer-write 1 --buffer-readin 1 most of them are
 # views of the file: the program must print exactly what it prints with every
 # buffer in memory, and the file must be gone after the run.
 if(NOT DEFINED EXECUTABLE OR NOT DEFINED GUEST OR NOT DEFINED SETUP OR NOT DEFINED WORK_DIR)
@@ -31,7 +31,7 @@ function(run out_var)
 endfunction()
 
 run(memory --debugger "${SETUP}" --executor "${GUEST}")
-run(disk --buffer-memory 4 --buffer-readin 1 --debugger "${SETUP}" --executor "${GUEST}")
+run(disk --buffer-memory 4 --buffer-write 1 --buffer-readin 1 --debugger "${SETUP}" --executor "${GUEST}")
 
 foreach(mode memory disk)
     string(FIND "${${mode}}" "[buffers]" at)

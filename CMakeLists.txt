@@ -409,22 +409,46 @@ string(REPLACE "${_luau_buffer_free}" [=[    CustomLuauBufferBlock block(sizebuf
     luaM_freegco(L, b, sizebuffer(b->len), b->memcat, page);
 ]=] _luau_lbuffer_source "${_luau_lbuffer_source}")
 file(WRITE "${_generated_luau_vm_dir}/lbuffer.cpp" "${_luau_lbuffer_source}")
+
+# *** THE HOST'S FRAMES ARE LEFT OUT OF LUAU'S CALL LIMITS. *** (owner,
+# 2026-10-12) Private copies of the pinned VM/src/ldo.cpp, lvmexecute.cpp and
+# lvmutils.cpp count the debugger's and the symbolic engine's call frames and C
+# calls apart: the guest keeps Luau's limits (20,000 frames, 200 nested C
+# calls) on its own frames and calls alone, and the host's are limited at
+# 65,535. See src/luau_patch/CustomLuauHost.h. They also hand the debugger an
+# error a pcall is about to swallow that was raised where the thread could not
+# yield (an Instance's __index), which Luau's debugprotectederror never sees.
+include("${CMAKE_CURRENT_SOURCE_DIR}/src/luau_patch/CustomLuauHostPatch.cmake")
+
 get_target_property(_luau_vm_sources Luau.VM SOURCES)
 set(_custom_luau_vm_sources "")
-set(_removed_luau_lbuffer_source FALSE)
+set(_removed_luau_vm_sources "")
 foreach(_luau_source IN LISTS _luau_vm_sources)
-    if(_luau_source MATCHES "(^|[/\\\\])lbuffer[.]cpp$")
-        set(_removed_luau_lbuffer_source TRUE)
+    if(_luau_source MATCHES "(^|[/\\\\])(lbuffer|ldo|lvmexecute|lvmutils)[.]cpp$")
+        list(APPEND _removed_luau_vm_sources "${CMAKE_MATCH_2}")
     else()
         list(APPEND _custom_luau_vm_sources "${_luau_source}")
     endif()
 endforeach()
-if(NOT _removed_luau_lbuffer_source)
-    message(FATAL_ERROR "Unable to replace Luau's VM/src/lbuffer.cpp")
+list(SORT _removed_luau_vm_sources)
+if(NOT _removed_luau_vm_sources STREQUAL "lbuffer;ldo;lvmexecute;lvmutils")
+    message(FATAL_ERROR "Unable to replace Luau's VM/src lbuffer, ldo, lvmexecute and lvmutils (found: ${_removed_luau_vm_sources})")
 endif()
 set_property(TARGET Luau.VM PROPERTY SOURCES "${_custom_luau_vm_sources}")
-target_sources(Luau.VM PRIVATE "${_generated_luau_vm_dir}/lbuffer.cpp")
-target_include_directories(Luau.VM PRIVATE "${CUSTOM_LUAU_SOURCE_ROOT}/VM/src")
+target_sources(Luau.VM PRIVATE
+    "${_generated_luau_vm_dir}/lbuffer.cpp"
+    "${_generated_luau_vm_dir}/ldo.cpp"
+    "${_generated_luau_vm_dir}/lvmexecute.cpp"
+    "${_generated_luau_vm_dir}/lvmutils.cpp")
+target_include_directories(Luau.VM PRIVATE
+    "${CUSTOM_LUAU_SOURCE_ROOT}/VM/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/luau_patch")
+# Luau compiles its interpreter loop with partial redundancy elimination off
+# (MSVC 2022 regresses it substantially); the private copy keeps that.
+if(MSVC AND MSVC_VERSION GREATER_EQUAL 1924)
+    set_source_files_properties("${_generated_luau_vm_dir}/lvmexecute.cpp"
+        TARGET_DIRECTORY Luau.VM PROPERTIES COMPILE_FLAGS /d2ssa-pre-)
+endif()
 
 set(CUSTOM_LUAU_SOURCES
     src/main.cpp
@@ -545,6 +569,8 @@ if(WIN32)
         crypt32
         # System CSPRNG, for trace ids that are not predictable from each other.
         bcrypt
+        # CUSTOM_LUAU_CRASHDUMP: MiniDumpWriteDump.
+        dbghelp
     )
 endif()
 
@@ -574,7 +600,18 @@ target_include_directories(custom-luau SYSTEM PRIVATE
     "${CUSTOM_LUAU_SOURCE_ROOT}/VM/include"
     "${CUSTOM_LUAU_SOURCE_ROOT}/VM/src"
     "${CUSTOM_LUAU_SOURCE_ROOT}/Common/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/luau_patch"
 )
+
+# *** A 512 MB NATIVE STACK. *** (owner, 2026-10-12) The host's frames and C
+# calls are limited at 65,535 (src/luau_patch/CustomLuauHost.h), and each nested
+# C call is a native recursion of the interpreter -- with the debugger's step
+# hook, about 3.3 KB of native stack. The default 1 MB ran out near 300 (it was
+# the 0xC00000FD of a fire nested in a fire). Reserved address space only: a
+# page is committed when the stack reaches it.
+if(MSVC)
+    target_link_options(custom-luau PRIVATE "/STACK:536870912")
+endif()
 
 target_compile_options(custom-luau PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4>
@@ -1170,6 +1207,16 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
     )
 
     add_test(
+        NAME custom-luau-heap-store-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/heap_store_guest.luau"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/heap_store_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/heap-store-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/heap_store_runtime.cmake"
+    )
+
+    add_test(
         NAME custom-luau-symbolic-storage-runtime
         COMMAND "${CMAKE_COMMAND}"
             "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
@@ -1305,6 +1352,69 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-tsymlimits-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_tsymlimits_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-hostlimits-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-hostlimits-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_hostlimits_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-errorkinds-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-errorkinds-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_errorkinds_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-errmon-frames-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-errmon-frames-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_errmon_frames_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-fire-nesting-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-fire-nesting-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_fire_nesting_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-pcallmove-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-pcallmove-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_pcallmove_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-symbolic-maxhistory-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-maxhistory-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_maxhistory_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-roblox-property-signals-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/roblox_property_signals.lua"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/roblox-property-signals-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/roblox_property_signals_runtime.cmake"
     )
 
     # *** THIS TEST AND ITS FIXTURES WERE ALL PRESENT AND NEVER RAN. ***

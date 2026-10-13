@@ -640,7 +640,8 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
             }
             result.options.decompileKey = static_cast<std::uint8_t>(key);
         }
-        else if (argument == "--buffer-memory" || argument == "--buffer-readin")
+        else if (argument == "--buffer-memory" || argument == "--buffer-write" || argument == "--buffer-readin"
+                 || argument == "--heap-memory" || argument == "--heap-write" || argument == "--heap-readin")
         {
             std::string value;
             std::uint64_t megabytes = 0;
@@ -649,7 +650,13 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
                 result.ok = false;
                 return result;
             }
-            (argument == "--buffer-memory" ? result.options.bufferMemoryMb : result.options.bufferReadInMb) = megabytes;
+            std::uint64_t& target = argument == "--buffer-memory" ? result.options.bufferMemoryMb
+                : argument == "--buffer-write"                    ? result.options.bufferWriteMb
+                : argument == "--buffer-readin"                   ? result.options.bufferReadInMb
+                : argument == "--heap-memory"                     ? result.options.heapMemoryMb
+                : argument == "--heap-write"                      ? result.options.heapWriteMb
+                                                                  : result.options.heapReadInMb;
+            target = megabytes;
         }
         else if (argument == "--decompile-bytecode-out")
         {
@@ -1172,8 +1179,12 @@ void printUsage(const char* executableName)
            "                               treats zero as \"not a real place\" and stops with an empty message.\n"
 
         << "  --debugger [file]            Single-step from the first instruction; [file] is the stop callback script.\n"
-        << "  --buffer-memory <MB>         Guest buffers kept in memory (default 1536); past it they go to a file.\n"
-        << "  --buffer-readin <MB>         How much of the buffers in the file stays read in (default 100).\n"
+        << "  --buffer-memory <MB>         Buffers kept in memory (default 1400); past it they go to a file.\n"
+        << "  --buffer-write <MB>          The newest buffers in the file that stay in memory (default 100).\n"
+        << "  --buffer-readin <MB>         How much more of the buffers in the file stays read in (default 100).\n"
+        << "  --heap-memory <MB>           Every other Luau allocation kept in memory (default 1400); past it, a file.\n"
+        << "  --heap-write <MB>            The newest of the heap in the file that stays in memory (default 100).\n"
+        << "  --heap-readin <MB>           How much more of the heap in the file stays read in (default 100).\n"
         << "  --sandbox                    Enable the Luau sandbox.\n"
         << "  --no-sandbox                 Disable sandbox setup; also lets debugger file writes leave ./workspace.\n"
         << "  --version                    Print application and Luau source versions.\n"

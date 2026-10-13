@@ -24,8 +24,50 @@
 #include <string_view>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <DbgHelp.h>
+#endif
+
 namespace
 {
+#ifdef _WIN32
+// *** CUSTOM_LUAU_CRASHDUMP=<file>: A MINIDUMP OF A CRASH. *** A crash that
+// happens only at full speed (a debugger attached slows the run past the point
+// where it comes) is read afterwards from the dump, with the PDB.
+wchar_t gCrashDumpPath[MAX_PATH] = {};
+
+LONG WINAPI writeCrashDump(EXCEPTION_POINTERS* exception)
+{
+    const HANDLE file = CreateFileW(gCrashDumpPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        MINIDUMP_EXCEPTION_INFORMATION info{};
+        info.ThreadId = GetCurrentThreadId();
+        info.ExceptionPointers = exception;
+        info.ClientPointers = FALSE;
+        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file,
+            static_cast<MINIDUMP_TYPE>(MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithDataSegs | MiniDumpWithThreadInfo),
+            &info, nullptr, nullptr);
+        CloseHandle(file);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void installCrashDump()
+{
+    const DWORD length = GetEnvironmentVariableW(L"CUSTOM_LUAU_CRASHDUMP", gCrashDumpPath, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH)
+        return;
+    SetUnhandledExceptionFilter(&writeCrashDump);
+}
+#else
+void installCrashDump() {}
+#endif
+
 std::optional<std::uint64_t> unsignedEnvironmentVariable(const char* name)
 {
 #ifdef _WIN32
@@ -253,6 +295,7 @@ void notifyDebuggerRunFinished(const ExecutionResult& result)
 
 int main(int argc, char** argv)
 {
+    installCrashDump();
     matchRobloxFloatingPointMode();
 
     const CommandLineParseResult parsed = parseCommandLine(argc, argv);
@@ -276,7 +319,8 @@ int main(int argc, char** argv)
         return 0;
     }
 
-    custom_luau::setBufferBudget(options.bufferMemoryMb << 20, options.bufferReadInMb << 20);
+    custom_luau::setBufferBudget(options.bufferMemoryMb << 20, options.bufferWriteMb << 20, options.bufferReadInMb << 20);
+    custom_luau::setHeapBudget(options.heapMemoryMb << 20, options.heapWriteMb << 20, options.heapReadInMb << 20);
 
     if (options.decompilePath)
         return runDecompile(options);

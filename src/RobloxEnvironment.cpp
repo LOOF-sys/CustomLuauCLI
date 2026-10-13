@@ -2135,6 +2135,8 @@ struct Environment::Impl
     bool gameLoadScheduled = false;
     std::shared_ptr<Instance> script;
     std::unordered_map<std::string, std::vector<std::shared_ptr<ConnectionRecord>>> connections;
+    // How deep each signal is being fired inside its own handlers (fireSignal).
+    std::unordered_map<std::string, int> signalDepth;
     std::unordered_map<std::uint64_t, std::unordered_set<std::string>> tags;
     std::unordered_map<std::uint64_t, TweenState> tweens;
     // Humanoids walking to a point. Humanoid:MoveTo does not teleport on
@@ -5591,6 +5593,58 @@ void Environment::Impl::fireSignal(
     if (!instance)
         return;
     const std::string key = signalKey(instance->id(), signal);
+
+    // *** A SIGNAL RE-ENTERED 80 DEEP STOPS. *** (owner, 2026-10-12; E1) A
+    // handler that sets the property its own signal is for fires that signal
+    // again, and a client cuts the chain: measured in Studio, a
+    // Transparency handler setting a new value each time ran 80 times, then
+    // "Maximum event re-entrancy depth exceeded for Object.TransparencyChanged
+    // when calling anonymous function on line 143 in [string "..."]" was
+    // reported as an error and nothing more ran. Here handlers start at once,
+    // nested, so the chain was native recursion until the stack gave out.
+    constexpr int kMaxEventReentrancy = 80;
+    int& depth = signalDepth[key];
+    if (depth >= kMaxEventReentrancy)
+    {
+        const auto found = connections.find(key);
+        std::string target = "a handler";
+        if (found != connections.end())
+            for (auto entry = found->second.rbegin(); entry != found->second.rend(); ++entry)
+            {
+                const std::shared_ptr<ConnectionRecord>& connection = *entry;
+                if (!connection || !connection->connected || connection->callbackRef == LUA_NOREF)
+                    continue;
+                lua_State* L = activeCallbackState ? activeCallbackState : globalState;
+                lua_getref(L, connection->callbackRef);
+                lua_Debug ar{};
+                if (lua_isfunction(L, -1) && lua_getinfo(L, -1, "sln", &ar))
+                    target = (ar.name && *ar.name ? std::string("function ") + ar.name : std::string("anonymous function"))
+                        + " on line " + std::to_string(ar.linedefined) + " in " + ar.short_src;
+                lua_pop(L, 1);
+                break;
+            }
+        const std::string name(signal);
+        const std::string event = name.rfind("PropertyChanged:", 0) == 0 ? name.substr(16) + "Changed" : name;
+        std::fprintf(stderr, "Maximum event re-entrancy depth exceeded for Object.%s when calling %s\n", event.c_str(),
+            target.c_str());
+        return;
+    }
+    struct DepthScope
+    {
+        std::unordered_map<std::string, int>& depths;
+        const std::string& key;
+        DepthScope(std::unordered_map<std::string, int>& d, const std::string& k)
+            : depths(d)
+            , key(k)
+        {
+            ++depths[key];
+        }
+        ~DepthScope()
+        {
+            if (const auto it = depths.find(key); it != depths.end() && --it->second <= 0)
+                depths.erase(it);
+        }
+    } depthScope(signalDepth, key);
 
     // Threads parked in `signal:Wait()` wake with the fired arguments. This
     // runs even when the signal has no connections at all.
@@ -14170,7 +14224,10 @@ int Environment::Impl::lSecretIndex(lua_State* state)
     {
         lua_pushlightuserdata(state, box->owner);
         lua_pushvalue(state, 2);
-        lua_pushcclosure(state, &lSecretAffix, key, 2);
+        // A literal: lua_pushcclosure keeps the name's pointer, and `key` is
+        // this call's own string -- the name dangled once it returned (read
+        // back by debug.info(f, "n") and by every debugger stop's frame list).
+        lua_pushcclosure(state, &lSecretAffix, std::strcmp(key, "AddPrefix") == 0 ? "AddPrefix" : "AddSuffix", 2);
         return 1;
     }
     return raiseLuaError(state, "%s is not a valid member of Secret", key);
@@ -18056,6 +18113,21 @@ std::string Environment::fireEventTarget(lua_State* state, int index, std::strin
 // arguments given, and then the GetPropertyChangedSignal connections of the
 // property the first argument names; a ValueBase with no arguments passes its
 // Value, as its Changed does.
+bool Environment::fireLater(lua_State* state, int index, std::function<void(lua_State*)> fire)
+{
+    Impl* owner = nullptr;
+    if (SignalBox* signal = testBox<SignalBox>(state, index, kSignalMeta))
+        owner = static_cast<Impl*>(signal->owner);
+    else if (InstanceBox* box = testBox<InstanceBox>(state, index, kInstanceMeta))
+        owner = static_cast<Impl*>(box->owner);
+    if (!owner || !owner->scheduler || !owner->globalState)
+        return false;
+    owner->scheduler->scheduleHostCallback(owner->scheduler->clock(), [owner, fire = std::move(fire)] {
+        fire(owner->globalState);
+    });
+    return true;
+}
+
 int Environment::fireEvent(lua_State* state)
 {
     std::string error;

@@ -72,10 +72,16 @@ struct CommandLineOptions
     // --decompile-key <n>: opcodes are stored as op * key mod 256 (Roblox
     // client bytecode uses 203; plain Luau bytecode uses 1).
     std::uint8_t decompileKey = 1;
-    // --buffer-memory <MB>, --buffer-readin <MB>: guest buffers in memory up to
-    // the first, the rest in a file with that much of it read in at a time.
-    std::uint64_t bufferMemoryMb = 1536;
+    // --buffer-memory, --buffer-write, --buffer-readin <MB>: buffers in memory
+    // up to the first, the rest in a file, the newest `write` MB of it and
+    // `readin` MB more held in memory (src/BufferStore.hpp). --heap-* <MB>: the
+    // same for every other allocation of the Luau state.
+    std::uint64_t bufferMemoryMb = 1400;
+    std::uint64_t bufferWriteMb = 100;
     std::uint64_t bufferReadInMb = 100;
+    std::uint64_t heapMemoryMb = 1400;
+    std::uint64_t heapWriteMb = 100;
+    std::uint64_t heapReadInMb = 100;
     // --decompile-bytecode-out <file>: also write the bytecode that was
     // decompiled, for inspection or a round trip.
     std::optional<std::string> decompileBytecodeOut;

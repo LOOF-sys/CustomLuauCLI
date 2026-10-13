@@ -2,6 +2,7 @@
 #include "LuauRuntime.hpp"
 #include "RobloxDebugger.hpp"
 #include "SymbolicEngine.hpp"
+#include "CustomLuauHost.h"
 
 namespace roblox
 {
@@ -36,6 +37,20 @@ LUAU_FASTFLAG(LuauCIProto)
 
 namespace
 {
+// *** AN ERROR RAISED WHERE THE THREAD COULD NOT YIELD. *** (owner,
+// 2026-10-12) Luau hands debugprotectederror only an error raised where the
+// thread could yield, so one raised in a metamethod -- an Instance's __index or
+// __newindex: the environment's missing members and refused assignments --
+// never reached the error monitor, though a pcall swallowed it all the same.
+// The patched ldo.cpp hands those here. Only the error monitor takes them; the
+// capture's error log keeps recording what it always did.
+void unyieldableErrorCallback(lua_State* state)
+{
+    roblox::DebuggerAllocationScope tooling(state);
+    if (roblox::Debugger* debugger = roblox::Debugger::active(); debugger && debugger->catching())
+        debugger->onError(state, lua_tostring(state, -1));
+}
+
 // Flatten the scheduler's still-queued coroutines into the capture's own struct.
 // The capture deliberately knows nothing about the Roblox scheduler, so the
 // translation lives here rather than pulling one layer into the other.
@@ -194,7 +209,11 @@ LuauRuntime::LuauRuntime(RuntimeConfig config)
         if (config_.capture.errors || config_.capture.envLog
             || config_.capture.envLogGlobals || config_.capture.envLogAllGlobals
             || config_.capture.envLogTables || config_.roblox.debugger)
+        {
             lua_callbacks(state)->debugprotectederror = &LuauRuntime::protectedErrorCallback;
+            if (config_.roblox.debugger)
+                custom_luau_unyieldableerror = &unyieldableErrorCallback;
+        }
         // Stepping is what decodes calls and global reads alike, so any
         // --envdump channel needs it, not only call tracing.
         if (config_.capture.envLog || config_.capture.envLogGlobals
@@ -233,6 +252,7 @@ LuauRuntime::~LuauRuntime()
         callbacks->userthread = nullptr;
         callbacks->debugprotectederror = nullptr;
         callbacks->userdata = nullptr;
+        custom_luau_unyieldableerror = nullptr;
     }
 
     robloxEnvironment_.reset();

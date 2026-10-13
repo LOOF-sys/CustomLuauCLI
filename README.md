@@ -210,12 +210,18 @@ each stands, once the calling callback returns.
 A C-symbolic entry is stored as its instruction's bytes and its symbol
 information -- where it ran, which entries fed it, the virtual register and
 value it moved; its disassembly is made from those bytes when it is read.
-Memory is bounded: register history keeps 1.5 GB in memory, free slots
-included, and reads stored history back through a 100 MB region, the
-C-symbolic output the same (50 MB segments, the oldest to disk past 1.5 GB,
-then its index), and the guest's buffers past
-`--buffer-memory` (1.5 GB) are views of a file with `--buffer-readin` (100 MB)
-of them read in.
+Memory is bounded: register history keeps 1.4 GB in memory, free slots
+included, writes stored history through a 100 MB write buffer and reads it back
+through a 100 MB region, the C-symbolic output the same (50 MB segments, the
+oldest to disk in batches past 1.4 GB, then its index), and past
+`--buffer-memory` / `--heap-memory` (1.4 GB each) buffers and the rest of the
+Luau heap -- tables, strings, closures, the guest's and the debugger's -- are
+views of a file, the newest `--buffer-write` / `--heap-write` (100 MB) and
+`--buffer-readin` / `--heap-readin` (100 MB) more of them held in memory.
+The guest keeps Luau's call limits exactly whatever the debugger runs on its
+threads: the debugger's own frames and C calls are counted apart (and limited
+at 65,535). Set `CUSTOM_LUAU_CRASHDUMP=<file>` to have a crash write a minidump
+there.
 The debugger's own Lua garbage is collected apart from the guest's before the
 guest is re-entered, so a callback per event costs no memory and never moves
 the guest's collector. See

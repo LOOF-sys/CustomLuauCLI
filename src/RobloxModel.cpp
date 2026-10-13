@@ -5717,6 +5717,75 @@ namespace {
 }
 } // namespace
 
+namespace
+{
+// Whether a write stores what is already there, compared exactly and
+// componentwise (values are stored narrowed already), as robloxValuesEqual in
+// RobloxEnvironment.cpp compares them; a record field by field.
+bool storedValuesEqual(const Value& left, const Value& right)
+{
+    if (left.index() != right.index())
+        return false;
+    return std::visit([&right](const auto& item) -> bool {
+        using T = std::decay_t<decltype(item)>;
+        const auto& other = std::get<T>(right);
+        if constexpr (std::is_same_v<T, std::monostate>)
+            return true;
+        else if constexpr (std::is_same_v<T, Vector2>)
+            return item.x == other.x && item.y == other.y;
+        else if constexpr (std::is_same_v<T, Vector3>)
+            return item.x == other.x && item.y == other.y && item.z == other.z;
+        else if constexpr (std::is_same_v<T, Color3>)
+            return item.r == other.r && item.g == other.g && item.b == other.b;
+        else if constexpr (std::is_same_v<T, UDim>)
+            return item.scale == other.scale && item.offset == other.offset;
+        else if constexpr (std::is_same_v<T, UDim2>)
+            return item.x.scale == other.x.scale && item.x.offset == other.x.offset && item.y.scale == other.y.scale
+                && item.y.offset == other.y.offset;
+        else if constexpr (std::is_same_v<T, CFrame>)
+            return item.position.x == other.position.x && item.position.y == other.position.y
+                && item.position.z == other.position.z && item.rotation == other.rotation;
+        else if constexpr (std::is_same_v<T, NumberRange>)
+            return item.minimum == other.minimum && item.maximum == other.maximum;
+        else if constexpr (std::is_same_v<T, Rect>)
+            return item.minimum.x == other.minimum.x && item.minimum.y == other.minimum.y
+                && item.maximum.x == other.maximum.x && item.maximum.y == other.maximum.y;
+        else if constexpr (std::is_same_v<T, EnumValue>)
+            return item.enumName == other.enumName && item.itemName == other.itemName && item.value == other.value;
+        else if constexpr (std::is_same_v<T, InstanceRef>)
+            return item.value.lock() == other.value.lock();
+        else if constexpr (std::is_same_v<T, std::shared_ptr<const RecordValue>>)
+        {
+            if (item == other)
+                return true;
+            if (!item || !other || item->typeName != other->typeName || item->childTypeName != other->childTypeName
+                || item->fields.size() != other->fields.size() || item->positional.size() != other->positional.size()
+                || item->children.size() != other->children.size())
+                return false;
+            for (std::size_t i = 0; i < item->fields.size(); ++i)
+                if (item->fields[i].first != other->fields[i].first
+                    || !storedValuesEqual(item->fields[i].second, other->fields[i].second))
+                    return false;
+            for (std::size_t i = 0; i < item->positional.size(); ++i)
+                if (!storedValuesEqual(item->positional[i], other->positional[i]))
+                    return false;
+            for (std::size_t i = 0; i < item->children.size(); ++i)
+            {
+                if (item->children[i].size() != other->children[i].size())
+                    return false;
+                for (std::size_t j = 0; j < item->children[i].size(); ++j)
+                    if (item->children[i][j].first != other->children[i][j].first
+                        || !storedValuesEqual(item->children[i][j].second, other->children[i][j].second))
+                        return false;
+            }
+            return true;
+        }
+        else
+            return item == other; // bool, int64, double, string
+    }, left);
+}
+} // namespace
+
 void Instance::setName(std::string name)
 {
     if (name_ == name)
@@ -6074,6 +6143,15 @@ void Instance::setProperty(std::string name, Value value)
         setArchivable(valueToBoolean(value, true));
         return;
     }
+
+    // *** A WRITE OF THE VALUE ALREADY HELD CHANGES NOTHING. *** (owner,
+    // 2026-10-12; E1) A client fires neither Changed nor the property's own
+    // signal for it -- measured in Studio: Name "A" written twice more fired
+    // nothing, and an Anchored handler re-setting true fired once. Firing it
+    // made a handler that re-sets its own property recurse until the native
+    // stack gave out (Infinite Yield's enableshiftlock, on DevEnableMouseLock).
+    if (const Value* held = property(name); held && storedValuesEqual(*held, value))
+        return;
 
     if (name == "CFrame")
     {

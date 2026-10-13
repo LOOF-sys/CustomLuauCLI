@@ -1,4 +1,6 @@
 #include "RobloxDebugger.hpp"
+#include "CustomLuauHost.h"
+#include "ExecutorEnvironment.hpp"
 
 #include "HostCollector.hpp"
 #include "HttpClient.hpp"
@@ -46,6 +48,9 @@ namespace roblox
 namespace
 {
 int gDebuggerCallbackDepth = 0;
+// Bumped by every write through a live environment view (retireImportCache),
+// so a safeenv cleared for one FASTCALL is not put back over a write's clear.
+std::uint64_t gImportCacheRetirements = 0;
 }
 
 // *** THE xdebug TABLE LIVES IN THE REGISTRY, NOT IN THE GUEST'S GLOBALS. ***
@@ -319,6 +324,18 @@ struct Session
     const Instruction* pendingFastcallResume = nullptr;
     const void* pendingFastcallCi = nullptr;
     std::string pendingFastcallPath;
+    // A FASTCALL made to bail (forceFastcallBail): the environment whose
+    // safeenv was cleared for that one instruction, and the CALL it bails into
+    // -- by frame INDEX, as the call-frame array can move.
+    LuaTable* bailEnv = nullptr;
+    std::uint64_t bailEnvRetirements = 0;
+    lua_State* bailThread = nullptr;
+    std::ptrdiff_t bailCi = -1;
+    const Instruction* bailCallPc = nullptr;
+    // The frame whose forced call is running with its frames left out of the
+    // guest's count (CUSTOM_LUAU_WORD_UNCOUNTED), until control is back in it.
+    lua_State* uncountedThread = nullptr;
+    std::ptrdiff_t uncountedCi = -1;
     // The debugger environment as a pointer, resolved once. Consulted on every
     // CALL, which is too often to unref a registry slot each time.
     const void* callbackEnvPointer = nullptr;
@@ -459,6 +476,8 @@ constexpr int kIsolationDepthLimit = 6;
 // Identity is enough -- these objects live as long as the session, held by the
 // callback environment table.
 std::unordered_set<const void*> gDebuggerNativeFunctions;
+// Each of those copies -> the guest's function it was copied from.
+std::unordered_map<const void*, const void*> gDebuggerNativeOriginals;
 
 void pushIsolatedFunction(lua_State* state, int index)
 {
@@ -492,6 +511,7 @@ void pushIsolatedFunction(lua_State* state, int index)
     // Remember it as debugger-owned; secure_call refuses to environment-switch
     // one of these, because there is no other environment for it to belong to.
     gDebuggerNativeFunctions.insert(static_cast<const void*>(clone));
+    gDebuggerNativeOriginals[static_cast<const void*>(clone)] = static_cast<const void*>(source);
 }
 
 // Pushes an isolated copy of the value at `index`. `seen` maps an original
@@ -2094,13 +2114,17 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
         //
         // Clearing safeenv is necessary too but was NOT sufficient on its own:
         // retiring the import cache makes a REMOVAL visible, and there was no
-        // removal to see until the write reached the owning table.
+        // removal to see until the write reached the owning table. It is
+        // cleared by the proxy's first write (lFullEnvNewIndex), not here: a
+        // safeenv clear turns the guest's FASTCALL builtins into real calls,
+        // each a frame the guest can count, and every stop did it. A builtin
+        // the debugger watches or hooks is made to bail one call at a time
+        // instead (forceFastcallBail).
         lua_checkstack(state, 4);
         sethvalue(state, state->top, stopped->env);
         state->top++;
         const int stoppedEnv = lua_gettop(state);
         pushFullEnvProxy(state, stoppedEnv, state);
-        lua_setsafeenv(state, LUA_GLOBALSINDEX, false);
         lua_setfield(state, context, "env");
         lua_remove(state, stoppedEnv);
     }
@@ -2309,8 +2333,124 @@ const char* Debugger::Impl::environmentPathFor(lua_State* state, Session& sessio
     return found == session.envPaths.end() ? nullptr : found->second.c_str();
 }
 
+namespace
+{
+// The function a FASTCALL's fallback would call: what the instructions it
+// skips load into the CALL's function register -- GETIMPORT's constant (the
+// value the import resolved to when the code was loaded, which is what a
+// safeenv FASTCALL stands for), a local's MOVE or an upvalue -- or, loaded
+// before the FASTCALL, the register itself.
+const Closure* fastcallTarget(lua_State* state, const Closure* running, const Instruction* pc,
+    int opcode, const Instruction* callPc)
+{
+    const Proto* proto = running->l.p;
+    const int reg = LUAU_INSN_A(*callPc);
+    const TValue* found = nullptr;
+    for (const Instruction* at = pc + Luau::getOpLength(static_cast<LuauOpcode>(opcode)); at < callPc;
+         at += Luau::getOpLength(static_cast<LuauOpcode>(LUAU_INSN_OP(*at))))
+    {
+        const Instruction insn = *at;
+        if (int(LUAU_INSN_A(insn)) != reg)
+            continue;
+        switch (LUAU_INSN_OP(insn))
+        {
+        case LOP_GETIMPORT:
+            found = &proto->k[LUAU_INSN_D(insn)];
+            break;
+        case LOP_MOVE:
+            found = registerAt(state, LUAU_INSN_B(insn));
+            break;
+        case LOP_GETUPVAL:
+        {
+            const TValue* ref = &running->l.uprefs[LUAU_INSN_B(insn)];
+            found = ttisupval(ref) ? upvalue(ref)->v : ref;
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    if (!found)
+        found = registerAt(state, reg);
+    return found && ttisfunction(found) ? clvalue(found) : nullptr;
+}
+
+// *** A BUILTIN THE DEBUGGER WATCHES OR HOOKS BAILS, ONE CALL AT A TIME. ***
+//
+// While the environment is safeenv, FASTCALL runs a builtin inline: no call,
+// no frame, no closure -- so a hook on it never runs and a calls monitor naming
+// it has nothing to match. Clearing safeenv for good (which every stop once
+// did) makes every builtin call a real one and gives each a frame the guest
+// can count at the depth limit. So it is cleared for THIS instruction only,
+// when a calls monitor would match the builtin or a hook the debugger made is
+// on it; the VM bails into the GETIMPORT+CALL that follows, the CALL is
+// reported with its callee and arguments (skip and argument edits work as for
+// any call), and its frames are left out of the guest's count
+// (CUSTOM_LUAU_WORD_UNCOUNTED) as the inline call had none. A hook the GUEST
+// installed is not a reason: without the debugger FASTCALL passes it by too.
+//
+// The one thing this cannot reproduce: a FASTCALL whose guard would have
+// failed anyway (math.floor("x")) has a frame without the debugger. Its frame
+// is left out all the same, so at exactly the depth limit such a call errors
+// for its argument where it would have overflowed.
+bool forceFastcallBail(lua_State* state, Session& session, const Instruction* pc, int opcode)
+{
+    if (!ttisfunction(state->ci->func))
+        return false;
+    Closure* running = clvalue(state->ci->func);
+    if (running->isC || !running->env || !running->env->safeenv)
+        return false;
+    const Proto* proto = running->l.p;
+    const Instruction* callPc = pc + 1 + LUAU_INSN_C(*pc);
+    if (callPc <= pc || callPc >= proto->code + proto->sizecode || LUAU_INSN_OP(*callPc) != LOP_CALL)
+        return false;
+    const Closure* target = fastcallTarget(state, running, pc, opcode, callPc);
+    if (!target || !target->isC)
+        return false;
+    bool wanted = false;
+    for (const Watch& watch : session.watches)
+    {
+        if (watch.enabled && watch.kind == Kind::Calls
+            && (watch.allCalls || watch.callFunctions.count(target) != 0))
+        {
+            wanted = true;
+            break;
+        }
+    }
+    if (!wanted && !executorHookedByHost(state, target))
+        return false;
+    running->env->safeenv = false;
+    session.bailEnv = running->env;
+    session.bailEnvRetirements = gImportCacheRetirements;
+    session.bailThread = state;
+    session.bailCi = state->ci - state->base_ci;
+    session.bailCallPc = callPc;
+    return true;
+}
+
+// Before each instruction: put back the safeenv a forced bail cleared (its
+// FASTCALL has run), and end a forced call's uncounted frames once control is
+// back in the frame that made it (or below, after an error).
+void settleFastcallBail(lua_State* state, Session& session)
+{
+    if (session.bailEnv)
+    {
+        if (session.bailEnvRetirements == gImportCacheRetirements)
+            session.bailEnv->safeenv = true;
+        session.bailEnv = nullptr;
+    }
+    if (session.uncountedThread == state && state->ci - state->base_ci <= session.uncountedCi)
+    {
+        custom_luau_setword(state, custom_luau_word(state) & ~CUSTOM_LUAU_WORD_UNCOUNTED);
+        session.uncountedThread = nullptr;
+        session.uncountedCi = -1;
+    }
+}
+} // namespace
+
 void Debugger::Impl::step(lua_State* state, Session& session)
 {
+    settleFastcallBail(state, session);
     if (!session.enabled)
         return;
     // A callback in progress suppresses stepping only for the debugger's own
@@ -2389,6 +2529,21 @@ pendingDone:;
         --pc;
     const Instruction instruction = *pc;
     const int opcode = LUAU_INSN_OP(instruction);
+
+    // The CALL a forced FASTCALL bailed into (forceFastcallBail): what it runs
+    // is left out of the guest's count until control is back in this frame. A
+    // forced call already running below covers this one too.
+    if (opcode == LOP_CALL && session.bailThread == state && session.bailCallPc == pc
+        && state->ci - state->base_ci == session.bailCi)
+    {
+        session.bailThread = nullptr;
+        if ((custom_luau_word(state) & CUSTOM_LUAU_WORD_UNCOUNTED) == 0)
+        {
+            custom_luau_setword(state, custom_luau_word(state) | CUSTOM_LUAU_WORD_UNCOUNTED);
+            session.uncountedThread = state;
+            session.uncountedCi = session.bailCi;
+        }
+    }
 
     // Settle the FASTCALL recorded on the previous instruction, now that the VM
     // has shown which path it took. Only a resolution in the SAME frame can
@@ -2691,7 +2846,12 @@ pendingDone:;
         // call: string.sub, buffer.writeu8, math.floor and the rest. The
         // builtin's id is operand A in every FASTCALL form.
         const char* builtin = luauBuiltinName(LUAU_INSN_A(instruction));
-        if (builtin && !callerIsDebuggerEnv(state, session))
+        if (builtin && !callerIsDebuggerEnv(state, session)
+            && forceFastcallBail(state, session, pc, opcode))
+        {
+            // Made to bail: the CALL below reports it, callee and arguments.
+        }
+        else if (builtin && !callerIsDebuggerEnv(state, session))
         {
             // NOT reported here. The guard fails for the whole library surface
             // once the environment stops being safeenv -- which is every
@@ -3592,11 +3752,53 @@ void Debugger::Impl::interruptThread(lua_State* state, lua_State* thread, const 
     thread->isactive = savedActive;
 }
 
-// *** xdebug.fire_event: THE EVENT FIRES WHEN THE DEBUGGER LETS GO. *** Fired
-// inside a callback, the handlers would be the debugger's own traffic -- the
-// engine skips it, no registration fires on it -- and would allocate in the
-// debugger's category for the rest of their lives. So a request waits for the
-// end of the step that made it, and fires there, as the engine fires one
+namespace
+{
+// One queued xdebug.fire_event, fired on `state`: Environment::fireEvent with
+// the target and arguments the request packed, the handlers each on a new
+// thread in the guest's memory category.
+void fireQueuedEvent(lua_State* state, int ref)
+{
+    const int top = lua_gettop(state);
+    int count = 0;
+    {
+        DebuggerAllocationScope allocation(state);
+        const Debugger* debugger = Debugger::active();
+        if (!debugger || debugger->hardExitRequested())
+        {
+            debuggerUnref(state, ref);
+            return;
+        }
+        lua_pushcfunction(state, &Environment::fireEvent, "fire_event");
+        debuggerGetRef(state, ref);
+        const int packed = lua_gettop(state);
+        lua_rawgeti(state, packed, 0);
+        count = static_cast<int>(lua_tointeger(state, -1));
+        lua_pop(state, 1);
+        lua_checkstack(state, count + 2);
+        for (int i = 1; i <= count; ++i)
+            lua_rawgeti(state, packed, i);
+        lua_remove(state, packed);
+        debuggerUnref(state, ref);
+    }
+    if (lua_pcall(state, count, 0, 0) != LUA_OK)
+        std::fprintf(stderr, "xdebug.fire_event: %s\n", lua_tostring(state, -1) ? lua_tostring(state, -1) : "error");
+    lua_settop(state, top);
+}
+} // namespace
+
+// *** xdebug.fire_event: THE EVENT FIRES AT THE SCHEDULER'S NEXT STEP. ***
+// (owner, 2026-10-12) Fired inside a callback, the handlers would be the
+// debugger's own traffic -- the engine skips it, no registration fires on it --
+// and would allocate in the debugger's category for the rest of their lives.
+// Fired at the end of the step that asked, as it was, they still ran between
+// two of the guest's instructions and on its native stack: a fire asked for
+// from a fired handler nested a level deeper each time (about 300 ended the
+// process with 0xC00000FD), and one landing inside a Luraph VM's lazy decoding
+// of an instruction ran the handlers on a half-decoded instruction (D3). A
+// client starts handlers at the program's own Fire or at a scheduler step,
+// between thread resumes. So a request is handed to the scheduler
+// (Environment::fireLater) and fires at its next step, as the engine fires one
 // (Environment::fireEvent): every handler on a new thread, started at once.
 void Debugger::Impl::flushFiredEvents(lua_State* state)
 {
@@ -3607,24 +3809,17 @@ void Debugger::Impl::flushFiredEvents(lua_State* state)
     for (const int ref : fires)
     {
         const int top = lua_gettop(state);
-        int count = 0;
+        bool later = false;
         {
             DebuggerAllocationScope allocation(state);
-            lua_pushcfunction(state, &Environment::fireEvent, "fire_event");
             debuggerGetRef(state, ref);
-            const int packed = lua_gettop(state);
-            lua_rawgeti(state, packed, 0);
-            count = static_cast<int>(lua_tointeger(state, -1));
-            lua_pop(state, 1);
-            lua_checkstack(state, count + 2);
-            for (int i = 1; i <= count; ++i)
-                lua_rawgeti(state, packed, i);
-            lua_remove(state, packed);
-            debuggerUnref(state, ref);
+            lua_rawgeti(state, -1, 1);
+            later = Environment::fireLater(state, lua_gettop(state), [ref](lua_State* L) { fireQueuedEvent(L, ref); });
         }
-        if (lua_pcall(state, count, 0, 0) != LUA_OK)
-            std::fprintf(stderr, "xdebug.fire_event: %s\n", lua_tostring(state, -1) ? lua_tostring(state, -1) : "error");
         lua_settop(state, top);
+        // no scheduler to wait for: now, as before
+        if (!later)
+            fireQueuedEvent(state, ref);
     }
 }
 
@@ -3892,6 +4087,23 @@ int lFullEnvIndex(lua_State* state)
     return 1;
 }
 
+// *** A WRITE RETIRES THE IMPORT CACHE. *** Luau resolves a global into a
+// constant slot when the code is loaded, and LOP_GETIMPORT keeps serving it
+// while the environment is safeenv: `env.print = nil` went unseen until it was
+// cleared. Cleared at the first write (owner, 2026-10-12), not when the view
+// is handed out or a stop builds context.env: a cleared safeenv also turns the
+// guest's FASTCALL builtins into real calls -- a frame each, which a loader
+// recursing to the depth limit counts -- and every stop cleared it. Clearing
+// is retroactive, so call sites compiled before the write observe it.
+void retireImportCache(lua_State* state, int threadEnv, int written)
+{
+    ++gImportCacheRetirements;
+    lua_setsafeenv(state, written, false);
+    if (written != threadEnv)
+        lua_setsafeenv(state, threadEnv, false);
+    lua_setsafeenv(state, LUA_GLOBALSINDEX, false);
+}
+
 // __newindex: write to the table that actually owns the name, so assigning nil
 // removes it instead of doing nothing. A name nobody owns becomes a new global
 // on the thread's own environment.
@@ -3919,6 +4131,7 @@ int lFullEnvNewIndex(lua_State* state)
         lua_rawset(state, level);
         if (readonly)
             lua_setreadonly(state, level, true);
+        retireImportCache(state, first, level);
         lua_settop(state, first - 1);
         return 0;
     }
@@ -3927,6 +4140,7 @@ int lFullEnvNewIndex(lua_State* state)
     lua_pushvalue(state, 2);
     lua_pushvalue(state, 3);
     lua_rawset(state, first);
+    retireImportCache(state, first, first);
     lua_settop(state, first - 1);
     return 0;
 }
@@ -4017,20 +4231,18 @@ int lScriptEnv(lua_State* state)
     lua_replace(state, scriptEnv);
     lua_settop(state, scriptEnv);
 
-    // *** HANDING OUT THIS VIEW RETIRES THE IMPORT CACHE. *** The __newindex
-    // above really does reach the table that owns a name, so `env.print = nil`
-    // removes it -- and the guest went on calling print anyway, because Luau
-    // had already resolved that global into a constant slot at load time and
-    // LOP_GETIMPORT keeps serving it while the environment is safeenv.
-    //
-    // Exactly the same defect as getgenv()/getrenv() had, and the same fix:
-    // luaB_getfenv does this too. Clearing it is retroactive, so call sites
-    // compiled before this call observe the removal.
+    // *** A WRITE THROUGH THIS VIEW RETIRES THE IMPORT CACHE. *** The
+    // __newindex above really does reach the table that owns a name, so
+    // `env.print = nil` removes it -- and the guest went on calling print
+    // anyway, because Luau had already resolved that global into a constant
+    // slot at load time and LOP_GETIMPORT keeps serving it while the
+    // environment is safeenv. The same defect as getgenv()/getrenv() had, and
+    // the same fix -- made at the first write (retireImportCache), not here:
+    // handing out the view alone must not change what the guest runs.
     //
     // Found by REGISTERING A TEST THAT HAD NEVER RUN. tests/debugger_env_runtime
     // asserts `TARGET print-callable=false`; it was tracked, its fixtures were
     // tracked, and no add_test referenced it.
-    lua_setsafeenv(state, LUA_GLOBALSINDEX, false);
     return 1;
 }
 
@@ -4306,6 +4518,12 @@ void Debugger::onError(lua_State* state, const char* message, bool protectedCall
 {
     Session* session = impl_->existingSession(state);
     if (!session || !session->enabled || session->inCallback)
+        return;
+    // *** NOT AN ERROR RAISED UNDER THE HOST. *** (owner, 2026-10-12) One
+    // raised by the debugger's or the engine's own code -- a hook body, a
+    // handler, a library function either called -- is not the guest's and is
+    // not reported (src/luau_patch/CustomLuauHost.h says what is the host's).
+    if (custom_luau_hostcontext(state))
         return;
 
     const std::string captured = message ? message : "";
@@ -4669,7 +4887,14 @@ int lConnect(lua_State* state)
                         luaL_error(state, "xdebug.connect monitor calls: argument %d is not a function", i);
                     if (isDebuggerEnvFunction(state, *session, i))
                         luaL_error(state, "xdebug.connect monitor calls: debugger-environment functions are disallowed");
-                    reg.callFunctions.insert(lua_topointer(state, i));
+                    // The debugger environment's COPY of a library function
+                    // (pushIsolatedFunction) stands for the guest's own: the
+                    // guest never calls the copy, so naming `rawlen` in a setup
+                    // used to register a monitor that could never fire -- and a
+                    // test passed vacuously on it.
+                    const void* named = lua_topointer(state, i);
+                    const auto original = gDebuggerNativeOriginals.find(named);
+                    reg.callFunctions.insert(original != gDebuggerNativeOriginals.end() ? original->second : named);
                 }
         }
         else if (sub == "globals")

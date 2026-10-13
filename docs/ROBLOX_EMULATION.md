@@ -146,6 +146,25 @@ different things, a place versus the universe containing it; this host has
 always reported them equal, and separating them would mean a second flag and a
 second invented number.
 
+### Property signals: the same value, and re-entrancy
+
+Measured in Studio (2026-10-12):
+
+- **A write of the value a property already holds fires nothing** — neither
+  `Changed` nor `GetPropertyChangedSignal`. `part.Name = "A"` three times
+  fires each once. This host fired every write, so a handler that writes its
+  own property back (Infinite Yield's `enableshiftlock`, on
+  `DevEnableMouseLock`) recursed until the native stack gave out.
+- **A signal re-entered from its own handlers stops after 80 fires**, with
+  an error: a `Transparency` handler that sets a new value each time runs 80
+  times, then `Maximum event re-entrancy depth exceeded for
+  Object.TransparencyChanged when calling anonymous function on line N in
+  <script>` is reported and nothing more runs. (Studio ran this deferred, one
+  handler after another; this host runs handlers at once, nested, and stops at
+  the same count.)
+
+`tests/roblox_property_signals_runtime.cmake` checks both.
+
 ## Datatypes and globals
 
 Implemented value userdata includes `Vector2`, `Vector3`, `Color3`, `UDim`, `UDim2`, `CFrame`, `Rect`, `NumberRange`, and interned `EnumItem` values. Common constructors, arithmetic, indexing, string conversion, and selected methods are provided.

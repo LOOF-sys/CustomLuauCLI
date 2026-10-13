@@ -24,7 +24,7 @@ file(MAKE_DIRECTORY "${WORK_DIR}")
 file(READ "${SETUP}" setup_text)
 
 set(store "${WORK_DIR}/store")
-string(REPLACE "SPILL_OPTIONS" "memory = 2097152, spillsegment = 65536, readin = 131072, outputmemory = 1048576, outputsegment = 262144, outputreadin = 262144, spilldir = \"${store}\"" disk_text "${setup_text}")
+string(REPLACE "SPILL_OPTIONS" "memory = 2097152, spillsegment = 65536, readin = 131072, outputmemory = 1048576, outputwritebuffer = 0, outputsegment = 262144, outputreadin = 262144, spilldir = \"${store}\"" disk_text "${setup_text}")
 string(REPLACE "SPILL_OPTIONS" "spill = false, horizon = 0" memory_text "${setup_text}")
 file(WRITE "${WORK_DIR}/setup_disk.luau" "${disk_text}")
 file(WRITE "${WORK_DIR}/setup_memory.luau" "${memory_text}")

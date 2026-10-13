@@ -140,6 +140,14 @@ public:
     // connection, or the callback, on a thread of its own, with the arguments.
     // A lua_CFunction, called on a guest thread.
     static int fireEvent(lua_State* state);
+    // *** A FIRE WAITS FOR THE SCHEDULER. *** (owner, 2026-10-12) A Roblox
+    // client starts an event's handlers at the program's own Fire or at a
+    // scheduler step -- never between two instructions of another thread, and
+    // never on that thread's native stack. fireLater runs `fire` with the
+    // environment's state at the scheduler's next step, between thread resumes,
+    // for the event or Instance at `index`; false when there is no scheduler to
+    // wait for (fire it now).
+    [[nodiscard]] static bool fireLater(lua_State* state, int index, std::function<void(lua_State*)> fire);
     // setReadonlyProperty(instance, member, value): what a script reads from
     // instance[member] is `value` from now on, whatever the member and
     // whatever the value -- read-only, computed or not a member at all -- until

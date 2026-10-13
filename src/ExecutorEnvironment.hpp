@@ -14,6 +14,13 @@ namespace roblox
 // C closure, so it is the only thing a call log has to exclude.
 [[nodiscard]] bool executorIsForwardedClosure(const void* function) noexcept;
 
+// Whether `closure` is a C function hooked by the host: its c.f swapped for the
+// C hook trampoline, and the hook that trampoline dispatches to made by the
+// debugger (memory category 254). The debugger makes a FASTCALL of such a
+// builtin bail so the hook runs; a hook the guest installed is left to behave
+// as it would without the debugger. Uses no more than two stack slots.
+[[nodiscard]] bool executorHookedByHost(lua_State* state, const void* closure);
+
 // Safe, local compatibility surface for scripts that expect the Unified
 // Naming Convention executor API. It deliberately provides no host process,
 // network, input-injection, clipboard, or unrestricted filesystem access.

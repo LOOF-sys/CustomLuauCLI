@@ -15,7 +15,7 @@ xdebug.connect("watch", function(context)
 	xdebug.set_readonly_property(events.part, "Name", "Forced")
 	xdebug.set_readonly_property(events.part, "NotAMember", "anything")
 	print("[bad]", pcall(xdebug.set_readonly_property, {}, "x", 1))
-	-- nothing has fired yet: the events fire once this stop has returned
+	-- nothing has fired yet: the events fire at the scheduler's next step
 	print("[queued]")
 	context.resume()
 end, "FIRE_HERE", "write")

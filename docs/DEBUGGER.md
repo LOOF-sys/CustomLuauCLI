@@ -147,19 +147,30 @@ logs nothing for the call itself and everything for what it goes on to do.
 Stops may therefore nest, up to a fixed depth, after which further stops are
 skipped rather than recursing.
 Debugger-environment functions are disallowed as `monitor calls` targets and
-raise.
+raise. A library function reached from the setup's own environment -- `rawlen`,
+`math.floor` -- is the debugger's **copy** of the guest's (see
+[isolation](#the-executor-surface-as-the-debugger-sees-it)); naming it registers the guest's
+original, which is what the guest calls. (It used to register the copy, which
+nothing ever calls, so the monitor silently never fired.)
 
 Because they read the instruction stream, they can only see what the compiler
 actually emitted -- and at the default optimization level a call to a library
-global is lowered to a *fastcall* that runs the builtin inline, with no `CALL`
-instruction and no dispatch through the closure. `tostring(x)` would be
-invisible to `monitor calls` and unhookable, while `print(x)` was neither. So
-attaching `--debugger` compiles the guest with the library roots and the bare
-builtin globals declared mutable, which turns those back into ordinary calls and
-ordinary global reads. It costs speed and it is why a debugged run is not
-bytecode-identical to an undebugged one; it is what makes "what did it touch"
-answerable. Constant folding is untouched, so an operation that the compiler
-evaluated outright -- `1 + 2` -- still has no instruction to stop on.
+builtin is lowered to a *fastcall* that runs it inline, with no `CALL`
+instruction, no frame and no dispatch through the closure, for as long as the
+environment is `safeenv` (unmodified). The debugger compiles the guest exactly
+as without it and leaves `safeenv` alone. Instead, when a `monitor calls`
+registration would match a builtin (it names it, or names nothing) or a hook the
+debugger installed is on it, **that one FASTCALL is made to bail** into the
+ordinary `GETIMPORT`+`CALL` the compiler emitted after it: the call is reported
+like any other, with `callee` and editable `args` (and `skip` works), and the
+hook runs. The frames of a call made to bail are left out of the guest's
+call-frame count, since the inline call had none (see
+[Call limits](#call-limits-the-hosts-frames-are-left-out)). A builtin nothing
+watches or hooks runs inline as it would without the debugger; one the debugger
+cannot resolve to a function is still reported to an all-functions monitor,
+after it ran, with `builtin = true` and no callee. Constant folding is
+untouched, so an operation that the compiler evaluated outright -- `1 + 2` --
+still has no instruction to stop on.
 
 ### Timers
 
@@ -752,6 +763,77 @@ alongside.
 Errors raised inside a debugger callback are not caught -- otherwise a mistake
 in the callback would re-enter it.
 
+**Every error the guest raises, none the host does.** (owner, 2026-10-12) That
+includes an error raised where the thread could not yield -- in a metamethod:
+an Instance's `__index` or `__newindex`, so the environment's missing members
+(`NoSuchMember is not a valid member of DataModel`) and refused assignments
+(`Unable to assign property ClassName. Property is read only`). Luau hands
+only the yieldable ones to its error hook; a patched copy of its `ldo.cpp`
+hands the rest to the monitor too. An error raised *under the host* -- by the
+debugger's or the engine's own code: a hook body, a handler, a library
+function either called -- is not reported, whether or not a callback is
+running. (`tests/debugger_errorkinds_runtime.cmake`)
+
+**A handler may do anything to the thread it stopped.** A callback runs on the
+stopped thread, and one that goes deep grows that thread's call-frame array.
+Luau found a caught error's handler frame by its address before it called the
+error hook, so the thread's running frame then pointed into the freed array,
+and the next walk of its frames crashed (the `strlen`/`lua_getinfo` crash under
+Infinite Yield's chat commands). The frame is kept by its place in the array
+now. (`tests/debugger_errmon_frames_runtime.cmake`)
+
+## Call limits: the host's frames are left out
+
+(owner, 2026-10-12) Luau limits a thread to 20,000 call frames and to 200
+nested C calls (each with an eighth more for handling the overflow error). A
+handler, a hook body, an interrupt callback or an error monitor runs on the
+guest's own thread, so its frames used to count against the guest's limits: a
+monitor that stopped at the bottom of a deep guest stack overflowed itself, or
+made the guest overflow sooner than it does on a client -- which is exactly
+what a loader that recurses to the limit measures.
+
+A patched copy of Luau's `ldo.cpp`, `lvmexecute.cpp` and `lvmutils.cpp` (see
+`src/luau_patch/CustomLuauHost.h`) counts the host's apart:
+
+- **The host** is a C function the debugger made and a Lua function built from
+  a debugger prototype. A C call is the host's when what it calls is, or when
+  the code making it is (the running frame, or for a library function the
+  host called, the frame that called it).
+- **The guest** keeps Luau's limits exactly, counted over its own frames and
+  C calls alone: it overflows at the same depth with the debugger as without
+  it, hooks and handlers included.
+- **The host** is limited at 65,535 frames and 65,503 nested C calls (the
+  counter's own maximum, less room to handle the error). The native stack is
+  512 MB (reserved, not committed) so the host's depth fits.
+- **Two kinds of the debugger's C function stand for something else**: the
+  stealth `error`, `assert`, `getfenv`, `setfenv`, `debug.info`,
+  `debug.getinfo` and `debug.traceback` wrappers replace the guest's own and
+  count as the guest's; the C hook trampoline, swapped into a hooked C
+  function, counts as the host's (as the Lua hook trampoline's prototype does).
+- **A hooked function costs the guest one frame, as unhooked.** A hooked Lua
+  function's one frame is the original's, which the hook body calls. A C
+  function hooked by the debugger has a body and a copy of the original that
+  are both the host's, so its one frame is the trampoline's: the trampoline
+  counts itself as the guest's when its hook is the debugger's (until
+  2026-10-13 it did not, and a hooked C function cost the guest no frame at
+  all -- a loader recursing to the limit went one level deeper).
+- **A builtin made to bail costs no frame, as inline.** A FASTCALL builtin
+  runs in no frame of its own. When a `calls` monitor or a debugger hook makes
+  one bail into a real call (see [connect and disconnect](#connect-and-disconnect)), everything that call
+  runs is left out of the guest's count until it returns. It is left out, not
+  made the host's: an error the builtin raises is still the guest's, and an
+  error monitor still sees it. (What cannot be reproduced: a builtin whose
+  inline path would have failed anyway -- `math.floor("x")` -- has a frame
+  without the debugger, so at exactly the depth limit it errors for its
+  argument where it would have overflowed.)
+
+`tests/debugger_hostlimits_runtime.cmake` recurses to the limit and calls a Lua
+function, `math.floor`, `getfenv`, `debug.info`, `error` and `newproxy` at the
+bottom, with no debugger, with the stealth wrappers, with the Lua function,
+`math.floor` and `newproxy` hooked, with a `calls` monitor naming `math.floor`
+and with a 500-frame-deep error monitor: the depth each overflows at must not
+move, and the hooks and the monitor must each have run.
+
 ## Invisibility
 
 An executor script with the full executor surface must not be able to tell that
@@ -837,20 +919,19 @@ out of scope.
   step, since it is checked from the step hook.
 - **`--debugger` steps the whole program**, including the parts you are not
   watching. That is the price of covering the first frame.
-- **`--debugger` does NOT compile the guest differently.** It used to be
-  documented here that library globals are declared mutable so builtin calls are
-  never folded into fastcalls; that is not what happens, and nothing in the
-  compile options does it. What actually changes is `safeenv`. Building a stop
-  context hands the callback a live view of the guest's environment, and doing
-  so calls `lua_setsafeenv(..., false)` to retire Luau's import cache (so a
-  removal through that view is visible). An environment that is not `safeenv`
-  makes every `LOP_FASTCALL` **bail** into the ordinary `GETIMPORT`+`CALL` that
-  follows it. So under the debugger a builtin call is normally observed on the
-  ordinary call path rather than inline -- and the first call or two, made
-  before any context exists, may still run inline. Both outcomes are reported
-  exactly once; see `tests/fastcall_call_monitor_runtime.cmake`, which exists
-  because they were once reported twice. To keep the guest's own compilation
-  and still force real calls, use `--disable-builtins` or `--mutable-globals`.
+- **`--debugger` does NOT compile the guest differently**, and leaves its
+  environment `safeenv` -- Luau's mark that lets a `LOP_FASTCALL` run a builtin
+  inline -- unless something **writes** through a live view of it
+  (`context.env`, `xdebug.getfenv()`), which clears it so the removal is seen.
+  A builtin a `calls` monitor or a debugger hook wants is made to bail into an
+  ordinary call one call at a time (see [connect and disconnect](#connect-and-disconnect)); every other
+  builtin runs inline as without the debugger. A builtin call is reported
+  exactly once whichever path it takes; see
+  `tests/fastcall_call_monitor_runtime.cmake`, which exists because they were
+  once reported twice. (Until 2026-10-13 every stop cleared `safeenv`, so after
+  the first stop EVERY builtin call took a call frame of its own -- one a
+  loader recursing to the depth limit could count.) To force real calls in the
+  guest's own compilation, use `--disable-builtins` or `--mutable-globals`.
   Timings below were taken before this was understood.
 
 Measured on 2026-10-10 on a three-million-iteration loop (about thirty million
@@ -914,7 +995,7 @@ why that is not a mode you can turn off.
 | `secure_call(lvl, func, ...)` | Call `func` with `lvl` frames hidden from the guest. |
 | `lock()` / `unlock()` / `islocked()` | Cooperative turn-taking between debugging threads. |
 | `useragent([mode])` / `setrequestform([form])` | The shape of `--online` requests. |
-| `fire_event(target, ...)` | Fire an event the way the engine does — an Instance's own (`BindableEvent`, `RemoteEvent`, `BindableFunction`, `RemoteFunction`, `.Changed` for anything else) or any signal — once the stop returns. |
+| `fire_event(target, ...)` | Fire an event the way the engine does — an Instance's own (`BindableEvent`, `RemoteEvent`, `BindableFunction`, `RemoteFunction`, `.Changed` for anything else) or any signal — at the Roblox scheduler's next step. |
 | `set_readonly_property(instance, member, value)` | `instance[member]` reads `value` from now on, read-only, computed or not a member at all. |
 | `interrupt(thread \| nil, callback)` | Once the calling callback returns, stop that thread — or every thread, the caller's included — and call `callback(context)` as a stop of each. |
 
@@ -1019,9 +1100,10 @@ guest's own lookup does; `__newindex` writes, with `rawset`, into whichever tabl
 in the chain already owns the name — temporarily unfreezing a readonly library
 table — or onto the thread's own environment when nobody does; `__iter` walks a
 flattened snapshot of the chain (Luau's `pairs` consults neither `__iter` nor
-`__pairs`, so iterate with `for k, v in env`). Handing it out retires the
+`__pairs`, so iterate with `for k, v in env`). A write through it retires the
 environment's import cache (`safeenv`), so a removal is seen by call sites
-compiled before it.
+compiled before it; handing it out, or reading through it, changes nothing the
+guest runs.
 
 **Undetectability.** The proxy is a debugger object. Writes made through it are
 the debugger acting on the guest, and are as visible as any change the guest
@@ -1270,18 +1352,27 @@ It returns the member (`"Event"`, `"OnClientEvent"`, `"OnInvoke"`,
 `xdebug.fire_event: expected an Instance or an RBXScriptSignal, got <type>` for
 anything else.
 
-**Internals.** The request is queued, and fires when the stop that made it has
-handed the thread back to the guest — at the end of that instruction's step,
-after its handlers, probes and timers, before the instruction runs. Fired
-inside the callback, the handlers would be the debugger's own traffic: the
-symbolic engine skips that and no registration fires on it, and they would
-allocate in the debugger's memory category for as long as they lived. Then it
-fires as the engine fires any event (`Environment::fireEvent`): every
-connection on a **thread of its own**, started at once, whose stack holds
-nothing of what fired it (`debug.info(2, "f")` is `nil` in the handler), with
-only its upvalues and its own environment; a callback member the same way. The
-engine follows each handler on its thread, into that thread's output table. A
-request made after the run is over (from `fend`) never fires.
+**Internals.** The request is queued for the **Roblox scheduler** and fires at
+its next step, between thread resumes (owner, 2026-10-12; D3) — as a client
+starts an event's handlers: at the program's own `Fire` or at a scheduler step,
+never between two instructions of another thread. It used to fire at the end
+of the step that asked for it: that was still between two of the guest's
+instructions and on its native stack, so a fire asked for from a fired handler
+nested a level deeper each time (about 300 ended the process with a native
+stack overflow), and a fire landing inside a Luraph VM's lazy decoding of an
+instruction ran the handlers on a half-decoded instruction. So the handlers of
+a fire asked for while the program's thread runs on start once that thread has
+given the scheduler its turn (a `wait`, a yield, its end). Fired inside the
+callback, the handlers would be the debugger's own traffic: the symbolic engine
+skips that and no registration fires on it, and they would allocate in the
+debugger's memory category for as long as they lived. Then it fires as the
+engine fires any event (`Environment::fireEvent`): every connection on a
+**thread of its own**, started at once, whose stack holds nothing of what fired
+it (`debug.info(2, "f")` is `nil` in the handler), with only its upvalues and
+its own environment; a callback member the same way. The engine follows each
+handler on its thread, into that thread's output table. A request made after
+the run is over (from `fend`) never fires, and a run ends when no guest thread
+is left waiting, whatever is still asked for (`tests/debugger_fire_nesting_runtime.cmake`).
 
 **Undetectability.** The handlers are the guest's own threads, in its memory
 category. The arguments are what the callback passed — values it built are
@@ -1809,10 +1900,12 @@ bound what everything uses. The full history of a value that lives — a loop
 counter, a decryption state, the VM's own pc — is everything that ever fed it,
 and on a real VM that is the whole run: a Luraph build had 12 million live
 entries after a minute, and climbing. So history has a memory budget, `memory`
-(default 1.5 GB), and history read back from disk a read-in region of its own,
-`readin` (default 100 MB) — 1.5 GB + 100 MB in all (the owner, 2026-10-12; the
+(default 1.4 GB), a write buffer, `writebuffer` (default 100 MB: the stored
+history reaches the disk in writes this large), and history read back from disk
+a read-in region of its own, `readin` (default 100 MB) — 1.4 GB + 100 MB +
+100 MB in all (the owner, 2026-10-12; 1.5 GB + 100 MB earlier that day; the
 first budget, 1 GB + 50 MB on 2026-10-11, was removed the same day and then
-put back at this size). The
+put back). The
 budget counts everything history holds: every entry's slot (a heap block of its
 own), what a live entry holds, and the operand buffers and strings a free slot
 keeps for the next entry.
@@ -1864,8 +1957,10 @@ and its text, in about 730).
 
 The output is held in segments of `outputsegment` bytes (default 50 MB). Once
 the output in memory — its segments and its index — reaches `outputmemory`
-(default 1.5 GB, as history) the oldest segment is written to a file of its own
-(`output<n>.bin`, beside the history's segments) and freed. A stored entry is
+(default 1.4 GB, as history) and a write buffer of `outputwritebuffer` more
+(default 100 MB), the oldest segments are written to files of their own
+(`output<n>.bin`, beside the history's segments), together, down to the budget,
+and freed: the disk sees large writes, seldom. A stored entry is
 read back through the output's own read-in region, `outputreadin` (default
 100 MB), in 1 MB chunks as history is. `decompile` splits the output by thread
 from the index, without reading the entries back, and each thread's program
@@ -1892,31 +1987,52 @@ of a run that kept everything in memory; an IronBrew 2 run of 981,599 entries
 through 35 stored segments gives the same listing, assembly, bytes and symbol
 information as one in memory.
 
-**The budgets are the limits.** History, the output and the guest's buffers
-each stay within theirs — 1.5 GB in memory and 100 MB read back, each. There is
-no process-wide limit (the 2026-10-11 `--memory-limit` is gone). Outside the
-budgets: the Luau heap, the engine's smaller tables (`stats(LX, true).memory`
-names each), freed blocks the system heap keeps committed, and `decompile`'s
-working memory while it runs (0.6-1.0 GB on 7-33 M entries). The disk the
+**The budgets are the limits.** History, the output, buffers and the rest of
+the Luau heap each stay within theirs — 1.4 GB in memory, a 100 MB write buffer
+and 100 MB read back, each (the owner, 2026-10-12). There is no process-wide
+limit (the 2026-10-11 `--memory-limit` is gone). Outside the budgets: the
+engine's smaller tables (`stats(LX, true).memory` names each), freed blocks the
+system heap keeps committed, and `decompile`'s working memory while it runs
+(0.6-1.0 GB on 7-33 M entries). The disk the
 stores use is not limited. The engine's own
 stores are measured by `stats(LX, true).memory`, the process's committed bytes
 by `.process`, the Luau heap and the host's part of it by `.luaheap` and
 `.luahost`; `stats(LX, "heap")` also walks the heaps (`heapbusy`, `heapfree`,
 `heapblocks`, and `heapsizes`, the block sizes holding the most).
 
-**Guest buffers too.** A `buffer` larger than Luau's small objects (1024 bytes)
+**Buffers too.** A `buffer` larger than Luau's small objects (1024 bytes)
 is kept in memory while the buffers in memory stay under `--buffer-memory <MB>`
-(default 1536); past it, it is a view of a temporary file
+(default 1400); past it, it is a view of a temporary file
 (`custom-luau-buffers-<pid>.bin`, deleted when the process ends however it ends)
 that the system pages in and out and that is not the process's committed
-memory, and every 100 ms, once the buffers in the file are more than
-`--buffer-readin <MB>` (default 100), their pages in memory are let go: the next
-access reads them back in. The program cannot tell — `tests/buffer_store_runtime.cmake`
+memory. Of the buffers in the file, the newest `--buffer-write <MB>` (default
+100: the write buffer, where new buffers land) stay in memory; every 100 ms,
+once the buffers in the file are more than that and `--buffer-readin <MB>`
+(default 100) together, the pages of the rest are let go: the next access
+reads them back in. The program cannot tell — `tests/buffer_store_runtime.cmake`
 moves 32 buffers through the file under a 4 MB budget and requires the program
 to print what it prints with every buffer in memory. (A private copy of Luau's
 `VM/src/lbuffer.cpp` marks a buffer's allocation for the allocator; the fetched
 Luau is not modified.) `stats(LX, true).memory` reports `buffersmemory`,
 `buffersdisk`, `bufferviews`, `bufferstored` and `buffertrims`.
+
+**And everything else the Luau heap holds.** (The owner, 2026-10-12; D8.)
+Tables, strings, closures, prototypes, threads, userdata and Luau's own pages
+of small objects — the guest's and the debugger's alike — are kept in memory
+while they stay under `--heap-memory <MB>` (default 1400); past it, an
+allocation is carved out of a 64 MB view of a temporary file
+(`custom-luau-heap-<pid>.bin`), rounded up to a power of two from 1 KB, each
+size reusing what was freed before the view grows (one larger than 32 MB is a
+view of its own). The newest views, up to `--heap-write <MB>` (default 100),
+stay in memory; every 100 ms, past that and `--heap-readin <MB>` (default 100),
+the rest are let go and read back when touched. It is what lets a callback
+read a large output in `fend`: the pages it reads there are the debugger's
+garbage, which is collected only when the guest runs again, and at about
+1.7 KB an entry 7.24 M entries took the process to 8 GB before. The program
+cannot tell — `tests/heap_store_runtime.cmake` builds tables, strings and
+closures past an 8 MB budget and requires the program to print what it prints
+with the heap in memory. `stats(LX, true).memory` reports `luaumemory`,
+`luaudisk`, `luauviews`, `luaustored` and `luautrims`.
 
 With `spill = false` the budget is not used, and history is kept in memory
 whole, however much that is — or, with `horizon = n`, history older than n
@@ -1952,8 +2068,14 @@ always a store. A *native call* that writes storage is a different thing:
 `fill` and `copy` are C calls like any other. The call rule decides whether
 the call is an event, and the slots it writes get their history either way.
 The one exception is a call that writes a declared container (`rawset(Stk, i,
-v)`, a `buffer.write*` into a registered buffer): it is the vwrite, and the call
-is how the VM made it.
+v)`, `table.insert`, `table.move(src, f, e, t, Stk)`, a `buffer.write*` into a
+registered buffer): it is the vwrite, and the call is how the VM made it.
+`table.move` writes each slot it copies into: a vwrite of the value moved
+there — the T-symbol its source slot held, a vread when the source is declared
+too, or the value as it is, with the source slot's history behind it — every
+value read before any is written (owner, 2026-10-12; E6: Luraph v15 writes a
+call's results and varargs into its register file this way, and the listing
+read registers nothing had assigned).
 
 **The call rule, exactly.** A call is a concrete event when **both** hold:
 
@@ -2244,9 +2366,11 @@ allocates nothing the guest can see: its graph and shadows are C++ memory, and
 the few Lua objects it creates (container identity tables, the call stub) are in
 the debugger's memory category. One change is made to guest state: an
 environment table executing a `FASTCALL` has its `safeenv` flag cleared, so the
-builtin call goes through an ordinary `CALL` the engine can decode — the same
-change the debugger already makes when it builds a stop context, and not
-observable through any API.
+builtin call goes through an ordinary `CALL` the engine can decode — the change
+a write through `context.env` or `xdebug.getfenv()` makes too. It is not
+observable through any API, only by how deep a recursion that calls a builtin
+at its bottom can go: the engine is on for analysis, and the guest's call
+limits otherwise hold exactly (see [Call limits](#call-limits-the-hosts-frames-are-left-out)).
 
 #### `symbolic.profile([on])` → previous / `symbolic.profiled([limit])` → report
 
@@ -2662,22 +2786,24 @@ location, because then closure *values* resolve too (`closure(F7)` in
 | `tsym_transfers` | `0` | how many times a fresh T-symbol (a vread) may make a new one: each operation that makes a T-symbol from it takes one, and the new one starts with what it left; moving a value is no transfer. `0` (or `math.huge`): no limit. See [`tsym_status`](#symbolictsym_statuslx-container--limits--limits--nil) |
 | `tsym_csymlimit` | `0` | in how many C-symbolic events a fresh T-symbol may take part before it is one no more; what is made from it carries what it has left. `0` (or `math.huge`): no limit |
 | `tracepaths` | `0` | record each exploration's first N instructions (`pc OPCODE depth=d -> callee`) in `explored()[i].trace` (`true` = 256) |
-| `skipimpure` | `true` | on an exploration, an impure call is replaced by a stub returning nothing; `false` ends the path there instead |
+| `skipimpure` | `true` | on an exploration, an impure call is replaced by a stub returning nothing; `false` ends the path there instead. `pcall` and `xpcall` are calls, not impure: a Lua function they call runs on the path, a C function is decided as if the path called it (an impure one stubbed: the protected call returns `true` and nothing) |
 | `userdatareads` | `true` | an exploration may index userdata; `false` ends the path at the first one |
 | `pure` | — | a list of C functions to treat as pure on explorations |
 | `maxoutput` | `0` (no limit) | optional: at most this many entries are kept, later ones counted in `stats().dropped`; `0` keeps every one, which is the default. Past `outputmemory` the output goes to disk, so it does not fill memory; an entry keeps the values it moved, rendered up to `rendermax` characters each |
 | `rendermax` | 4,000 | how many characters of a string a rendered value keeps (`"..."..` past it). Every entry keeps its operands' renderings and a non-printable byte renders as four characters, so a program that grinds through binary strings (a decoder, a decompressor) needs a small one; a string literal in `decompile` is cut at it too |
 | `only` | — | a list of virtual functions — the values the `symbolic.vpc` vfunction location holds (an opcode array, say) — and only activations of these make events. Every other activation is tracked as usual (T-sym, history), so an event that depends on it still reaches into it, but none of its own instructions is an event. For an obfuscator's runtime helpers (Luraph's constant decryptor) that run thousands of statements per string. `false` or `{}` clears it; reported as a count |
-| `memory` | 1.5 GB | bytes of history in memory — every entry slot, what live entries hold, what free slots keep; near it the oldest history goes to disk and free slots give their blocks back |
+| `memory` | 1.4 GB | bytes of history in memory — every entry slot, what live entries hold, what free slots keep; near it the oldest history goes to disk and free slots give their blocks back |
+| `writebuffer` | 100 MB | the write buffer the stored history goes to disk through: a segment file's own, flushed in writes this large (a read of that segment flushes it first) |
 | `readin` | 100 MB | history read back from disk: 1 MB chunks, least recently used out |
 | `spill` | `true` | store old history to disk; `false`: cut it at `horizon` instead |
 | `spillsegment` | 50 MB | the size of a history segment file |
-| `outputmemory` | 1.5 GB | the C-symbolic output in memory (its segments and its index); past it the oldest segment goes to disk, then the oldest of the index |
+| `outputmemory` | 1.4 GB | the C-symbolic output in memory (its segments and its index); past it and `outputwritebuffer` the oldest segments go to disk together, then the oldest of the index |
+| `outputwritebuffer` | 100 MB | how far past `outputmemory` the output gathers before what is past the budget is written, in one go |
 | `outputsegment` | 50 MB | the size of an output segment |
 | `outputreadin` | 100 MB | output read back from disk: 1 MB chunks, least recently used out |
 | `spilldir` | system temp | where the segments go (in a `custom-luau-history-<pid>` directory, `-L<n>` for level `n` past the first, removed at exit) |
 | `horizon` | `0` (none) | with `spill = false`: history older than this many entries is cut (`#seq`); `0` keeps it all |
-| `maxhistory` | 100,000 | a chain deeper than this (counting only what is not yet emitted) is cut, its tail becoming an origin; `0`: no limit |
+| `maxhistory` | 100,000 | a chain deeper than this (counting only what is not yet emitted) is cut half of `maxhistory` back from its newest entry, following its deepest input: the entry there becomes an origin (its inputs named by seq) and what is behind it can be freed, so a walk keeps between half of `maxhistory` and `maxhistory` of the newest entries of each chain it follows (until 2026-10-12 the newest entry became the origin and all of the chain was lost: E2). `stats().historycuts` counts the cuts; `0`: no limit |
 
 Options are a level's own. A level `vregs`/`vcontext` make starts with level
 1's options (and its `pure` functions); `only` is never carried over — its
@@ -3180,13 +3306,21 @@ values at the next step at the same call depth):
   a count the interpreter loops on, and that loop is not a symbolic jump.
   For the VM's own use of a builtin — a callee that is concrete — the engine
   models `unpack`/`table.unpack`, `select`, `rawget`, `setmetatable`, `assert`,
-  `pcall`/`xpcall`, and `rawset`, `table.insert` and the `buffer.read*`/`write*`
-  accessors on a declared container or a registered buffer or range: they move
-  vregs (*plumbing*), so their effect is in the vreads and vwrites they produce
-  rather than in a call statement. `rawset` and `table.insert` into anything
-  else are ordinary native calls. `select("#", ...)` is a count, never
-  symbolic. When the *virtual program* calls the same builtin (the callee is a
-  T-sym), it is an ordinary call.
+  `pcall`/`xpcall`, and `rawset`, `table.insert`, `table.move` and the
+  `buffer.read*`/`write*` accessors on a declared container or a registered
+  buffer or range: they move vregs (*plumbing*), so their effect is in the
+  vreads and vwrites they produce rather than in a call statement. `rawset`,
+  `table.insert` and `table.move` into anything else are ordinary native
+  calls. `select("#", ...)` is a count, never symbolic. When the *virtual
+  program* calls the same builtin (the callee is a T-sym), it is an ordinary
+  call.
+  **The VM's `pcall` is a call of what it calls.** (owner, 2026-10-12; E7)
+  `pcall(f, ...)` / `xpcall(f, h, ...)` with the builtin and `f` both concrete
+  and `f` a Lua function — Luraph v15's wrapper running its interpreter — is
+  no call event and puts no jump on its status: `f`'s parameters take the
+  arguments' symbols, and what comes back is what `f` returned, the status
+  concrete. (It was a `call pcall` event, so every virtual call read
+  `pcall(<interpreter>, ...)` followed by four jumps on its results.)
 - **The `debug` library.** See the next section.
 - **Branches.** A conditional jump with a T-sym condition is a concrete event;
   the instructions after it are attributed to it until the next one.
@@ -3246,6 +3380,7 @@ off, and timers neither count the path's instructions nor fire on it.
 | the path... | outcome |
 |---|---|
 | calls a C function not known to be pure or mutating-and-restorable | replaced by a stub returning nothing, the call recorded as `skipped` (or the path ends, with `skipimpure = false`) |
+| calls `pcall` / `xpcall` | a call, not a callback: a Lua function it calls runs as the path's own code (owner, 2026-10-12; E4 — they were stubbed, so no path and no callback probe could enter a Luraph v15 virtual function, whose wrapper `pcall`s its interpreter); a C function is decided by the rows above, an impure one replaced by the stub, so the protected call returns `true` |
 | calls `print`, `task.*`, coroutines, Instance methods, `math.random`, hooked functions... | as above |
 | enters debugger code (a hook body) | ends: `debugger-code` |
 | stores into userdata/strings/vectors/buffers by index, or into a table whose `__newindex` is a C function | ends: `userdata-store` / `c-newindex` |
@@ -3673,7 +3808,15 @@ callee's code (which follows it in the log, as the callee ran).
 | `host-gc` | 40,000 `csymcb` callbacks over a guest that allocates nothing: the host's own collection frees its sentinel table and nearly all the callbacks' contexts and datas, keeps the host's part of the heap under 32 MB, and leaves the guest's weak table exactly as it is with no debugger |
 | `symbolic-budgets` | history: 1.2 M live entries under a 16 MB budget stay within it (free slots given back); the output: 420,000 entries of three interleaved threads under a 4 MB output budget stay within it, the index's pages and seq runs on disk, and each thread's program is byte for byte that of a run in memory; the files are gone after the run |
 | `symbolic-storage` | the C-symbolic output in 4 KB segments: 21 of 23 stored to disk and read back; `symbolized`, `csymlist` of the oldest entries, the listing and the assembly byte for byte those of a run that kept it in memory; the files are gone after the run |
-| `buffer-store` | guest buffers under `--buffer-memory 4 --buffer-readin 1`: 32 of them through the file, freed and its space reused, copied to and from memory buffers and through a string, their pages let go and read back; the program prints what it prints with every buffer in memory |
+| `buffer-store` | buffers under `--buffer-memory 4 --buffer-write 1 --buffer-readin 1`: 32 of them through the file, freed and its space reused, copied to and from memory buffers and through a string, their pages let go and read back; the program prints what it prints with every buffer in memory |
+| `heap-store` | the rest of the Luau heap under `--heap-memory 8 --heap-write 1 --heap-readin 1`: tables, strings and closures past the budget placed in chunks of the file, two thirds freed and reused, the pages let go and read back; the program prints what it prints with the heap in memory, and the file goes with the process |
+| `debugger-hostlimits` | the depth at which the guest's recursion overflows, calling a Lua function, `math.floor`, `getfenv`, `debug.info`, `error` and `newproxy` at the bottom, is the same with no debugger, with the stealth wrappers, with the Lua function, `math.floor` and `newproxy` hooked (each hook having run), with a `calls` monitor naming `math.floor` (having fired) and with a 500-frame-deep error monitor that itself does not overflow |
+| `debugger-errorkinds` | the error monitor stops on a VM error, `error()`, a missing member (`__index`) and a refused assignment (`__newindex`) a pcall swallows, and not on one a debugger hook body raises |
+| `debugger-errmon-frames` | an error monitor whose handler goes 200 frames deep, at errors pcall catches on the top level and in a coroutine: every pcall returns what it returns without the debugger (the thread's running frame used to point into a freed array) |
+| `debugger-fire-nesting` | a 5 ms timer asks for a BindableEvent's fire while the last handler still runs: every handler starts at a scheduler step with a one-line traceback, and the run lasts |
+| `symbolic-pcallmove` | on a path, `pcall`/`xpcall` of a Lua function run it (`pcall(print)` stubbed, `true`); a VM's own `pcall` of its interpreter is no call and no jump; `table.move` into the declared register file is a vwrite of each slot |
+| `symbolic-maxhistory` | a 5,000-step accumulation under `maxhistory = 1000`: the walk keeps 1,000-4,000 of the newest entries, the cuts are counted, and the listing reads the value |
+| `roblox-property-signals` | without the debugger: a same-value write fires neither `Changed` nor the property's signal; a handler re-setting a new value runs 80 times, then Roblox's re-entrancy error; Infinite Yield's enableshiftlock ends |
 | `symbolic-globals` | every descriptor type parses; a declared global through `GETGLOBAL`/`SETGLOBAL`, the environment table, `rawget`/`rawset` and `GETIMPORT`; `vcontext_update` moving it and `nil` voiding it |
 | `symbolic-rollback` | explorations leave the program byte-identical to a run with no debugger |
 | `symbolic-toyvm` | a hand-written VM, devirtualized with both table and register contexts |
@@ -3689,7 +3832,7 @@ callee's code (which follows it in the log, as the callee ran).
 | `symbolic-threadout` | one program per thread: two coroutines resumed a virtual instruction at a time and the main thread each decompile to their own program, whole, in order and alone, and `symbolized()` tags the same entries with the same number |
 | `symbolic-tsymreset` | `tsym_reset`: a print of a value read from the context is an event before it and not after it (a register and a table slot), a fresh read of the context is T-sym again, and a coroutine's T-symbols outlive the main thread's reset; the control run keeps all four |
 | `debugger-interrupt` | `xdebug.interrupt`: nothing stops until the asking callback returns; `nil` stops the running thread first, then each suspended coroutine and the parked task where it waits; a local written in a suspended thread's interrupt is what it sees when resumed, and its `exit()` unwinds it when it next runs |
-| `debugger-fireevent` | `xdebug.fire_event` on a BindableEvent, RemoteEvent, BindableFunction, RemoteFunction, StringValue, Part and a signal fires each after the stop, each handler on its own thread with `debug.info(2, "f")` nil; `set_readonly_property` on `game.PlaceId`, `ClassName`, `Name` and a member that does not exist, until the script's own write |
+| `debugger-fireevent` | `xdebug.fire_event` on a BindableEvent, RemoteEvent, BindableFunction, RemoteFunction, StringValue, Part and a signal fires each at the scheduler's next step, after the program's thread, each handler on its own thread with `debug.info(2, "f")` nil; `set_readonly_property` on `game.PlaceId`, `ClassName`, `Name` and a member that does not exist, until the script's own write |
 | `debugger-lifecycle` | `end`/`onend` for finished, errored and suspended threads; `fend` once, after deferred work; `fexit` calling `fend` with its reason |
 | `symbolic-realmode` | `vmexit`/`vmenter`: every real-mode instruction an event as it ran, its writes indexed continuously and leading nowhere, nothing outside real mode reaching into it |
 | `symbolic-luraphshape` | a toy VM shaped like Luraph 14.7: a self-patched opcode and constant read as code (`"code"`; the control run without it shows the symbolic dispatch), the vpc rule on a wrapper suspended in `pcall(interpreter)` when the engine was enabled (its activation has a serial; its helper's `...` is not its argument), a helper's concrete count staying concrete, and a virtual function the host enters twice as a metamethod being both runs, each with its return; the listing parses; `only = { main }` keeps the other function's events out while main's statements stay |
