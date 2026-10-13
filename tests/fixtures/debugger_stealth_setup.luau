@@ -1,6 +1,8 @@
 -- DEBUGGER STEALTH: the DEBUGGER under test (see debugger_stealth_attacker.luau): registers every callback kind and concealed hooks,
 -- and does ordinary debugger work (prints, allocates, reads the guest env).
 -- None of it may be observable from the executor script.
+-- Line spoofing off: the attacker is multi-line (debugger_stealth_runtime.cmake).
+xdebug.line_spoofing(false)
 local guest = xdebug.getfenv()
 local fired = {}
 local function note(k) fired[k] = (fired[k] or 0) + 1 end

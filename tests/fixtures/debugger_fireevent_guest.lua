@@ -7,6 +7,7 @@ be.Event:Connect(function(a, b)
 	-- the engine starts a handler on a thread of its own, with nothing of what
 	-- fired it on the stack
 	print("event", a, b, debug.info(2, "f") == nil, coroutine.running() ~= main)
+	FIRST_HANDLER = true -- the setup reads xdebug.fire_pending() here
 end)
 local re = Instance.new("RemoteEvent")
 re.OnClientEvent:Connect(function(...)
@@ -29,6 +30,9 @@ end)
 local part = Instance.new("Part")
 part.Changed:Connect(function(p)
 	print("part changed", p)
+	if p == "Size" then
+		LAST_HANDLER = true -- the last fire's: nothing is pending
+	end
 end)
 part:GetPropertyChangedSignal("Name"):Connect(function()
 	print("name signal")

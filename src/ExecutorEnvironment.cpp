@@ -2931,7 +2931,22 @@ struct ExecutorEnvironment::Impl
         }
 
         lua_newtable(state);
-        lua_pushstring(state, info.source ? info.source : ""); lua_setfield(state, -2, "source");
+        if (info.source && *info.source != '=' && *info.source != '@' && custom_luau_spoofing(state)
+            && std::strpbrk(info.source, "\n\r"))
+        {
+            // xdebug.line_spoofing: a chunk named after its own source reads
+            // that source as one line, as its short_src does
+            std::string oneLine;
+            for (const char* c = info.source; *c; ++c)
+                if (*c != '\n' && *c != '\r')
+                    oneLine += *c;
+            lua_pushlstring(state, oneLine.data(), oneLine.size());
+        }
+        else
+        {
+            lua_pushstring(state, info.source ? info.source : "");
+        }
+        lua_setfield(state, -2, "source");
         lua_pushstring(state, info.short_src ? info.short_src : ""); lua_setfield(state, -2, "short_src");
         lua_pushstring(state, info.what ? info.what : ""); lua_setfield(state, -2, "what");
         lua_pushstring(state, info.name ? info.name : ""); lua_setfield(state, -2, "name");
@@ -4508,6 +4523,9 @@ ExecutorEnvironment::ExecutorEnvironment(
     : impl_(std::make_unique<Impl>(globalState, compile, unsafe, stepFromStart))
 {
     impl_->debugger = std::make_unique<Debugger>(globalState, std::move(compile));
+    // xdebug.line_spoofing: on by default when --debugger attaches a setup
+    // (the Debugger object exists for every --executor run)
+    custom_luau_line_spoofing = stepFromStart;
     impl_->sandbox = sandbox;
     // --no-sandbox is what an operator reaches for when they want the debugger
     // to be able to write where they ask; before this it only froze globals and

@@ -919,6 +919,10 @@ out of scope.
   step, since it is checked from the step hook.
 - **`--debugger` steps the whole program**, including the parts you are not
   watching. That is the price of covering the first frame.
+- **`--debugger` makes the guest read every line as 1** (line spoofing, on by
+  default; see [`xdebug.line_spoofing`](#xdebugline_spoofingon--whether-it-was-on)).
+  A one-line obfuscated script cannot tell; a multi-line one can, so turn it
+  off for one with `xdebug.line_spoofing(false)`.
 - **`--debugger` does NOT compile the guest differently**, and leaves its
   environment `safeenv` -- Luau's mark that lets a `LOP_FASTCALL` run a builtin
   inline -- unless something **writes** through a live view of it
@@ -996,6 +1000,8 @@ why that is not a mode you can turn off.
 | `lock()` / `unlock()` / `islocked()` | Cooperative turn-taking between debugging threads. |
 | `useragent([mode])` / `setrequestform([form])` | The shape of `--online` requests. |
 | `fire_event(target, ...)` | Fire an event the way the engine does — an Instance's own (`BindableEvent`, `RemoteEvent`, `BindableFunction`, `RemoteFunction`, `.Changed` for anything else) or any signal — at the Roblox scheduler's next step. |
+| `fire_pending()` | How many `fire_event` requests have not started their handlers yet. |
+| `line_spoofing([on])` | Whether the guest reads every line as 1 and a chunk named after its source as one line (on by default). |
 | `set_readonly_property(instance, member, value)` | `instance[member]` reads `value` from now on, read-only, computed or not a member at all. |
 | `interrupt(thread \| nil, callback)` | Once the calling callback returns, stop that thread — or every thread, the caller's included — and call `callback(context)` as a stop of each. |
 
@@ -1006,19 +1012,19 @@ And beside it, `symbolic` — the symbolic-execution engine; see
 
 The table above is the index; this is the reference. For each routine: what it
 is **for**, what it does **inside**, and its part in keeping the debugger
-**undetectable** to the program it watches. Twenty-one `xdebug` functions, all
+**undetectable** to the program it watches. Twenty-three `xdebug` functions, all
 of them reachable **only from the debugger's own environment**:
 
 ```
-connect  disconnect  end  fend  fexit  fire_event  getaddress  getfenv
-hookfunc  interrupt  isdbghooked  ishooked  islocked  lock  onend
-restorefunc  secure_call  set_readonly_property  setrequestform  unlock
-useragent
+connect  disconnect  end  fend  fexit  fire_event  fire_pending  getaddress
+getfenv  hookfunc  interrupt  isdbghooked  ishooked  islocked  line_spoofing
+lock  onend  restorefunc  secure_call  set_readonly_property  setrequestform
+unlock  useragent
 ```
 
-Twelve are the debugger's own (`connect`, `disconnect`, `end`, `onend`, `fend`,
-`fexit`, `getfenv`, `useragent`, `setrequestform`, `fire_event`,
-`set_readonly_property`, `interrupt`, created by `Debugger::install`); nine are added by the
+Fourteen are the debugger's own (`connect`, `disconnect`, `end`, `onend`, `fend`,
+`fexit`, `getfenv`, `useragent`, `setrequestform`, `fire_event`, `fire_pending`,
+`line_spoofing`, `set_readonly_property`, `interrupt`, created by `Debugger::install`); nine are added by the
 executor environment onto the same table (`hookfunc`, `restorefunc`,
 `ishooked`, `isdbghooked`, `lock`, `unlock`, `islocked`, `secure_call`,
 `getaddress`). Beside `xdebug` the environment has `symbolic`, the
@@ -1083,7 +1089,16 @@ dispatch mode the guest has no API to read.
 
 **Internals.** Finds the registration by id in the thread's session, releases
 its callback and parameter references; `true` when found, `false` when already
-gone. Safe to call twice, and from inside the registration's own handler.
+gone. Safe to call twice, and from inside any handler, the registration's own
+included. A handler runs in the middle of the debugger's walk of the thread's
+registrations, so there the registration is only marked dead — it never fires
+again — and is removed when the walk ends. A registration a handler
+**connects** is live from the next event, not the one being dispatched. (Until
+2026-10-13 the claim above was not true — D2: disconnect erased the
+registration under the walk, which then skipped the registration that moved
+into its place and read past the end of the list, a segfault whenever a `calls`
+monitor disconnected itself with another registered after it.
+`tests/debugger_selfdisconnect_runtime.cmake`.)
 
 **Undetectability.** —
 
@@ -1379,6 +1394,82 @@ category. The arguments are what the callback passed — values it built are
 the debugger's (hidden from `getgc`) wherever the handler keeps them.
 
 `tests/debugger_fireevent_runtime.cmake` fires all six kinds and a signal.
+
+#### `xdebug.fire_pending()` → a count
+
+**Purpose.** How many `fire_event` requests have not started their handlers
+yet (owner, 2026-10-13): queued by a callback, or handed to the scheduler and
+not fired at a step yet. A request stops counting the moment its handlers are
+started, so inside a fired handler its own request is not counted, and one
+whose run ended before it fired is not counted either.
+
+**What it is for: pacing.** A fire waits for the scheduler's next step, and the
+handlers of one step run one after another — under the symbolic engine a
+handler that runs a command can take seconds. A setup that fires the next event
+on a side effect of the last (a global the handler sets) fires faster than the
+handlers start whenever one handler causes that side effect twice, and the
+backlog never drains. In the Infinite Yield commands run the backlog reached
+27, the size of the setup's ring of keybind keys: each new command's bind then
+replaced the bind of a command still waiting, whose handler, when it started,
+ran the newer command, and 26 commands never ran. Fire the next event only when
+`xdebug.fire_pending()` is `0`.
+
+**Internals.** A counter: `fire_event` adds one, and the scheduler's callback
+that fires a request takes one off before it starts the handlers (or drops the
+request at the end of the run).
+
+`tests/debugger_fireevent_runtime.cmake` reads it after queuing seven requests
+(7), in the first handler (6) and in the last (0).
+
+#### `xdebug.line_spoofing([on])` → whether it was on
+
+**Purpose.** Make the guest read its source as one line (owner, 2026-10-13),
+**on by default** whenever `--debugger` is given. An obfuscated script is one
+line: every line number it can read is 1, and a chunk named after its own
+source (`loadstring` without a name gives `[string "..."]`) shows the
+beginning of that source. A formatted copy of it would read other lines, and
+a chunk name cut at its first newline. With line spoofing on, what the guest
+reads is what the one-line original would:
+
+- every line of a Lua function is 1: `debug.info(level, "l")` and
+  `debug.info(f, "l")`, `debug.getinfo`, the `chunk:line:` that `error`,
+  `assert`'s caller, `luaL_where` and every runtime error put in front of the
+  message, and every `debug.traceback` line (C functions keep `-1`);
+- a chunk named after its own source is named after that source with every
+  newline removed: `[string "local a = 1local b = nil..."]` where it would
+  read `[string "local a = 1..."]`, and the executor's `getinfo(...).source`
+  likewise. Chunks named `=name` or `@path` are unchanged.
+
+`xdebug.line_spoofing(false)` turns it off, `true` on again; with no argument
+it only reports. Without `--debugger` it is off and cannot be turned on.
+
+**The house rule it serves.** Format an obfuscated script to READ it, but run
+the original: line spoofing is the safety net, not the plan. Only newlines are
+removed from a chunk name, so a formatted copy whose chunk is named after its
+source (its indentation stays) still differs from the original there.
+
+**Internals.** One flag, `custom_luau_line_spoofing`
+(`src/luau_patch/CustomLuauHost.h`), read in a private copy of Luau's
+`VM/src/ldebug.cpp` (`auxgetinfo`, `pusherror`) that CMake makes as it does
+`ldo.cpp`. What decides who is reading: code running in the debugger's memory
+category (254) -- the debugger, every callback, the symbolic engine, a host
+reading another thread while a debugger scope is open -- reads the **real**
+lines, so `context.line`, tracebacks in a stop's context, the decompiler and
+every listing keep the formatted script's lines. Everything else (the guest,
+its stealth `debug.info` / `error` / `traceback` wrappers) reads the spoofed
+ones. An error monitor therefore gets `context.line` real and
+`context.error` as the guest's message, `:1:` and all.
+
+**Undetectability.** For a one-line script there is nothing to see: its lines
+are 1 either way. A **multi-line** guest can tell: its lines read 1 with a
+debugger and the real ones without. Turn it off for such a guest
+(`tests/debugger_stealth_runtime.cmake` and `hook_forward_runtime.cmake`
+do, because their guests are multi-line).
+
+`tests/debugger_linespoof_runtime.cmake`: the same multi-line guest without
+the debugger (real lines), with it (every line 1, the chunk name one line,
+the debugger's watch still on line 8), and with `line_spoofing(false)` (exactly
+what it reads without the debugger).
 
 #### `xdebug.set_readonly_property(instance, member, value)` → nothing
 
@@ -3832,7 +3923,9 @@ callee's code (which follows it in the log, as the callee ran).
 | `symbolic-threadout` | one program per thread: two coroutines resumed a virtual instruction at a time and the main thread each decompile to their own program, whole, in order and alone, and `symbolized()` tags the same entries with the same number |
 | `symbolic-tsymreset` | `tsym_reset`: a print of a value read from the context is an event before it and not after it (a register and a table slot), a fresh read of the context is T-sym again, and a coroutine's T-symbols outlive the main thread's reset; the control run keeps all four |
 | `debugger-interrupt` | `xdebug.interrupt`: nothing stops until the asking callback returns; `nil` stops the running thread first, then each suspended coroutine and the parked task where it waits; a local written in a suspended thread's interrupt is what it sees when resumed, and its `exit()` unwinds it when it next runs |
-| `debugger-fireevent` | `xdebug.fire_event` on a BindableEvent, RemoteEvent, BindableFunction, RemoteFunction, StringValue, Part and a signal fires each at the scheduler's next step, after the program's thread, each handler on its own thread with `debug.info(2, "f")` nil; `set_readonly_property` on `game.PlaceId`, `ClassName`, `Name` and a member that does not exist, until the script's own write |
+| `debugger-fireevent` | `xdebug.fire_event` on a BindableEvent, RemoteEvent, BindableFunction, RemoteFunction, StringValue, Part and a signal fires each at the scheduler's next step, after the program's thread, each handler on its own thread with `debug.info(2, "f")` nil; `set_readonly_property` on `game.PlaceId`, `ClassName`, `Name` and a member that does not exist, until the script's own write; `fire_pending` is 7 with seven queued, 6 in the first handler, 0 in the last |
+| `debugger-selfdisconnect` | a `calls` monitor that disconnects itself with another registered after it (D2: a segfault), one that disconnects a later registration and connects a new one, and an `error` monitor that disconnects itself: the walk skips nothing, a disconnected registration never fires again, a connected one is live from the next call |
+| `debugger-linespoof` | a multi-line guest reads its lines (debug.info, errors, a traceback) and loads a three-line chunk without a name: without the debugger the real lines; with it every line is 1 and the chunk is named as one line while the debugger's watch reads line 8; with `xdebug.line_spoofing(false)` exactly what it reads without the debugger |
 | `debugger-lifecycle` | `end`/`onend` for finished, errored and suspended threads; `fend` once, after deferred work; `fexit` calling `fend` with its reason |
 | `symbolic-realmode` | `vmexit`/`vmenter`: every real-mode instruction an event as it ran, its writes indexed continuously and leading nowhere, nothing outside real mode reaching into it |
 | `symbolic-luraphshape` | a toy VM shaped like Luraph 14.7: a self-patched opcode and constant read as code (`"code"`; the control run without it shows the symbolic dispatch), the vpc rule on a wrapper suspended in `pcall(interpreter)` when the engine was enabled (its activation has a serial; its helper's `...` is not its argument), a helper's concrete count staying concrete, and a virtual function the host enters twice as a metamethod being both runs, each with its return; the listing parses; `only = { main }` keeps the other function's events out while main's statements stay |

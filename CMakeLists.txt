@@ -424,19 +424,20 @@ get_target_property(_luau_vm_sources Luau.VM SOURCES)
 set(_custom_luau_vm_sources "")
 set(_removed_luau_vm_sources "")
 foreach(_luau_source IN LISTS _luau_vm_sources)
-    if(_luau_source MATCHES "(^|[/\\\\])(lbuffer|ldo|lvmexecute|lvmutils)[.]cpp$")
+    if(_luau_source MATCHES "(^|[/\\\\])(lbuffer|ldebug|ldo|lvmexecute|lvmutils)[.]cpp$")
         list(APPEND _removed_luau_vm_sources "${CMAKE_MATCH_2}")
     else()
         list(APPEND _custom_luau_vm_sources "${_luau_source}")
     endif()
 endforeach()
 list(SORT _removed_luau_vm_sources)
-if(NOT _removed_luau_vm_sources STREQUAL "lbuffer;ldo;lvmexecute;lvmutils")
-    message(FATAL_ERROR "Unable to replace Luau's VM/src lbuffer, ldo, lvmexecute and lvmutils (found: ${_removed_luau_vm_sources})")
+if(NOT _removed_luau_vm_sources STREQUAL "lbuffer;ldebug;ldo;lvmexecute;lvmutils")
+    message(FATAL_ERROR "Unable to replace Luau's VM/src lbuffer, ldebug, ldo, lvmexecute and lvmutils (found: ${_removed_luau_vm_sources})")
 endif()
 set_property(TARGET Luau.VM PROPERTY SOURCES "${_custom_luau_vm_sources}")
 target_sources(Luau.VM PRIVATE
     "${_generated_luau_vm_dir}/lbuffer.cpp"
+    "${_generated_luau_vm_dir}/ldebug.cpp"
     "${_generated_luau_vm_dir}/ldo.cpp"
     "${_generated_luau_vm_dir}/lvmexecute.cpp"
     "${_generated_luau_vm_dir}/lvmutils.cpp")
@@ -1184,6 +1185,26 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_fireevent_setup.luau"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-fireevent-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_fireevent_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-selfdisconnect-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_selfdisconnect_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_selfdisconnect_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-selfdisconnect-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_selfdisconnect_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-linespoof-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_linespoof_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_linespoof_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-linespoof-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_linespoof_runtime.cmake"
     )
 
     add_test(

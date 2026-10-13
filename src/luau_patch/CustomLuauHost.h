@@ -254,3 +254,72 @@ inline void custom_luau_enterci(lua_State* L, CallInfo* ci)
     if (LUAU_UNLIKELY(ci - L->base_ci >= LUAI_MAXCALLS))
         custom_luau_checkci(L, ci);
 }
+
+// *** LINE SPOOFING: THE GUEST SEES ITS SOURCE AS ONE LINE. *** (owner,
+// 2026-10-13) An obfuscated script is one line, so every line number it can
+// read is 1 and a chunk named after its own source ([string "..."], what
+// loadstring without a name gives) shows the source's beginning. A formatted
+// copy of it would show other lines and a name cut at its first newline. While
+// custom_luau_line_spoofing is set (xdebug.line_spoofing; on while a debugger
+// is attached), what the GUEST reads is what the one-line script would give:
+// every line of a Lua function is 1 -- currentline, linedefined, the
+// "chunk:line:" of an error, a traceback -- and a chunk named after its source
+// is named after that source with its newlines removed. The host (code running
+// in memory category 254: the debugger, its callbacks, the symbolic engine)
+// reads the real lines. Patched into the ldebug.cpp copy (auxgetinfo and
+// pusherror); the executor's getinfo removes the newlines from `source`.
+extern bool custom_luau_line_spoofing;
+
+inline bool custom_luau_spoofing(const lua_State* L)
+{
+    if (!custom_luau_line_spoofing || L->activememcat == CUSTOM_LUAU_HOST_MEMCAT)
+        return false;
+    // a debugger scope switches the main thread too: the host reading another
+    // thread's frames
+    const lua_State* main = L->global->mainthread;
+    return !(main && main->activememcat == CUSTOM_LUAU_HOST_MEMCAT);
+}
+
+// A line of a Lua function as the guest reads it (-1 and 0, "none", kept).
+inline int custom_luau_spoofline(const lua_State* L, int line)
+{
+    return line > 0 && custom_luau_spoofing(L) ? 1 : line;
+}
+
+// luaO_chunkid as the guest reads it: a chunk named after its own source
+// ([string "..."]) whose name has a newline is named as if it had none.
+inline const char* custom_luau_chunkid(const lua_State* L, char* buf, size_t buflen, const char* source, size_t srclen)
+{
+    if (*source == '=' || *source == '@' || !custom_luau_spoofing(L))
+        return luaO_chunkid(buf, buflen, source, srclen);
+    size_t end = 0; // luaO_chunkid's own end: the first NUL
+    bool newline = false;
+    for (; end < srclen && source[end] != '\0'; ++end)
+        newline = newline || source[end] == '\n' || source[end] == '\r';
+    if (!newline)
+        return luaO_chunkid(buf, buflen, source, srclen);
+    // buf = [string "the source, newlines removed"], cut with "..." as
+    // luaO_chunkid cuts one line
+    const size_t room = buflen - sizeof("[string \"...\"]");
+    size_t at = 0;
+    const char* open = "[string \"";
+    while (*open)
+        buf[at++] = *open++;
+    size_t kept = 0;
+    size_t i = 0;
+    for (; i < end && kept < room; ++i)
+    {
+        if (source[i] == '\n' || source[i] == '\r')
+            continue;
+        buf[at++] = source[i];
+        ++kept;
+    }
+    bool more = false;
+    for (; i < end && !more; ++i)
+        more = source[i] != '\n' && source[i] != '\r';
+    const char* close = more ? "...\"]" : "\"]";
+    while (*close)
+        buf[at++] = *close++;
+    buf[at] = '\0';
+    return buf;
+}

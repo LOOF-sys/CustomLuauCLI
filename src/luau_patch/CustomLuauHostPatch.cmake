@@ -270,6 +270,7 @@ lua_CFunction custom_luau_guestfacing[CUSTOM_LUAU_GUESTFACING_MAX] = {};
 int custom_luau_guestfacingcount = 0;
 lua_CFunction custom_luau_hostfunctions[CUSTOM_LUAU_GUESTFACING_MAX] = {};
 int custom_luau_hostfunctioncount = 0;
+bool custom_luau_line_spoofing = false;
 
 // Whether L is handling an overflow `mark` stands for: marked, and the
 // call-frame array still past the limit it was for.
@@ -369,3 +370,31 @@ custom_luau_host_patch(_lvmutils lvmutils.cpp [=[    ci->flags = 0;
     custom_luau_enterci(L, ci); // CustomLuauCLI
 ]=] 1)
 file(WRITE "${_generated_luau_vm_dir}/lvmutils.cpp" "${_lvmutils}")
+
+# --------------------------------------------------------------- ldebug.cpp
+# Line spoofing (CustomLuauHost.h): what the guest reads of its lines and of a
+# chunk named after its source -- lua_getinfo's "s" and "l" (debug.info,
+# debug.traceback, error's and luaL_where's "chunk:line:") and the prefix of a
+# runtime error.
+file(READ "${_luau_vm_src}/ldebug.cpp" _ldebug)
+custom_luau_host_patch(_ldebug ldebug.cpp [=[#include "lvm.h"
+]=] [=[#include "lvm.h"
+#include "CustomLuauHost.h" // CustomLuauCLI
+]=] 1)
+custom_luau_host_patch(_ldebug ldebug.cpp [=[                ar->linedefined = (FFlag::LuauCIProto && ci != nullptr ? ci->p : f->l.p)->linedefined;
+                ar->short_src = luaO_chunkid(ar->ssbuf, sizeof(ar->ssbuf), getstr(source), source->len);
+]=] [=[                ar->linedefined = custom_luau_spoofline(L, (FFlag::LuauCIProto && ci != nullptr ? ci->p : f->l.p)->linedefined); // CustomLuauCLI
+                ar->short_src = custom_luau_chunkid(L, ar->ssbuf, sizeof(ar->ssbuf), getstr(source), source->len); // CustomLuauCLI
+]=] 1)
+custom_luau_host_patch(_ldebug ldebug.cpp [=[                ar->currentline = isLua(ci) ? currentline(L, ci) : -1;
+]=] [=[                ar->currentline = isLua(ci) ? custom_luau_spoofline(L, currentline(L, ci)) : -1; // CustomLuauCLI
+]=] 1)
+custom_luau_host_patch(_ldebug ldebug.cpp [=[                ar->currentline = f->isC ? -1 : f->l.p->linedefined;
+]=] [=[                ar->currentline = f->isC ? -1 : custom_luau_spoofline(L, f->l.p->linedefined); // CustomLuauCLI
+]=] 1)
+custom_luau_host_patch(_ldebug ldebug.cpp [=[        const char* chunkid = luaO_chunkid(chunkbuf, sizeof(chunkbuf), getstr(source), source->len);
+        int line = currentline(L, ci);
+]=] [=[        const char* chunkid = custom_luau_chunkid(L, chunkbuf, sizeof(chunkbuf), getstr(source), source->len); // CustomLuauCLI
+        int line = custom_luau_spoofline(L, currentline(L, ci)); // CustomLuauCLI
+]=] 1)
+file(WRITE "${_generated_luau_vm_dir}/ldebug.cpp" "${_ldebug}")

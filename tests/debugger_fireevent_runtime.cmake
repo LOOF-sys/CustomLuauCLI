@@ -20,6 +20,8 @@
 #     the member; the script's own write takes over (and fires Changed, as a
 #     write does); a write the client refuses leaves the set value
 #   - a wrong target is an error naming what was given
+#   - xdebug.fire_pending() counts the requests whose handlers have not
+#     started: 7 once all are queued, 6 in the first handler, 0 in the last
 if(NOT DEFINED EXECUTABLE OR NOT DEFINED GUEST OR NOT DEFINED SETUP OR NOT DEFINED WORK_DIR)
     message(FATAL_ERROR "EXECUTABLE, GUEST, SETUP and WORK_DIR are required")
 endif()
@@ -49,6 +51,7 @@ set(expected "[fire]\tEvent
 [bad]\tfalse\txdebug.fire_event: expected an Instance or an RBXScriptSignal, got number
 [bad]\tfalse\txdebug.set_readonly_property: expected an Instance, got table
 [queued]
+[pending]\t7
 after fire
 placeid\t4242\tnumber
 classname\tFake
@@ -60,6 +63,7 @@ name\tMine
 write classname\tfalse\tUnable to assign property ClassName. Property is read only
 classname\tFake
 event\ta\t1\ttrue\ttrue
+[pending first]\t6
 client event\tr1\tr2
 invoke\t21
 client invoke\t5\ttrue
@@ -67,6 +71,7 @@ value changed\thello
 part changed\tName
 name signal
 part changed\tSize
+[pending last]\t0
 ")
 if(NOT stdout STREQUAL expected)
     message(FATAL_ERROR "fire_event / set_readonly_property:\n--- expected\n${expected}--- got\n${stdout}\n${stderr}")

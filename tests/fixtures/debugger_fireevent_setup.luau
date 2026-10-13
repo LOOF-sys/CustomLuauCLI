@@ -17,5 +17,22 @@ xdebug.connect("watch", function(context)
 	print("[bad]", pcall(xdebug.set_readonly_property, {}, "x", 1))
 	-- nothing has fired yet: the events fire at the scheduler's next step
 	print("[queued]")
+	-- seven requests, none started
+	print("[pending]", xdebug.fire_pending())
 	context.resume()
 end, "FIRE_HERE", "write")
+-- a fire counts until its handlers start: in the first handler the other six
+-- are still waiting, in the last none is. (A watch belongs to the thread that
+-- registered it and a handler runs on a thread of its own; a timer runs on
+-- every guest thread.)
+local env = xdebug.getfenv()
+local reported = {}
+xdebug.connect("timer", function(t)
+	for _, name in { "FIRST_HANDLER", "LAST_HANDLER" } do
+		if not reported[name] and env[name] then
+			reported[name] = true
+			print(name == "FIRST_HANDLER" and "[pending first]" or "[pending last]", xdebug.fire_pending())
+		end
+	end
+	t.resume()
+end, "count", 1)

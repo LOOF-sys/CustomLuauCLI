@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <list>
 #include <map>
 #include <set>
 #include <sstream>
@@ -212,6 +213,12 @@ struct Watch
     // for a breakpoint armed from the init call, which runs before the script
     // has declared anything. Resolution is retried as the program runs.
     bool pending = false;
+
+    // Disconnected, or connected, while the thread's registrations were being
+    // walked: not live (enabled is false) until the walk ends, when a dead one
+    // is erased and an arming one is enabled. See WatchWalk.
+    bool dead = false;
+    bool arming = false;
 };
 
 // One debugger per thread. A watch armed on one coroutine does not fire on
@@ -219,7 +226,13 @@ struct Watch
 // them would report stops the caller never asked for.
 struct Session
 {
-    std::vector<Watch> watches;
+    // A list, so a registration connected or disconnected from a callback
+    // moves none of the others under a walk that is still going (WatchWalk).
+    std::list<Watch> watches;
+    // Walks of `watches` in progress on this thread (WatchWalk), and whether a
+    // registration died or was born during one.
+    int walking = 0;
+    bool watchesChanged = false;
     int nextId = 1;
     bool enabled = true;
 
@@ -340,6 +353,57 @@ struct Session
     // CALL, which is too often to unref a registry slot each time.
     const void* callbackEnvPointer = nullptr;
     bool callbackEnvResolved = false;
+};
+
+// *** A REGISTRATION IS NEVER REMOVED WHILE ITS THREAD'S LIST IS WALKED. ***
+// (owner, 2026-10-13; D2) Dispatch walks a thread's registrations and fires
+// each match's callback in the middle of the walk. xdebug.disconnect used to
+// erase from the vector there and then: the walk stepped past the end of the
+// shrunk vector and read a moved-from registration (a segfault in
+// unordered_set::count on infyield and unknown-obfuscated setups whenever a
+// `calls` monitor disconnected itself with another registered after it), and
+// the one moved into the freed slot was skipped for that event. A connect
+// there could also reallocate the vector under the walk. Every walk that can
+// call out holds a WatchWalk: while one is open, disconnect only marks the
+// registration dead and connect marks the new one arming (both not enabled);
+// the last walk to close erases the dead and enables the arming, so a
+// registration connected from a callback is live from the next event, as before.
+void settleWatches(Session& session)
+{
+    session.watchesChanged = false;
+    for (auto it = session.watches.begin(); it != session.watches.end();)
+    {
+        if (it->dead)
+        {
+            it = session.watches.erase(it);
+            continue;
+        }
+        if (it->arming)
+        {
+            it->arming = false;
+            it->enabled = true;
+        }
+        ++it;
+    }
+}
+
+struct WatchWalk
+{
+    explicit WatchWalk(Session& session)
+        : session_(session)
+    {
+        ++session_.walking;
+    }
+    ~WatchWalk()
+    {
+        if (--session_.walking == 0 && session_.watchesChanged)
+            settleWatches(session_);
+    }
+    WatchWalk(const WatchWalk&) = delete;
+    WatchWalk& operator=(const WatchWalk&) = delete;
+
+private:
+    Session& session_;
 };
 
 // Read register `index` of the frame that is currently executing.
@@ -843,7 +907,8 @@ struct Debugger::Impl
     {
         for (const Watch& watch : session.watches)
         {
-            if (!watch.enabled)
+            // an arming registration is live from the next event: it counts
+            if (!watch.enabled && !watch.arming)
                 continue;
             switch (watch.kind)
             {
@@ -932,6 +997,9 @@ struct Debugger::Impl
     // once the stop that asked has handed the thread back to the guest.
     std::vector<int> pendingFires;
     void flushFiredEvents(lua_State* state);
+    // xdebug.fire_pending(): fire_event requests whose handlers have not
+    // started -- queued here or handed to the scheduler and not fired yet.
+    std::size_t firesNotStarted = 0;
 
     // xdebug.interrupt(thread | nil, cb): delivered at the same point.
     struct InterruptRequest
@@ -2450,6 +2518,8 @@ void settleFastcallBail(lua_State* state, Session& session)
 
 void Debugger::Impl::step(lua_State* state, Session& session)
 {
+    // Every walk of session.watches below may fire a callback (D2).
+    WatchWalk walk(session);
     settleFastcallBail(state, session);
     if (!session.enabled)
         return;
@@ -3759,6 +3829,9 @@ namespace
 // thread in the guest's memory category.
 void fireQueuedEvent(lua_State* state, int ref)
 {
+    // Started (or dropped) from here on: no longer what fire_pending counts.
+    if (Debugger::Impl* impl = activeImpl(); impl && impl->firesNotStarted > 0)
+        --impl->firesNotStarted;
     const int top = lua_gettop(state);
     int count = 0;
     {
@@ -4261,7 +4334,10 @@ Debugger::Debugger(lua_State* globalState, CompileCallback compile)
 Debugger::~Debugger()
 {
     if (gActive == this)
+    {
         gActive = nullptr;
+        custom_luau_line_spoofing = false;
+    }
 }
 
 Debugger* Debugger::active()
@@ -4528,6 +4604,7 @@ void Debugger::onError(lua_State* state, const char* message, bool protectedCall
 
     const std::string captured = message ? message : "";
     // Every connect("monitor","error") registration is offered the failure.
+    WatchWalk walk(*session);
     for (Watch& reg : session->watches)
     {
         if (!reg.enabled || reg.kind != Kind::Error)
@@ -4574,6 +4651,7 @@ void Debugger::onRunFinished(const char* error)
         (void)state;
         if (!session.enabled || session.inCallback)
             continue;
+        WatchWalk walk(session);
         for (Watch& reg : session.watches)
         {
         if (!reg.enabled || reg.kind != Kind::Error)
@@ -4777,6 +4855,7 @@ void Debugger::onInstanceAccess(
     if (!session || !session->enabled || session->inCallback)
         return;
     GuestStackGuard stackGuard(state);
+    WatchWalk walk(*session);
     for (Watch& watch : session->watches)
     {
         if (!watch.enabled || watch.kind != Kind::Instance)
@@ -4807,6 +4886,7 @@ void Debugger::onBufferAccess(
     if (!session || !session->enabled || session->inCallback)
         return;
     GuestStackGuard stackGuard(state);
+    WatchWalk walk(*session);
     for (Watch& watch : session->watches)
     {
         if (!watch.enabled || watch.kind != Kind::Buffer)
@@ -5044,6 +5124,14 @@ int lConnect(lua_State* state)
         luaL_error(state, "xdebug.connect: unknown kind '%s'", kindText.c_str());
     }
 
+    // Connected from a callback while a walk is open: live once it closes, so
+    // the event being dispatched is not offered to it (WatchWalk).
+    if (session->walking > 0)
+    {
+        reg.enabled = false;
+        reg.arming = true;
+        session->watchesChanged = true;
+    }
     session->watches.push_back(reg);
     if (Debugger::Impl::needsStepping(*session))
         impl->enableStepping(state, *session);
@@ -5082,15 +5170,30 @@ int lDisconnect(lua_State* state)
     const int id = *static_cast<int*>(raw);
     for (auto it = session->watches.begin(); it != session->watches.end(); ++it)
     {
-        if (it->id != id)
+        if (it->id != id || it->dead)
             continue;
         if (it->callbackRef != LUA_NOREF)
             debuggerUnref(state, it->callbackRef);
+        it->callbackRef = LUA_NOREF;
         if (it->paramsRef != LUA_NOREF)
             debuggerUnref(state, it->paramsRef);
+        it->paramsRef = LUA_NOREF;
         if (it->pending)
             --session->pendingWatches;
-        session->watches.erase(it);
+        it->pending = false;
+        if (session->walking == 0)
+        {
+            session->watches.erase(it);
+        }
+        else
+        {
+            // A walk is open -- quite possibly the one that called this
+            // registration's own callback: erased when it closes (WatchWalk).
+            it->dead = true;
+            it->enabled = false;
+            it->arming = false;
+            session->watchesChanged = true;
+        }
         lua_pushboolean(state, 1);
         return 1;
     }
@@ -5266,8 +5369,45 @@ int lFireEvent(lua_State* state)
         lua_rawseti(state, -2, i);
     }
     impl->pendingFires.push_back(debuggerRef(state, -1));
+    ++impl->firesNotStarted;
     lua_pop(state, 1);
     lua_pushlstring(state, member.data(), member.size());
+    return 1;
+}
+
+// xdebug.fire_pending() -> how many xdebug.fire_event requests have not
+// started their handlers yet. A fire waits for the scheduler's next step, and
+// the handlers of one step run one after another, so a setup that fires on a
+// guest side effect -- a global the handler sets -- can fire faster than the
+// handlers start, and the backlog never drains (the infyield commands run:
+// 27 fires behind, a keybind ring of 27 keys wrapped and 26 commands were
+// replaced before their handlers ran). Fire the next one when this is 0.
+int lFirePending(lua_State* state)
+{
+    Debugger::Impl* impl = activeImpl();
+    if (!impl)
+        luaL_error(state, "xdebug.fire_pending: the debugger is not running");
+    lua_pushinteger(state, static_cast<int>(impl->firesNotStarted));
+    return 1;
+}
+
+// xdebug.line_spoofing([on]) -> whether it was on. While on (the default with
+// a debugger attached), the guest reads its source as one line: every line of
+// a Lua function is 1 and a chunk named after its own source is named as if
+// that source had no newlines (src/luau_patch/CustomLuauHost.h). So a
+// formatted copy of a one-line obfuscated script reads its lines as the
+// original does. The debugger, its callbacks and the symbolic engine read the
+// real lines. With no argument it only reports.
+static_assert(kDebuggerMemoryCategory == CUSTOM_LUAU_HOST_MEMCAT, "line spoofing tells the host by its memory category");
+int lLineSpoofing(lua_State* state)
+{
+    const bool was = custom_luau_line_spoofing;
+    if (!lua_isnoneornil(state, 1))
+    {
+        luaL_checktype(state, 1, LUA_TBOOLEAN);
+        custom_luau_line_spoofing = lua_toboolean(state, 1) != 0;
+    }
+    lua_pushboolean(state, was);
     return 1;
 }
 
@@ -5327,6 +5467,8 @@ void Debugger::install()
     set("useragent", &lUserAgent);
     set("setrequestform", &lSetRequestForm);
     set("fire_event", &lFireEvent);
+    set("fire_pending", &lFirePending);
+    set("line_spoofing", &lLineSpoofing);
     set("set_readonly_property", &lSetReadonlyProperty);
     set("interrupt", &lInterrupt);
 

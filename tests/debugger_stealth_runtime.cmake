@@ -13,6 +13,11 @@
 #   --debugger     debugger_stealth_setup.luau: every callback kind, concealed
 #                  hooks on C functions and on a guest Lua function
 #
+# Every setup turns line spoofing off (xdebug.line_spoofing(false); on by
+# default with a debugger): it makes a guest read every line as 1, which a
+# one-line obfuscated script cannot tell from its own lines but this
+# multi-line attacker can. tests/debugger_linespoof_runtime.cmake tests it.
+#
 # Every line of difference is a detection the attacker achieved. Measured on
 # 2026-10-10 before the fixes: the registry exposed the xdebug table (callable)
 # and the setup script's closures by source name, getgc listed 18 closures
@@ -45,7 +50,7 @@ endforeach()
 
 file(REMOVE_RECURSE "${WORK_DIR}")
 file(MAKE_DIRECTORY "${WORK_DIR}")
-file(WRITE "${WORK_DIR}/empty_setup.luau" "-- registers nothing\n")
+file(WRITE "${WORK_DIR}/empty_setup.luau" "-- registers nothing (line spoofing off: see above)\nxdebug.line_spoofing(false)\n")
 
 # Runs the attacker and returns its observations, one per list element.
 # Semicolons are escaped so CMake's list splitting cannot cut a value in two.
