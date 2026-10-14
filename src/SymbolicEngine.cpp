@@ -2451,6 +2451,9 @@ struct Spec
     int depth = 0;
     int limit = 0;
     int count = 0;
+    // what the engine and the Lua heap held when the path started
+    // (options.pathmemory)
+    std::uint64_t memoryAtStart = 0;
     std::uint64_t id = 0;
     std::vector<HeapJournal> journal;
     std::unordered_set<HeapKey, HeapKeyHash> journaled;
@@ -2540,6 +2543,10 @@ struct Options
     // stats().dropped. 0 (the default): no limit -- it is only ever a choice.
     std::size_t maxOutput = 0;
     std::uint32_t maxHistory = 100000;
+    // options({ pathmemory = bytes }): an explored path or callback probe
+    // ends ("memory") once the engine's history and the Lua heap hold this much
+    // more than when it started. 0: no limit. (O3, owner 2026-10-13)
+    std::uint64_t pathMemory = 1024ull * 1024 * 1024;
     // Stop exploring after this many paths (0 = no cap).
     std::size_t maxExplorations = 0;
     // Record each explored path's instructions (pc, opcode, depth), up to this
@@ -3013,6 +3020,9 @@ struct Engine
     // Luau instructions, so an address says nothing about which one it ran.
     Spec spec;
     std::vector<Spec> specStack;
+    // The snapshots of the paths running now, outermost first: what they will
+    // put back is in use (forEachTransient).
+    std::vector<const Snapshot*> openSnapshots;
     std::uint64_t explorationIds = 0;
 
     void enterSpec()
@@ -3040,6 +3050,9 @@ struct Engine
     std::unordered_map<lua_CFunction, std::string> libraryNames;
     bool builtinsBuilt = false;
     std::unordered_set<lua_CFunction> extraPure;
+    // C functions that read, store or call at once a function they are handed
+    // and never keep it to call later: no callback probe (O5).
+    std::unordered_set<lua_CFunction> neverCalls;
     Closure* stub = nullptr;
     int stubRef = 0;
     LuaTable* sink = nullptr;
@@ -3245,9 +3258,10 @@ struct Engine
     template<class F>
     void forEachTransient(F&& f)
     {
-        for (auto& [thread, ts] : threads)
-        {
-            (void)thread;
+        // A thread's in-flight state, the live one or a snapshot's copy of it:
+        // an exploration's snapshot is put back when the path ends, and what it
+        // holds must not be freed while the path runs (O3: reclaim runs there).
+        const auto eachOf = [&](const ThreadState& ts) {
             for (const Pending& p : ts.pending)
             {
                 if (!p.valid)
@@ -3283,7 +3297,14 @@ struct Engine
             for (const auto& h : ts.ret.hists)
                 f(h.first);
             f(ts.cur.event);
+        };
+        for (auto& [thread, ts] : threads)
+        {
+            (void)thread;
+            eachOf(ts);
         }
+        for (const Snapshot* snap : openSnapshots)
+            eachOf(snap->thread);
         for (const Operand& o : histOps)
         {
             f(o.sym);
@@ -3291,10 +3312,14 @@ struct Engine
         }
     }
 
-    // The safe point: free what reached zero, in a cascade.
+    // The safe point: free what reached zero, in a cascade. On an explored
+    // path too (O3, owner 2026-10-13): what the path's snapshot and journals
+    // hold is counted (take, journal) or in flight (forEachTransient covers the
+    // snapshot), so what reaches zero there is the path's own garbage -- kept
+    // until the path ended, a path that ran long grew the process by gigabytes.
     void reclaim()
     {
-        if (zeroCount.size() < 4096 || spec.active)
+        if (zeroCount.size() < 4096)
             return;
         ++transientEpoch;
         forEachTransient([&](SymId id) {
@@ -3585,57 +3610,105 @@ struct Engine
     // 2026-10-12; E2) The node just made used to become the origin, so all of
     // the chain behind it went: the listing of a 99,999-step accumulation was
     // one vwrite of one origin. Now the chain is cut half of maxhistory back
-    // from its newest node, following the deepest input: the node there
-    // becomes the origin -- its inputs named by seq, as an origin's are, and
-    // let go so what is behind it can be freed -- and the depths from it to the
-    // newest are counted again. A walk then sees between half of maxhistory and
-    // maxhistory of the newest entries, and the next cut is half of maxhistory
-    // away, so each costs its length once.
+    // from its newest node: the nodes there become origins -- their inputs
+    // named by seq, as an origin's are, and let go so what is behind them can
+    // be freed -- and the depths from them to the newest are counted again. A
+    // walk then sees between half of maxhistory and maxhistory of the newest
+    // entries, and the next cut is half of maxhistory away, so each costs its
+    // length once.
+    //
+    // *** EVERY CHAIN IS CUT, NOT ONLY THE DEEPEST. *** (owner, 2026-10-13;
+    // E9) The cut used to follow the deepest input alone and count again only
+    // that path. A node fed by two chains -- acc = acc + i * 3: the
+    // accumulator and the loop index -- kept the other chain's depth, stale and
+    // still past the limit, so every node made after it cut again: up to eight
+    // walks of maxhistory/2 nodes per instruction (6,600 instructions a second
+    // on unknown-obfuscated's repro, 5,009 cuts where 0.9 s ran it whole
+    // without the limit). Now everything within maxhistory/2 of the newest node
+    // is visited, newest first -- an input is always older than the node made
+    // from it, so a node's longest distance from the newest is final when it
+    // is reached -- a node that far back becomes an origin, and every node
+    // visited is counted again. The newest is then at most maxhistory/2 deep,
+    // whatever fed it. A graph so wide that this would visit more than
+    // 8 * maxhistory/2 nodes is cut where the visit stops.
     void cutHistory(SymId head)
     {
         const std::uint32_t keep = std::max<std::uint32_t>(1, opt.maxHistory / 2);
-        const auto deepestInput = [&](SymId at) {
-            SymId deepest = 0;
+        const std::size_t budget = static_cast<std::size_t>(keep) * 8;
+        const auto inputOf = [&](const Operand& operand) -> SymId {
+            const SymId from = operand.sym ? operand.sym : operand.hist;
+            return from && from < nodes.size() && nodes[from].live && !nodes[from].concrete ? from : 0;
+        };
+        // the longest distance from the head, and the nodes still to visit,
+        // newest (highest seq) first
+        std::unordered_map<SymId, std::uint32_t> distance{{head, 0}};
+        std::vector<std::pair<std::uint64_t, SymId>> queue{{nodes[head].seq, head}};
+        std::vector<SymId> visited; // newest first
+        std::vector<SymId> origins;
+        bool full = false;
+        while (!queue.empty())
+        {
+            std::pop_heap(queue.begin(), queue.end());
+            const SymId at = queue.back().second;
+            queue.pop_back();
+            visited.push_back(at);
+            const std::uint32_t d = distance[at];
+            bool origin = full || d + 1 >= keep;
+            if (!origin)
+            {
+                std::size_t fresh = 0;
+                for (const Operand& operand : nodes[at].operands)
+                    if (const SymId from = inputOf(operand); from && distance.find(from) == distance.end())
+                        ++fresh;
+                if (distance.size() + fresh > budget)
+                    full = origin = true;
+            }
+            if (origin)
+            {
+                origins.push_back(at);
+                continue;
+            }
             for (const Operand& operand : nodes[at].operands)
             {
-                const SymId from = operand.sym ? operand.sym : operand.hist;
-                if (from && from < nodes.size() && nodes[from].live && !nodes[from].concrete
-                    && (!deepest || nodes[from].history > nodes[deepest].history))
-                    deepest = from;
+                const SymId from = inputOf(operand);
+                if (!from)
+                    continue;
+                const auto [it, added] = distance.emplace(from, d + 1);
+                if (added)
+                {
+                    queue.emplace_back(nodes[from].seq, from);
+                    std::push_heap(queue.begin(), queue.end());
+                }
+                else if (it->second < d + 1)
+                {
+                    it->second = d + 1;
+                }
             }
-            return deepest;
-        };
-        std::vector<SymId> path{head};
-        while (path.size() < keep)
-        {
-            const SymId next = deepestInput(path.back());
-            if (!next)
-                break;
-            path.push_back(next);
         }
-        Node& tail = nodes[path.back()];
         std::vector<SymId> released;
-        for (Operand& operand : tail.operands)
+        for (const SymId at : origins)
         {
-            if (operand.sym)
-                released.push_back(operand.sym);
-            if (operand.hist)
-                released.push_back(operand.hist);
-            cutOperand(operand);
-        }
-        tail.history = 1;
-        // newest last: each node's depth from its inputs, as newNode counts it
-        for (std::size_t i = path.size() - 1; i-- > 0;)
-        {
-            Node& n = nodes[path[i]];
-            std::uint32_t history = 0;
-            for (const Operand& operand : n.operands)
+            for (Operand& operand : nodes[at].operands)
             {
-                const SymId from = operand.sym ? operand.sym : operand.hist;
-                if (from && from < nodes.size() && nodes[from].live && !nodes[from].concrete)
-                    history = std::max(history, nodes[from].history);
+                if (operand.sym)
+                    released.push_back(operand.sym);
+                if (operand.hist)
+                    released.push_back(operand.hist);
+                cutOperand(operand);
             }
-            n.history = history + 1;
+            nodes[at].history = 1;
+        }
+        // oldest first: each node's depth from its inputs, as newNode counts
+        // it; an expanded node's inputs were all visited, so none is stale,
+        // and an origin has none left, so it counts 1
+        for (std::size_t i = visited.size(); i-- > 0;)
+        {
+            const SymId at = visited[i];
+            std::uint32_t history = 0;
+            for (const Operand& operand : nodes[at].operands)
+                if (const SymId from = inputOf(operand))
+                    history = std::max(history, nodes[from].history);
+            nodes[at].history = history + 1;
         }
         for (const SymId id : released)
             unref(id);
@@ -4721,6 +4794,30 @@ struct Engine
             (void)key;
             markSym(h.s.sym, work);
         }
+        // What the paths running now will put back -- counted references, but
+        // SYMBOLIC_RCCHECK traces: their snapshots and journals.
+        for (const Snapshot* snap : openSnapshots)
+        {
+            for (const Shadow& sh : snap->thread.stack)
+            {
+                markSym(sh.sym, work);
+                markSym(sh.hist, work);
+            }
+            for (const auto& [k, h] : snap->upvalHist)
+                markSym(h.hist, work);
+        }
+        const auto markJournals = [&](const Spec& sp) {
+            for (const HeapJournal& j : sp.journal)
+                if (j.had)
+                    markSym(j.old.s.sym, work);
+            for (const auto& [k, w] : sp.slotJournal)
+                if (w)
+                    markSym(w->node, work);
+        };
+        if (spec.active)
+            markJournals(spec);
+        for (const Spec& sp : specStack)
+            markJournals(sp);
         // Closed upvalues' history is kept while it is current; the oldest
         // half goes when there are very many (an upvalue's address cannot be
         // checked once it is freed).
@@ -4817,10 +4914,25 @@ struct Engine
         }
     }
 
+    // What a path's memory budget (options.pathmemory) measures: the engine's
+    // live history, at what an entry held at the last collection, and the
+    // Lua heap.
+    std::uint64_t pathMemoryNow(const lua_State* L)
+    {
+        const std::uint64_t live = nodes.size() - freeNodes.size();
+        const std::uint64_t perEntry = liveAfterGc ? std::max<std::uint64_t>(kSlotBytes, liveBytes / liveAfterGc) : kSlotBytes * 2;
+        return live * perEntry + L->global->totalbytes;
+    }
+
     void maybeCollect()
     {
+        // On a path only what reached zero is freed: the full trace below
+        // would need every snapshot's state as roots, and it stores to disk.
         if (spec.active)
+        {
+            reclaim();
             return;
+        }
         reclaim();
         // *** THE MEMORY LIMITS ARE HARD. *** History collects (and stores its
         // oldest to disk) before it reaches its budget, not after.
@@ -6321,10 +6433,13 @@ struct Engine
         }
         for (const auto& [k, h] : snap.upvalHist)
             ref(h.hist);
+        openSnapshots.push_back(&snap);
     }
 
     void restore(lua_State* L, ThreadState& ts, Snapshot& snap)
     {
+        if (const auto it = std::find(openSnapshots.begin(), openSnapshots.end(), &snap); it != openSnapshots.end())
+            openSnapshots.erase(it);
         std::unordered_set<UpVal*> before(snap.open.begin(), snap.open.end());
 
         // Values of upvalues that were closed when the path wrote them. One
@@ -7191,6 +7306,26 @@ void Engine::buildBuiltins(lua_State* L)
             if (entry.lib)
                 libraryNames.emplace(f, std::string(entry.lib) + "." + entry.name);
         }
+
+    // *** A FUNCTION IS A CALLBACK ONLY IF IT IS KEPT TO BE CALLED LATER. ***
+    // (O5, owner 2026-10-13) Connect, task.spawn, an OnInvoke: a C function
+    // that keeps it. The builtins classified above never do, and neither do
+    // these, which read a function (debug.info, getconstants), store it
+    // (setfenv) or call it at once (table.foreach). On unknown-obfuscated every
+    // closure Luraph made was probed as it went to setfenv -- before its
+    // upvalues were filled, so most probes died in Luraph's own code.
+    static const std::pair<const char*, const char*> kNeverCall[] = {
+        {nullptr, "setfenv"}, {"table", "foreach"}, {"table", "foreachi"},
+        {"debug", "info"}, {"debug", "getinfo"}, {"debug", "traceback"}, {"debug", "getconstants"},
+        {"debug", "getconstant"}, {"debug", "setconstant"}, {"debug", "getprotos"}, {"debug", "getproto"},
+        {nullptr, "getinfo"}, {nullptr, "getconstants"}, {nullptr, "getconstant"}, {nullptr, "setconstant"},
+        {nullptr, "getupvalues"}, {nullptr, "getupvalue"}, {nullptr, "setupvalue"}, {nullptr, "getprotos"},
+        {nullptr, "getproto"}, {nullptr, "islclosure"}, {nullptr, "iscclosure"}, {nullptr, "isexecutorclosure"},
+        {nullptr, "isnewcclosure"}, {nullptr, "clonefunction"}, {nullptr, "getfunctionhash"}, {nullptr, "newcclosure"},
+    };
+    for (const auto& [lib, name] : kNeverCall)
+        if (lua_CFunction f = lookup(lib, name))
+            neverCalls.insert(f);
 
     // Whole libraries that are pure: every function in them.
     const auto addLibrary = [&](const char* lib, Builtin kind, std::initializer_list<const char*> except) {
@@ -8589,12 +8724,15 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
         }
     }
 
-    // Callback inspection: every Lua function handed to C is probed once the
-    // instruction's handlers have run (afterInstruction). The builtins that
-    // call it right away (pcall, table.sort, string.gsub, ...) run it for
-    // real anyway, so they are left out.
-    if (callbackAllowedHere() && callbackBudgetHere().limit > 0 && !realMode && reachesC && kind != Builtin::Pure
-        && kind != Builtin::Pcall && kind != Builtin::Xpcall && kind != Builtin::Sort)
+    // Callback inspection: every Lua function handed to a C function that
+    // may keep it to call later is probed once the instruction's handlers
+    // have run (afterInstruction). The builtins that call it right away
+    // (pcall, table.sort, string.gsub, ...) run it for real anyway, and the
+    // ones that only read or store it (setfenv, rawset, table.insert,
+    // debug.info, ...) never call it: every classified builtin and every
+    // function in neverCalls is left out (O5).
+    if (callbackAllowedHere() && callbackBudgetHere().limit > 0 && !realMode && reachesC && kind == Builtin::None
+        && !(callee && callee->isC && neverCalls.count(callee->c.f)))
     {
         for (std::size_t i = 0; i < argValues.size(); ++i)
         {
@@ -8820,7 +8958,16 @@ void Engine::handleJcc(lua_State* L, ThreadState& ts, Pending& P, Proto* p, cons
     // The jcc handler explores the other side -- or, with a jcc callback,
     // asks it first, whatever the limit (a callback may explore a jump the
     // options would not).
-    if (jccAllowedHere() && (jccBudgetHere().limit > 0 || jccCallbackRef != LUA_NOREF))
+    //
+    // *** NOT A JUMP `only` LEAVES OUT. *** (O4, owner 2026-10-13) A jump in
+    // an activation of a virtual function `only` excludes makes no event (see
+    // concretize), and neither is it explored or asked about: on
+    // unknown-obfuscated 91% of the jcc callback's questions were about
+    // Luraph's own runtime functions, every one refused. A handler's own
+    // symbolic.jcc for this jump still explores it.
+    const void* vfunc = nodes[id].vfunc;
+    const bool excluded = !onlyVfuncs.empty() && vfunc && !onlyVfuncs.count(vfunc);
+    if (!excluded && jccAllowedHere() && (jccBudgetHere().limit > 0 || jccCallbackRef != LUA_NOREF))
     {
         ts.cur.exploreLimit = jccBudgetHere().limit;
         ts.cur.autoJcc = true;
@@ -9460,6 +9607,9 @@ void Engine::before(lua_State* L)
         }
         if (++spec.count > spec.limit)
             throw SpecAbort{"limit"};
+        // O3: a path that keeps what it makes ends before it fills the machine
+        if (opt.pathMemory && (spec.count & 4095) == 0 && pathMemoryNow(L) > spec.memoryAtStart + opt.pathMemory)
+            throw SpecAbort{"memory"};
         if (p->memcat == kDebuggerMemoryCategory)
             throw SpecAbort{"debugger-code"};
     }
@@ -11024,6 +11174,7 @@ void Engine::explore(lua_State* L, ThreadState& ts, int limit, Budget inner)
     spec.L = L;
     spec.depth = cur.depth;
     spec.limit = std::max(1, limit);
+    spec.memoryAtStart = pathMemoryNow(L);
     spec.id = record.id;
     spec.jccLevel = jccLevel;
     spec.callbackLevel = callbackLevel;
@@ -11239,6 +11390,7 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
     spec.L = NL;
     spec.depth = 0;
     spec.limit = std::max(1, budget.limit);
+    spec.memoryAtStart = pathMemoryNow(NL);
     spec.id = record.id;
     spec.jccLevel = jccLevel;
     spec.callbackLevel = callbackLevel;
@@ -12572,6 +12724,10 @@ int lOptions(lua_State* L)
         if (lua_isnumber(L, -1))
             o.maxHistory = static_cast<std::uint32_t>(lua_tointeger(L, -1));
         lua_pop(L, 1);
+        lua_getfield(L, 1, "pathmemory");
+        if (lua_isnumber(L, -1))
+            o.pathMemory = static_cast<std::uint64_t>(std::max<double>(0, lua_tonumber(L, -1)));
+        lua_pop(L, 1);
         lua_getfield(L, 1, "horizon");
         if (lua_isnumber(L, -1))
             o.horizon = static_cast<std::uint64_t>(std::max<lua_Integer>(0, lua_tointeger(L, -1)));
@@ -12734,6 +12890,8 @@ int lOptions(lua_State* L)
     lua_setfield(L, -2, "only");
     lua_pushnumber(L, static_cast<double>(o.maxHistory));
     lua_setfield(L, -2, "maxhistory");
+    lua_pushnumber(L, static_cast<double>(o.pathMemory));
+    lua_setfield(L, -2, "pathmemory");
     lua_pushnumber(L, static_cast<double>(o.maxExplorations));
     lua_setfield(L, -2, "maxexplorations");
     lua_pushnumber(L, static_cast<double>(o.tsymTransfers));

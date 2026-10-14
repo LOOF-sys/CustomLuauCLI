@@ -2882,7 +2882,7 @@ location, because then closure *values* resolve too (`closure(F7)` in
 | `pure` | — | a list of C functions to treat as pure on explorations |
 | `maxoutput` | `0` (no limit) | optional: at most this many entries are kept, later ones counted in `stats().dropped`; `0` keeps every one, which is the default. Past `outputmemory` the output goes to disk, so it does not fill memory; an entry keeps the values it moved, rendered up to `rendermax` characters each |
 | `rendermax` | 4,000 | how many characters of a string a rendered value keeps (`"..."..` past it). Every entry keeps its operands' renderings and a non-printable byte renders as four characters, so a program that grinds through binary strings (a decoder, a decompressor) needs a small one; a string literal in `decompile` is cut at it too |
-| `only` | — | a list of virtual functions — the values the `symbolic.vpc` vfunction location holds (an opcode array, say) — and only activations of these make events. Every other activation is tracked as usual (T-sym, history), so an event that depends on it still reaches into it, but none of its own instructions is an event. For an obfuscator's runtime helpers (Luraph's constant decryptor) that run thousands of statements per string. `false` or `{}` clears it; reported as a count |
+| `only` | — | a list of virtual functions — the values the `symbolic.vpc` vfunction location holds (an opcode array, say) — and only activations of these make events. Every other activation is tracked as usual (T-sym, history), so an event that depends on it still reaches into it, but none of its own instructions is an event, and none of its jumps is explored or put to the jcc callback (since 2026-10-13, O4: 91% of the callback's questions on a Luraph sample were about functions `only` left out; a handler's own `symbolic.jcc` for a jump still explores it). For an obfuscator's runtime helpers (Luraph's constant decryptor) that run thousands of statements per string. `false` or `{}` clears it; reported as a count |
 | `memory` | 1.4 GB | bytes of history in memory — every entry slot, what live entries hold, what free slots keep; near it the oldest history goes to disk and free slots give their blocks back |
 | `writebuffer` | 100 MB | the write buffer the stored history goes to disk through: a segment file's own, flushed in writes this large (a read of that segment flushes it first) |
 | `readin` | 100 MB | history read back from disk: 1 MB chunks, least recently used out |
@@ -2894,7 +2894,8 @@ location, because then closure *values* resolve too (`closure(F7)` in
 | `outputreadin` | 100 MB | output read back from disk: 1 MB chunks, least recently used out |
 | `spilldir` | system temp | where the segments go (in a `custom-luau-history-<pid>` directory, `-L<n>` for level `n` past the first, removed at exit) |
 | `horizon` | `0` (none) | with `spill = false`: history older than this many entries is cut (`#seq`); `0` keeps it all |
-| `maxhistory` | 100,000 | a chain deeper than this (counting only what is not yet emitted) is cut half of `maxhistory` back from its newest entry, following its deepest input: the entry there becomes an origin (its inputs named by seq) and what is behind it can be freed, so a walk keeps between half of `maxhistory` and `maxhistory` of the newest entries of each chain it follows (until 2026-10-12 the newest entry became the origin and all of the chain was lost: E2). `stats().historycuts` counts the cuts; `0`: no limit |
+| `pathmemory` | 1 GB | an explored path or callback probe ends (`ended = "memory"`) once the engine's history and the Lua heap hold this much more than when it started; `0`: no limit. A path frees what it no longer refers to as it runs (since 2026-10-13, O3: nothing was freed until the path ended, so a long one grew the process by gigabytes), so this stops only a path that keeps what it makes |
+| `maxhistory` | 100,000 | a chain deeper than this (counting only what is not yet emitted) is cut half of `maxhistory` back from its newest entry, along every chain that feeds it: each entry that far back becomes an origin (its inputs named by seq), what is behind it can be freed, and every entry in between is counted again, so a walk keeps between half of `maxhistory` and `maxhistory` of the newest entries of each chain it follows (until 2026-10-12 the newest entry became the origin and all of the chain was lost: E2; until 2026-10-13 only the deepest input's chain was cut, so a node fed by two -- `acc = acc + i * 3` -- stayed past the limit and every later node cut again, a stall: E9). One cut visits at most 8 × `maxhistory`/2 entries; a graph wider than that is cut where the visit stops. `stats().historycuts` counts the cuts; `0`: no limit |
 
 Options are a level's own. A level `vregs`/`vcontext` make starts with level
 1's options (and its `pure` functions); `only` is never carried over — its
@@ -3041,7 +3042,21 @@ function — `hookfunction(f, hook)`, `coroutine.wrap(f)`, `task.spawn(f)`,
 a thread of its own** as an event handler is, as an exploration, for at most
 `limit` instructions. See
 [Callback inspection](#callback-inspection-symboliccallbacks). `0` turns it
-off. Inside a probe, `cb_nested_max` counts the levels of the callbacks it
+off.
+
+**Only a function a C function may keep to call later is probed** (owner,
+2026-10-13; O5). Every builtin the engine classifies leaves it out -- it calls
+the function at once (`pcall`, `table.sort`, `string.gsub`: run for real
+anyway) or only reads or stores it (`rawset`, `table.insert`,
+`setmetatable`) -- and so do `setfenv`, `table.foreach`/`foreachi`, the
+`debug.info` / `getinfo` / `traceback` / `getconstants` / `getprotos` family
+and the executor's `getinfo`, `getconstants`, `getupvalues`, `getprotos`,
+`setupvalue`, `setconstant`, `islclosure`, `iscclosure`, `isexecutorclosure`,
+`isnewcclosure`, `clonefunction`, `getfunctionhash` and `newcclosure`. What is
+left is the environment's own API (`Connect`, `task.spawn`, an `OnInvoke`,
+`coroutine.wrap`, `hookfunction`, ...). Until then a Luraph sample had every
+closure it made probed as it went to `setfenv`, before its upvalues were
+filled, and most of those probes died in Luraph's own code. Inside a probe, `cb_nested_max` counts the levels of the callbacks it
 registers that are probed in turn (`0`: only the ones the run registers), and
 `jcc_nested_max` the levels of its jumps that are explored (`0`: none), each
 with the same `limit` (the `callbacknest` and `callbackjccnest` options).
@@ -3464,7 +3479,13 @@ the path wrote; every closed upvalue it wrote, and open upvalues on other
 threads' stacks; upvalues it opened are closed and unlinked, and ones it closed
 are reopened. The engine's own shadows are journaled and rolled back too. The GC
 does not run during the path, the interrupt (the scheduler, deadlines) is held
-off, and timers neither count the path's instructions nor fire on it.
+off, and timers neither count the path's instructions nor fire on it. The
+engine's own history is freed on the path as it is on the run: an entry
+nothing refers to any more goes (owner, 2026-10-13; O3) -- what the snapshot
+and the journals will put back is counted or in flight, so only the path's own
+garbage reaches zero. The full trace collection that stores history to disk
+still waits for the path to end, and `pathmemory` ends a path that keeps what
+it makes.
 
 **What a path may not do.** Anything whose effect lives outside that state:
 
@@ -3478,6 +3499,7 @@ off, and timers neither count the path's instructions nor fire on it.
 | returns from the frame of the jump | ends: `return` (after symbolizing the return) |
 | raises | ends: `error`, with the message |
 | runs `limit` instructions | ends: `limit` |
+| holds `pathmemory` more (the engine's history and the Lua heap) than when it started | ends: `memory` |
 | (the jump's outcome needs a metamethod or a generator to decide) | not explored: `undecidable` |
 
 Pure builtins are all of `string`, `math` (except `random`/`randomseed`),
@@ -3906,7 +3928,10 @@ callee's code (which follows it in the log, as the callee ran).
 | `debugger-errmon-frames` | an error monitor whose handler goes 200 frames deep, at errors pcall catches on the top level and in a coroutine: every pcall returns what it returns without the debugger (the thread's running frame used to point into a freed array) |
 | `debugger-fire-nesting` | a 5 ms timer asks for a BindableEvent's fire while the last handler still runs: every handler starts at a scheduler step with a one-line traceback, and the run lasts |
 | `symbolic-pcallmove` | on a path, `pcall`/`xpcall` of a Lua function run it (`pcall(print)` stubbed, `true`); a VM's own `pcall` of its interpreter is no call and no jump; `table.move` into the declared register file is a vwrite of each slot |
-| `symbolic-maxhistory` | a 5,000-step accumulation under `maxhistory = 1000`: the walk keeps 1,000-4,000 of the newest entries, the cuts are counted, and the listing reads the value |
+| `symbolic-maxhistory` | a 5,000-step accumulation under `maxhistory = 1000`: the walk keeps 1,000-4,000 of the newest entries, the cuts are counted, and the listing reads the value; and 200,000 steps of `acc = acc + i * 3` (two chains feeding each node, E9): a few hundred cuts, not one per node |
+| `symbolic-onlyjcc` | two virtual functions with a symbolic jump each: without `only` both are put to the jcc callback and explored; with `only = { main }` only main's is (O4) |
+| `symbolic-cbsinks` | virtual functions handed to `setfenv`, `table.insert`, `debug.info` and `coroutine.wrap`: only the one `coroutine.wrap` keeps is probed (O5) |
+| `symbolic-pathmemory` | a failed key check's other side explored whole under `pathmemory = 256 MB`: the side that only makes garbage runs to its return, the side that keeps every table ends `memory` (O3) |
 | `roblox-property-signals` | without the debugger: a same-value write fires neither `Changed` nor the property's signal; a handler re-setting a new value runs 80 times, then Roblox's re-entrancy error; Infinite Yield's enableshiftlock ends |
 | `symbolic-globals` | every descriptor type parses; a declared global through `GETGLOBAL`/`SETGLOBAL`, the environment table, `rawget`/`rawset` and `GETIMPORT`; `vcontext_update` moving it and `nil` voiding it |
 | `symbolic-rollback` | explorations leave the program byte-identical to a run with no debugger |

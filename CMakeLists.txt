@@ -1429,6 +1429,18 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_maxhistory_runtime.cmake"
     )
 
+    foreach(_symbolic_case onlyjcc cbsinks pathmemory)
+        add_test(
+            NAME custom-luau-symbolic-${_symbolic_case}-runtime
+            COMMAND "${CMAKE_COMMAND}"
+                "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+                "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_${_symbolic_case}_guest.lua"
+                "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/symbolic_${_symbolic_case}_setup.luau"
+                "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/symbolic-${_symbolic_case}-runtime-test"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_${_symbolic_case}_runtime.cmake"
+        )
+    endforeach()
+
     add_test(
         NAME custom-luau-roblox-property-signals-runtime
         COMMAND "${CMAKE_COMMAND}"
