@@ -1,11 +1,11 @@
 -- Setup for tests/symbolic_jcccb_runtime.cmake; JCC_MODE is replaced by the
 -- test:
---   plain  symbolic.jcc(1, 40, 0, 0): every symbolic jump's other side, 40
+--   plain  symbolic.jcc(1, 40, -1, -1): every symbolic jump's other side, 40
 --          instructions, no nesting -- the program behind the key check is cut
 --   true   the same, with a callback that returns true
 --   false  a callback that returns false: nothing is explored
 --   table  a callback that finds the key check in what was just C-symbolized
---          (symbolic.csymlist) and returns {5000, 0, 1} for it: that side runs to
+--          (symbolic.csymlist) and returns {5000, -1, 1} for it: that side runs to
 --          its end, and its own jump is explored too
 --   invert the callback returns "!" for the key check: the run itself takes
 --          the other side -- the program -- and neither side is explored
@@ -38,18 +38,18 @@ local function decide(context)
 			if mode == "invert" then
 				return "!"
 			end
-			return { 5000, 0, 1 } -- {limit, cb_nested_max, jcc_nested_max}
+			return { 5000, -1, 1 } -- {limit, cb_nested_max, jcc_nested_max}
 		end
 	end
 	return true
 end
 
 if mode == "plain" then
-	print("[jcc]", symbolic.jcc(1, 40, 0, 0))
+	print("[jcc]", symbolic.jcc(1, 40, -1, -1))
 else
-	print("[jcc]", symbolic.jcc(1, 40, 0, 0, decide))
+	print("[jcc]", symbolic.jcc(1, 40, -1, -1, decide))
 end
-print("[jcc bad callback]", pcall(symbolic.jcc, 1, 40, 0, 0, 5))
+print("[jcc bad callback]", pcall(symbolic.jcc, 1, 40, -1, -1, -1, 5))
 
 xdebug.connect("monitor", function(context)
 	if context.protected == false then

@@ -4,7 +4,7 @@ local env = xdebug.getfenv()
 local only = ONLY_MODE
 symbolic.accelerate(1, true)
 local asks = 0
-symbolic.jcc(1, 300, 0, 0, function(context)
+symbolic.jcc(1, 300, -1, -1, function(context)
 	asks += 1
 	return true
 end)

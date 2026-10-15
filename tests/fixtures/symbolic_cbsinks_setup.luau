@@ -1,7 +1,7 @@
 -- Setup for tests/symbolic_cbsinks_runtime.cmake: callback probes on, and how
 -- many functions handed to C were probed.
 symbolic.accelerate(1, true)
-symbolic.callbacks(1, 2000, 0, 0)
+symbolic.callbacks(1, 2000, -1, -1)
 local bound = false
 local registration
 registration = xdebug.connect("operation", function(context)

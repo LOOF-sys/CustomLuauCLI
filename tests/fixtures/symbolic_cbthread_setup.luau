@@ -1,8 +1,8 @@
 -- Setup for tests/symbolic_cbthread_runtime.cmake. CB_NEST and JCC_IN_CB are
--- substituted by the test:
---   symbolic.jcc(1, 300, CB_NEST, 0, cb): the run's jumps, 300 instructions a
+-- substituted by the test (-1 none, 1 one level):
+--   symbolic.jcc(1, 300, CB_NEST, -1, cb): the run's jumps, 300 instructions a
 --     path; a callback handed to C on such a path is probed CB_NEST levels deep
---   symbolic.callbacks(1, 2000, 0, JCC_IN_CB, cb): a callback handed to C is
+--   symbolic.callbacks(1, 2000, -1, JCC_IN_CB, cb): a callback handed to C is
 --     run on a thread of its own, with what cb returns as its arguments; its
 --     own jumps are explored JCC_IN_CB levels deep
 local mainThread = coroutine.running()
@@ -10,7 +10,7 @@ symbolic.vcontext(1, { ["local"] = "R", proto = { name = "vm" }, name = "R" },
 	{ ["local"] = "env", proto = { name = "vm" }, name = "Env" })
 symbolic.accelerate(1, true)
 
-symbolic.jcc(1, 300, CB_NEST, 0, function(context)
+symbolic.jcc(1, 300, CB_NEST, -1, function(context)
 	-- the thread the jump runs on, and the outermost frame of its stack: on a
 	-- callback probe's own thread, the virtual function's closure
 	local outermost = context.frames[#context.frames]
@@ -20,7 +20,7 @@ symbolic.jcc(1, 300, CB_NEST, 0, function(context)
 	return true
 end)
 
-symbolic.callbacks(1, 2000, 0, JCC_IN_CB, function(context, func)
+symbolic.callbacks(1, 2000, -1, JCC_IN_CB, function(context, func)
 	local c = context.callback
 	print(string.format("[callback] argument=%d level=%d limit=%d cb_nested_max=%d jcc_nested_max=%d main=%s func=%s",
 		c.argument, c.level, c.limit, c.cb_nested_max, c.jcc_nested_max, tostring(context.thread == mainThread), type(func)))

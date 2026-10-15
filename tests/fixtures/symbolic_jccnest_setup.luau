@@ -1,10 +1,11 @@
 -- Setup for tests/symbolic_jccnest_runtime.cmake. NESTED_MAX and SHARED are
 -- substituted by the test.
 symbolic.accelerate(1, true)
--- jcc(count, nested_max): every symbolic jump is explored, 300 instructions a
--- path; a jump met on an explored path is explored in turn, NESTED_MAX levels
--- deep. Past that, the path takes its jumps as they fall.
-symbolic.jcc(1, 300, 0, NESTED_MAX)
+-- jcc(count, cb_nested_max, nested_max): every symbolic jump is explored, 300
+-- instructions a path; a jump met on an explored path is explored in turn,
+-- NESTED_MAX levels deep (-1 none, 0 no limit). Past that, the path takes its
+-- jumps as they fall.
+symbolic.jcc(1, 300, -1, NESTED_MAX)
 
 local bound = false
 local registration

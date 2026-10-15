@@ -14,7 +14,7 @@
 #          side is explored exactly as with no callback
 #   false  nothing is explored
 #   table  the callback finds the read of the key among the last instructions
-#          C-symbolized and returns {5000, 0, 1}: the side runs to its end, the
+#          C-symbolized and returns {5000, -1, 1}: the side runs to its end, the
 #          callback is asked again on the path (level 1, the limits it gave),
 #          and the program's own jump is explored inside it
 #   invert the callback returns "!" for the key check: the RUN takes the other
@@ -31,7 +31,7 @@ file(REMOVE_RECURSE "${WORK_DIR}")
 file(MAKE_DIRECTORY "${WORK_DIR}")
 file(READ "${SETUP}" setup_text)
 
-set(asked "[callback] event=jcc kind=symbolic level=0 limit=40 cb_nested_max=0 jcc_nested_max=0 explore=taken\n")
+set(asked "[callback] event=jcc kind=symbolic level=0 limit=40 cb_nested_max=-1 jcc_nested_max=-1 explore=taken\n")
 set(cut "[explored] level=1 ended=limit instructions=41\n")
 set(nothing "[listing] \"big\"\tfalse\n[listing] \"small\"\tfalse\n[listing] \"done\"\tfalse\n")
 foreach(mode plain true false table invert meta)
@@ -87,10 +87,10 @@ foreach(mode plain true false table invert meta)
         endif()
     elseif(mode STREQUAL "meta")
         # a metamethod decides it: no side is known ahead (explore = nil)
-        list(APPEND expected "[callback] event=jcc kind=symbolic level=0 limit=40 cb_nested_max=0 jcc_nested_max=0 explore=nil\n")
+        list(APPEND expected "[callback] event=jcc kind=symbolic level=0 limit=40 cb_nested_max=-1 jcc_nested_max=-1 explore=nil\n")
     else()
         list(APPEND expected
-            "${asked}[callback] key check: [1] GETTABLEKS\n[callback] event=jcc kind=symbolic level=1 limit=5000 cb_nested_max=0 jcc_nested_max=0 explore=taken\n"
+            "${asked}[callback] key check: [1] GETTABLEKS\n[callback] event=jcc kind=symbolic level=1 limit=5000 cb_nested_max=-1 jcc_nested_max=-1 explore=taken\n"
             "[listing] \"big\"\ttrue\n[listing] \"small\"\ttrue\n[listing] \"done\"\ttrue\n"
             "[csymlist]\ttrue\ttrue\n[csymlist last]\ttrue\ttrue\n[csymlist bad]\tfalse\tsymbolic.csymlist: expected 0 <= from <= to\n")
         # the program's own jump explored inside the path (level 2), and the

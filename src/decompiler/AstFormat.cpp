@@ -1176,6 +1176,8 @@ std::string toString(const Literal& literal)
 
 std::string toString(const Global& global)
 {
+    if (global.origin == GlobalOrigin::Verbatim)
+        return global.name;
     if (isValidIdentifierIn(global.name, IdentifierContext::GlobalExpression))
         return global.name;
     return "getfenv(0)[\"" + escapeString(global.name) + "\"]";

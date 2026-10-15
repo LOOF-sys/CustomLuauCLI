@@ -224,6 +224,9 @@ public:
     void attachRoots(const std::vector<std::shared_ptr<Instance>>& roots, const std::shared_ptr<Instance>& parent);
 
     [[nodiscard]] static bool classIsA(std::string_view className, std::string_view target);
+    // A class the model's hierarchy names (Instance included): one a host
+    // cannot make again (xdebug.add_class).
+    [[nodiscard]] static bool isKnownClass(std::string_view className);
     [[nodiscard]] static bool isRenderablePart(std::string_view className);
     [[nodiscard]] static bool isGuiObject(std::string_view className);
     [[nodiscard]] static bool isGuiBase2d(std::string_view className);

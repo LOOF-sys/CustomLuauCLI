@@ -4,9 +4,9 @@
 # down branches the run does not take, three levels deep. The run's own jumps
 # are always explored; nested_max counts the levels of jumps met ON explored
 # paths that are explored in turn, and past it a path takes its jumps as they
-# fall. So nested_max 0 sees one level, 1 sees two, and 2 the whole virtual
-# program -- and the program runs exactly as it does without the engine every
-# time.
+# fall. So nested_max -1 sees one level, 1 sees two, and 2 -- or 0, no limit
+# -- the whole virtual program; and the program runs exactly as it does
+# without the engine every time.
 if(NOT DEFINED EXECUTABLE OR NOT DEFINED GUEST OR NOT DEFINED SETUP OR NOT DEFINED WORK_DIR)
     message(FATAL_ERROR "EXECUTABLE, GUEST, SETUP and WORK_DIR are required")
 endif()
@@ -32,15 +32,23 @@ endfunction()
 
 run(plain --executor "${GUEST}")
 
-# nested_max -> lines the listing must have, and lines it must not
-set(present_0 "the run went where R1 < R2 (the other side was not explored)" "local R5 = R2 + R2")
-set(absent_0 "R1 + R1" "R2 + R1" "level=2")
-set(present_1 "local R4 = R1 + R1" "local R6 = R2 + R1" "local R8 = R6 + R1" "level=2 parent=1")
-set(absent_1 "R6 + R6" "level=3")
-set(present_2 "local R7 = R6 + R6" "local R8 = R6 + R1" "level=3 parent=3")
-set(absent_2 "the other side was not explored")
+# each case: the nested_max passed, lines the listing must have, and lines it
+# must not
+set(nested_none -1)
+set(present_none "the run went where R1 < R2 (the other side was not explored)" "local R5 = R2 + R2")
+set(absent_none "R1 + R1" "R2 + R1" "level=2")
+set(nested_one 1)
+set(present_one "local R4 = R1 + R1" "local R6 = R2 + R1" "local R8 = R6 + R1" "level=2 parent=1")
+set(absent_one "R6 + R6" "level=3")
+set(nested_two 2)
+set(present_two "local R7 = R6 + R6" "local R8 = R6 + R1" "level=3 parent=3")
+set(absent_two "the other side was not explored")
+set(nested_unlimited 0)
+set(present_unlimited ${present_two})
+set(absent_unlimited ${absent_two})
 
-foreach(nested 0 1 2)
+foreach(case none one two unlimited)
+    set(nested "${nested_${case}}")
     string(REPLACE "NESTED_MAX" "${nested}" text "${setup_text}")
     string(REPLACE "SHARED" "nil" text "${text}")
     file(WRITE "${WORK_DIR}/setup_${nested}.luau" "${text}")
@@ -52,13 +60,13 @@ foreach(nested 0 1 2)
     if(NOT guest_output STREQUAL plain)
         message(FATAL_ERROR "nested_max ${nested} changed what the program did:\n${plain}\n---\n${guest_output}")
     endif()
-    foreach(expected IN LISTS present_${nested})
+    foreach(expected IN LISTS present_${case})
         string(FIND "${traced}" "${expected}" found)
         if(found EQUAL -1)
             message(FATAL_ERROR "nested_max ${nested}: missing '${expected}':\n${traced}")
         endif()
     endforeach()
-    foreach(unexpected IN LISTS absent_${nested})
+    foreach(unexpected IN LISTS absent_${case})
         string(FIND "${traced}" "${unexpected}" found)
         if(NOT found EQUAL -1)
             message(FATAL_ERROR "nested_max ${nested}: has '${unexpected}', past the limit:\n${traced}")
@@ -81,4 +89,4 @@ if(shared MATCHES "local R[0-9]")
     message(FATAL_ERROR "shared = true: a register is still a local:\n${shared}")
 endif()
 run(parsed --decompile "${WORK_DIR}/workspace/decompiled.lua")
-message(STATUS "symbolic jccnest: nested_max 0, 1 and 2 each explore exactly as deep as they may; shared = true indexes")
+message(STATUS "symbolic jccnest: nested_max -1, 1, 2 and 0 (no limit) each explore exactly as deep as they may; shared = true indexes")

@@ -46,4 +46,14 @@ std::size_t collectHostGarbage(lua_State* state, std::uint8_t category);
 void hostReentry(lua_State* state, std::uint8_t category);
 
 [[nodiscard]] HostCollectorStats hostCollectorStats() noexcept;
+
+// *** WHAT THE HOST HOLDS OUTSIDE THE HEAP. *** (owner, 2026-10-14) A symbolic
+// path's snapshot keeps the state it will put back -- the stack, the tables and
+// upvalues the path changed -- in C++ memory a collection cannot see. An object
+// only that holds must not be freed while the path runs: the path is put back,
+// and the reference with it. A collection calls the provider, which calls
+// `mark` on each value (a TValue*) it holds.
+using HostValueMark = void (*)(void* collector, const void* tvalue);
+using HostRootProvider = void (*)(void* collector, HostValueMark mark);
+void setHostRootProvider(HostRootProvider provider) noexcept;
 } // namespace roblox

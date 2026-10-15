@@ -128,32 +128,21 @@ public:
     // other userdata without calling metamethods from the hook.
     [[nodiscard]] const void* instanceMetatableIdentity() const noexcept;
 
-    // *** FOR THE DEBUGGER: xdebug.fire_event AND xdebug.set_readonly_property. ***
+    // *** FOR THE DEBUGGER: xdebug.set_readonly_property. ***
     //
-    // fireEventTarget names what fireEvent would fire for the value at
-    // `index` -- an RBXScriptSignal itself; for an Instance, by its class:
-    // BindableEvent.Event, RemoteEvent/UnreliableRemoteEvent.OnClientEvent,
-    // BindableFunction.OnInvoke, RemoteFunction.OnClientInvoke, and .Changed
-    // for anything else -- or answers "" with `error` set.
-    [[nodiscard]] static std::string fireEventTarget(lua_State* state, int index, std::string& error);
-    // fireEvent(target, ...): fires it the way the engine does -- every
-    // connection, or the callback, on a thread of its own, with the arguments.
-    // A lua_CFunction, called on a guest thread.
-    static int fireEvent(lua_State* state);
-    // *** A FIRE WAITS FOR THE SCHEDULER. *** (owner, 2026-10-12) A Roblox
-    // client starts an event's handlers at the program's own Fire or at a
-    // scheduler step -- never between two instructions of another thread, and
-    // never on that thread's native stack. fireLater runs `fire` with the
-    // environment's state at the scheduler's next step, between thread resumes,
-    // for the event or Instance at `index`; false when there is no scheduler to
-    // wait for (fire it now).
-    [[nodiscard]] static bool fireLater(lua_State* state, int index, std::function<void(lua_State*)> fire);
     // setReadonlyProperty(instance, member, value): what a script reads from
     // instance[member] is `value` from now on, whatever the member and
     // whatever the value -- read-only, computed or not a member at all -- until
     // the script itself assigns the member. Stored in the model too where the
     // model keeps the member, without firing Changed.
     static int setReadonlyProperty(lua_State* state);
+    // xdebug.add_method(method, classname, callback), add_property(classname,
+    // index, value, readonly) and add_class(classname, properties, methods):
+    // members the host adds to a class (or to every instance, "Instance"), and
+    // classes of its own. lua_CFunctions; see RobloxEnvironment.cpp.
+    static int addMethod(lua_State* state);
+    static int addProperty(lua_State* state);
+    static int addClass(lua_State* state);
 
 private:
     struct Impl;

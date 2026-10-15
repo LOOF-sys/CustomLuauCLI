@@ -2176,6 +2176,60 @@ struct Environment::Impl
         bool isNil = false;
     };
     std::unordered_map<std::string, PropertyOverride> propertyOverrides;
+
+    // *** MEMBERS THE HOST ADDS: xdebug.add_method, add_property, add_class. ***
+    // (owner, 2026-10-14) By member name, each class it was added to: an
+    // instance has the one of the most derived class it IsA ("Instance": every
+    // instance). They are answered before anything the instance would answer
+    // otherwise -- a property, a child, a built-in method -- so a host can also
+    // stand in for a member that exists. Values and callbacks live in the
+    // debugger's ref table.
+    struct AddedMethod
+    {
+        std::string className;
+        int callbackRef = LUA_NOREF;
+    };
+    struct AddedProperty
+    {
+        std::string className;
+        PropertyOverride value; // the default every instance starts with
+        bool readOnly = false;
+    };
+    std::unordered_map<std::string, std::vector<AddedMethod>> addedMethods;
+    std::unordered_map<std::string, std::vector<AddedProperty>> addedProperties;
+    // what a script assigned to an added property: instance id -> name -> value
+    std::unordered_map<std::uint64_t, std::unordered_map<std::string, PropertyOverride>> addedValues;
+    // classes xdebug.add_class made: Instance.new creates them, and they are
+    // Instances with no superclass in between
+    std::unordered_set<std::string> customClasses;
+    // the environment xdebug's routines act on (one per run)
+    static inline Impl* active = nullptr;
+
+    // The definition an instance has for an added member: the most derived of
+    // the classes it was added to that the instance IsA.
+    template<class T>
+    static const T* addedFor(const std::vector<T>& list, const Instance& instance)
+    {
+        const T* best = nullptr;
+        for (const T& entry : list)
+            if (instance.isA(entry.className) && (!best || DataModel::classIsA(entry.className, best->className)))
+                best = &entry;
+        return best;
+    }
+    const AddedMethod* addedMethod(const Instance& instance, std::string_view name) const
+    {
+        if (addedMethods.empty())
+            return nullptr;
+        const auto found = addedMethods.find(std::string(name));
+        return found == addedMethods.end() ? nullptr : addedFor(found->second, instance);
+    }
+    const AddedProperty* addedProperty(const Instance& instance, std::string_view name) const
+    {
+        if (addedProperties.empty())
+            return nullptr;
+        const auto found = addedProperties.find(std::string(name));
+        return found == addedProperties.end() ? nullptr : addedFor(found->second, instance);
+    }
     // While set, the model's writes fire nothing (set_readonly_property).
     int muteModelEvents = 0;
     std::string memoryCategory;
@@ -5922,6 +5976,26 @@ int Environment::Impl::lInstanceIndex(lua_State* state)
             return 1;
         }
 
+    // xdebug.add_property / add_method / add_class: what the host added, before
+    // anything the instance would answer otherwise
+    if (const AddedProperty* added = owner->addedProperty(*box->value, key))
+    {
+        const PropertyOverride* value = &added->value;
+        if (const auto values = owner->addedValues.find(box->value->id()); values != owner->addedValues.end())
+            if (const auto assigned = values->second.find(std::string(key)); assigned != values->second.end())
+                value = &assigned->second;
+        if (value->isNil || value->ref == LUA_NOREF)
+            lua_pushnil(state);
+        else
+            debuggerGetRef(state, value->ref);
+        return 1;
+    }
+    if (owner->addedMethod(*box->value, key))
+    {
+        owner->pushMethodClosure(state, key);
+        return 1;
+    }
+
     if (key == "Name")
     {
         lua_pushlstring(state, box->value->name().data(), box->value->name().size());
@@ -6797,6 +6871,44 @@ int Environment::Impl::lInstanceNewIndex(lua_State* state)
     // could decode, so it is reported from here.
     if (Debugger* debugger = Debugger::active(); debugger && debugger->watchingInstances())
         debugger->onInstanceAccess(state, box->value.get(), box->value->name(), key, true);
+
+    // xdebug.add_property: a read-only one refuses as a client's does; a
+    // writable one keeps what is assigned, per instance, and fires Changed and
+    // its own changed signal -- unless the value is the one it already holds
+    // (see Instance::setProperty, E1)
+    if (const AddedProperty* added = owner->addedProperty(*box->value, key))
+    {
+        if (added->readOnly)
+            return raiseBareLuaError(state, "Unable to assign property " + key + ". Property is read only");
+        auto& values = owner->addedValues[box->value->id()];
+        const auto assigned = values.find(key);
+        const PropertyOverride& held = assigned != values.end() ? assigned->second : added->value;
+        if (held.isNil || held.ref == LUA_NOREF)
+            lua_pushnil(state);
+        else
+            debuggerGetRef(state, held.ref);
+        const bool same = lua_rawequal(state, -1, 3) != 0;
+        lua_pop(state, 1);
+        if (same)
+            return 0;
+        PropertyOverride value;
+        if (lua_isnil(state, 3))
+            value.isNil = true;
+        else
+            value.ref = debuggerRef(state, 3);
+        if (assigned != values.end())
+        {
+            if (assigned->second.ref != LUA_NOREF)
+                debuggerUnref(state, assigned->second.ref);
+            assigned->second = value;
+        }
+        else
+        {
+            values.emplace(key, value);
+        }
+        owner->model.emit({ModelEventType::PropertyChanged, box->value, {}, key});
+        return 0;
+    }
 
     if (key == "Name")
     {
@@ -9119,6 +9231,20 @@ namespace { Vector3 checkVector3(lua_State* state, int index); }
 int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view method)
 {
     const std::shared_ptr<Instance> self = readInstance(state, 1);
+    // xdebug.add_method / add_class: the host's callback, called with the
+    // instance and the arguments, in this method's own frame -- a host
+    // function, so its frames are not the guest's (CustomLuauHost.h) and the
+    // call costs the guest the one frame a built-in method does. What it
+    // returns is what the method returns; what it raises, the method raises.
+    if (self)
+        if (const AddedMethod* added = addedMethod(*self, method))
+        {
+            const int argc = lua_gettop(state);
+            debuggerGetRef(state, added->callbackRef);
+            lua_insert(state, 1);
+            lua_call(state, argc, LUA_MULTRET);
+            return lua_gettop(state);
+        }
     if (self && self->className() == "Path2D")
         if (const int handled = dispatchPath2DMethod(state, self, method); handled >= 0)
             return handled;
@@ -9420,7 +9546,40 @@ int Environment::Impl::dispatchInstanceMethod(lua_State* state, std::string_view
     }
     if (method == "Clone" || method == "clone")
     {
-        pushInstance(state, self->clone());
+        std::shared_ptr<Instance> copy = self->clone();
+        // what a script assigned to an added property (xdebug.add_property)
+        // is the copy's too, as a property's value is
+        if (copy && !addedValues.empty())
+        {
+            const std::function<void(const Instance&, const Instance&)> carry = [&](const Instance& from, const Instance& to) {
+                if (const auto values = addedValues.find(from.id()); values != addedValues.end())
+                {
+                    // copied first: the map may move as the copy's entry is made
+                    const std::unordered_map<std::string, PropertyOverride> held = values->second;
+                    auto& into = addedValues[to.id()];
+                    for (const auto& [name, value] : held)
+                    {
+                        PropertyOverride copied;
+                        copied.isNil = value.isNil;
+                        if (value.ref != LUA_NOREF)
+                        {
+                            debuggerGetRef(state, value.ref);
+                            copied.ref = debuggerRef(state, -1);
+                            lua_pop(state, 1);
+                        }
+                        into[name] = copied;
+                    }
+                }
+                // Instance::clone copies the archivable children, in order
+                const auto& children = to.children();
+                std::size_t next = 0;
+                for (const std::shared_ptr<Instance>& child : from.children())
+                    if (child && child->archivable() && next < children.size())
+                        carry(*child, *children[next++]);
+            };
+            carry(*self, *copy);
+        }
+        pushInstance(state, copy);
         return 1;
     }
     if (method == "Destroy" || method == "Remove" || method == "destroy" || method == "remove")
@@ -13380,7 +13539,8 @@ int Environment::Impl::lInstanceNew(lua_State* state)
     // one-call tamper check.
     // No position prefix -- measured for an unknown class, the empty string and
     // a number coerced to one.
-    if (!customluau::robloxclasses::isCreatable(className))
+    // ...or a class the host made (xdebug.add_class)
+    if (!customluau::robloxclasses::isCreatable(className) && !owner->customClasses.count(className))
         return raiseBareLuaError(state,
             "Unable to create an Instance of type \"" + className + "\"");
     std::shared_ptr<Instance> instance = owner->model.createInstance(className);
@@ -18074,135 +18234,6 @@ int Environment::Impl::lFireProximityPrompt(lua_State* state)
     return 0;
 }
 
-std::string Environment::fireEventTarget(lua_State* state, int index, std::string& error)
-{
-    if (SignalBox* signal = testBox<SignalBox>(state, index, kSignalMeta))
-    {
-        if (signal->instance.expired())
-        {
-            error = "xdebug.fire_event: the signal's instance is gone";
-            return std::string();
-        }
-        return signal->name;
-    }
-    InstanceBox* box = testBox<InstanceBox>(state, index, kInstanceMeta);
-    if (!box || !box->value || !box->owner)
-    {
-        error = std::string("xdebug.fire_event: expected an Instance or an RBXScriptSignal, got ") + luaL_typename(state, index);
-        return std::string();
-    }
-    const std::shared_ptr<Instance>& instance = box->value;
-    if (instance->isA("BindableEvent"))
-        return "Event";
-    if (instance->isA("RemoteEvent") || instance->isA("UnreliableRemoteEvent"))
-        return "OnClientEvent";
-    if (instance->isA("BindableFunction"))
-        return "OnInvoke";
-    if (instance->isA("RemoteFunction"))
-        return "OnClientInvoke";
-    return "Changed";
-}
-
-// *** xdebug.fire_event: THE ENGINE FIRES AN EVENT. *** Every connection runs
-// on a thread of its own, started at once (fireSignal, as for any engine
-// event): the handler's stack holds nothing of what fired it, so
-// debug.info(2, "f") is nil there, and it has only its upvalues and its own
-// environment. A callback member (OnInvoke, OnClientInvoke) is called the same
-// way, on its own thread; where its results go -- the server, for
-// OnClientInvoke -- is not here, so they are dropped. .Changed fires with the
-// arguments given, and then the GetPropertyChangedSignal connections of the
-// property the first argument names; a ValueBase with no arguments passes its
-// Value, as its Changed does.
-bool Environment::fireLater(lua_State* state, int index, std::function<void(lua_State*)> fire)
-{
-    Impl* owner = nullptr;
-    if (SignalBox* signal = testBox<SignalBox>(state, index, kSignalMeta))
-        owner = static_cast<Impl*>(signal->owner);
-    else if (InstanceBox* box = testBox<InstanceBox>(state, index, kInstanceMeta))
-        owner = static_cast<Impl*>(box->owner);
-    if (!owner || !owner->scheduler || !owner->globalState)
-        return false;
-    owner->scheduler->scheduleHostCallback(owner->scheduler->clock(), [owner, fire = std::move(fire)] {
-        fire(owner->globalState);
-    });
-    return true;
-}
-
-int Environment::fireEvent(lua_State* state)
-{
-    std::string error;
-    const std::string member = fireEventTarget(state, 1, error);
-    if (member.empty())
-        luaL_error(state, "%s", error.c_str());
-    const int top = lua_gettop(state);
-    const auto arguments = [&](lua_State* callbackState) {
-        lua_checkstack(callbackState, top + 1);
-        for (int index = 2; index <= top; ++index)
-        {
-            lua_pushvalue(state, index);
-            if (callbackState != state)
-                lua_xmove(state, callbackState, 1);
-        }
-        return top - 1;
-    };
-
-    if (SignalBox* signal = testBox<SignalBox>(state, 1, kSignalMeta))
-    {
-        Impl* owner = static_cast<Impl*>(signal->owner);
-        Impl::ActiveStateScope scope(owner, state);
-        owner->fireSignal(signal->instance.lock(), signal->name, arguments);
-        return 0;
-    }
-
-    InstanceBox* box = testBox<InstanceBox>(state, 1, kInstanceMeta);
-    Impl* owner = static_cast<Impl*>(box->owner);
-    Impl::ActiveStateScope scope(owner, state);
-    const std::shared_ptr<Instance> instance = box->value;
-    if (member == "OnInvoke" || member == "OnClientInvoke")
-    {
-        const auto found = owner->callbackRefs.find(std::to_string(instance->id()) + ":" + member);
-        if (found == owner->callbackRefs.end())
-            return 0; // nothing assigned: nothing runs
-        lua_getref(state, found->second);
-        const int function = lua_gettop(state);
-        const int count = arguments(state);
-        if (owner->scheduler)
-        {
-            owner->scheduler->spawn(state, function);
-            lua_settop(state, function - 1);
-        }
-        else if (lua_pcall(state, count, 0, 0) != LUA_OK)
-        {
-            std::fprintf(stderr, "xdebug.fire_event: %s.%s: %s\n", instance->fullName().c_str(), member.c_str(),
-                lua_tostring(state, -1) ? lua_tostring(state, -1) : "error");
-            lua_pop(state, 1);
-        }
-        return 0;
-    }
-    if (member == "Changed")
-    {
-        const bool valueBase = DataModel::classIsA(instance->className(), "ValueBase");
-        if (valueBase && top < 2)
-        {
-            const Value* value = instance->property("Value");
-            owner->fireSignal(instance, "Changed", [&](lua_State* callbackState) {
-                owner->pushValue(callbackState, value ? *value : Value{});
-                return 1;
-            });
-            owner->fireSignal(instance, "PropertyChanged:Value");
-            return 0;
-        }
-        owner->fireSignal(instance, "Changed", arguments);
-        if (valueBase)
-            owner->fireSignal(instance, "PropertyChanged:Value");
-        else if (top >= 2 && lua_type(state, 2) == LUA_TSTRING)
-            owner->fireSignal(instance, "PropertyChanged:" + std::string(lua_tostring(state, 2)));
-        return 0;
-    }
-    owner->fireSignal(instance, member, arguments);
-    return 0;
-}
-
 int Environment::setReadonlyProperty(lua_State* state)
 {
     InstanceBox* box = testBox<InstanceBox>(state, 1, kInstanceMeta);
@@ -18218,7 +18249,7 @@ int Environment::setReadonlyProperty(lua_State* state)
     const std::string member(text, length);
 
     // The model, where it keeps the member, so the host's own code sees it
-    // too; no Changed fires (xdebug.fire_event does that, when asked).
+    // too; no Changed fires.
     ++owner->muteModelEvents;
     if (member == "Name" && lua_type(state, 3) == LUA_TSTRING)
     {
@@ -18256,6 +18287,203 @@ int Environment::setReadonlyProperty(lua_State* state)
         owner->propertyOverrides.emplace(key, override);
     }
     return 0;
+}
+
+// *** MEMBERS AND CLASSES THE HOST ADDS. *** (owner, 2026-10-14) So a setup
+// gives instances a method or a property -- or makes a class of its own --
+// without hooking __index or __namecall from Lua. See Impl::addedMethods.
+namespace
+{
+// A class name a member may be added to: one Roblox has, "Instance" (every
+// instance), or one xdebug.add_class made.
+bool classExists(const std::unordered_set<std::string>& customClasses, const std::string& name)
+{
+    return DataModel::isKnownClass(name) || customluau::robloxclasses::isCreatable(name)
+        || customluau::robloxclasses::isService(name) || customClasses.count(name) != 0;
+}
+
+std::string checkMemberName(lua_State* state, int index, const char* routine, const char* what)
+{
+    if (lua_type(state, index) != LUA_TSTRING)
+        luaL_error(state, "%s: %s is a string, not a %s", routine, what, luaL_typename(state, index));
+    std::size_t length = 0;
+    const char* text = lua_tolstring(state, index, &length);
+    if (length == 0)
+        luaL_error(state, "%s: %s is empty", routine, what);
+    return std::string(text, length);
+}
+} // namespace
+
+// xdebug.add_method(method, classname, callback) -> true: instance:method(...)
+// and instance.method on every instance that IsA `classname` ("Instance": all
+// of them) call callback(instance, ...) and return what it returns. A method
+// added to a more derived class wins on its instances. callback nil removes
+// it -> whether there was one.
+int Environment::addMethod(lua_State* state)
+{
+    const char* routine = "xdebug.add_method";
+    Impl* owner = Impl::active;
+    if (!owner)
+        luaL_error(state, "%s: there is no Roblox environment in this run", routine);
+    const std::string method = checkMemberName(state, 1, routine, "the method");
+    const std::string className = checkMemberName(state, 2, routine, "the class name");
+    if (!classExists(owner->customClasses, className))
+        luaL_error(state, "%s: there is no class \"%s\"", routine, className.c_str());
+    if (!lua_isnoneornil(state, 3) && !lua_isfunction(state, 3))
+        luaL_error(state, "%s: the callback is a function, or nil to remove the method, not a %s", routine, luaL_typename(state, 3));
+    DebuggerAllocationScope scope(state);
+    auto& list = owner->addedMethods[method];
+    const auto existing = std::find_if(list.begin(), list.end(), [&](const Impl::AddedMethod& m) { return m.className == className; });
+    if (lua_isnoneornil(state, 3))
+    {
+        const bool had = existing != list.end();
+        if (had)
+        {
+            debuggerUnref(state, existing->callbackRef);
+            list.erase(existing);
+        }
+        if (list.empty())
+            owner->addedMethods.erase(method);
+        lua_pushboolean(state, had);
+        return 1;
+    }
+    const int ref = debuggerRef(state, 3);
+    if (existing != list.end())
+    {
+        debuggerUnref(state, existing->callbackRef);
+        existing->callbackRef = ref;
+    }
+    else
+    {
+        list.push_back({className, ref});
+    }
+    lua_pushboolean(state, 1);
+    return 1;
+}
+
+// xdebug.add_property(classname, index, value, readonly) -> true: every
+// instance that IsA `classname` ("Instance": all of them) has the property
+// `index`, reading `value` until a script assigns it. readonly = true: an
+// assignment raises "Unable to assign property <index>. Property is read only",
+// as a client's read-only property does. Writable: each instance keeps what is
+// assigned to it, and an assignment of a new value fires Changed and
+// GetPropertyChangedSignal(index). Adding it again to the same class replaces
+// the default and readonly (what instances were assigned stays).
+int Environment::addProperty(lua_State* state)
+{
+    const char* routine = "xdebug.add_property";
+    Impl* owner = Impl::active;
+    if (!owner)
+        luaL_error(state, "%s: there is no Roblox environment in this run", routine);
+    const std::string className = checkMemberName(state, 1, routine, "the class name");
+    const std::string name = checkMemberName(state, 2, routine, "the property");
+    if (!classExists(owner->customClasses, className))
+        luaL_error(state, "%s: there is no class \"%s\"", routine, className.c_str());
+    if (!lua_isnoneornil(state, 4) && !lua_isboolean(state, 4))
+        luaL_error(state, "%s: readonly is true or false, not a %s", routine, luaL_typename(state, 4));
+    DebuggerAllocationScope scope(state);
+    Impl::AddedProperty property;
+    property.className = className;
+    property.readOnly = lua_toboolean(state, 4) != 0;
+    if (lua_isnoneornil(state, 3))
+        property.value.isNil = true;
+    else
+        property.value.ref = debuggerRef(state, 3);
+    auto& list = owner->addedProperties[name];
+    const auto existing = std::find_if(list.begin(), list.end(), [&](const Impl::AddedProperty& p) { return p.className == className; });
+    if (existing != list.end())
+    {
+        debuggerUnref(state, existing->value.ref);
+        *existing = property;
+    }
+    else
+    {
+        list.push_back(property);
+    }
+    lua_pushboolean(state, 1);
+    return 1;
+}
+
+// xdebug.add_class(classname, properties, methods) -> true: a class of the
+// host's. Instance.new(classname) makes one, as it does a creatable class; it
+// IsA itself and Instance, so it has every Instance member -- Destroy, Clone,
+// GetChildren, Name, Parent, Changed, ... -- plus its own: properties =
+// { name = {value, readonly} } and methods = { name = function(self, ...) },
+// exactly as add_property and add_method would add them to it.
+int Environment::addClass(lua_State* state)
+{
+    const char* routine = "xdebug.add_class";
+    Impl* owner = Impl::active;
+    if (!owner)
+        luaL_error(state, "%s: there is no Roblox environment in this run", routine);
+    const std::string className = checkMemberName(state, 1, routine, "the class name");
+    if (classExists(owner->customClasses, className))
+        luaL_error(state, "%s: the class \"%s\" exists already", routine, className.c_str());
+    for (const int index : {2, 3})
+        if (!lua_isnoneornil(state, index) && !lua_istable(state, index))
+            luaL_error(state, "%s: %s is a table, not a %s", routine, index == 2 ? "instance_properties" : "instance_methods",
+                luaL_typename(state, index));
+    // everything is checked before anything is added
+    if (lua_istable(state, 2))
+    {
+        lua_pushnil(state);
+        while (lua_next(state, 2))
+        {
+            if (lua_type(state, -2) != LUA_TSTRING)
+                luaL_error(state, "%s: a property's name is a string, not a %s", routine, luaL_typename(state, -2));
+            if (!lua_istable(state, -1))
+                luaL_error(state, "%s: property \"%s\" is {value, readonly}, not a %s", routine, lua_tostring(state, -2), luaL_typename(state, -1));
+            lua_rawgeti(state, -1, 2);
+            if (!lua_isnil(state, -1) && !lua_isboolean(state, -1))
+                luaL_error(state, "%s: property \"%s\"'s readonly is true or false, not a %s", routine, lua_tostring(state, -3),
+                    luaL_typename(state, -1));
+            lua_pop(state, 2);
+        }
+    }
+    if (lua_istable(state, 3))
+    {
+        lua_pushnil(state);
+        while (lua_next(state, 3))
+        {
+            if (lua_type(state, -2) != LUA_TSTRING)
+                luaL_error(state, "%s: a method's name is a string, not a %s", routine, luaL_typename(state, -2));
+            if (!lua_isfunction(state, -1))
+                luaL_error(state, "%s: method \"%s\" is a function, not a %s", routine, lua_tostring(state, -2), luaL_typename(state, -1));
+            lua_pop(state, 1);
+        }
+    }
+    DebuggerAllocationScope scope(state);
+    owner->customClasses.insert(className);
+    if (lua_istable(state, 2))
+    {
+        lua_pushnil(state);
+        while (lua_next(state, 2))
+        {
+            Impl::AddedProperty property;
+            property.className = className;
+            lua_rawgeti(state, -1, 1);
+            if (lua_isnil(state, -1))
+                property.value.isNil = true;
+            else
+                property.value.ref = debuggerRef(state, -1);
+            lua_rawgeti(state, -2, 2);
+            property.readOnly = lua_toboolean(state, -1) != 0;
+            lua_pop(state, 2);
+            owner->addedProperties[lua_tostring(state, -2)].push_back(property);
+            lua_pop(state, 1);
+        }
+    }
+    if (lua_istable(state, 3))
+    {
+        lua_pushnil(state);
+        while (lua_next(state, 3))
+        {
+            owner->addedMethods[lua_tostring(state, -2)].push_back({className, debuggerRef(state, -1)});
+            lua_pop(state, 1);
+        }
+    }
+    lua_pushboolean(state, 1);
+    return 1;
 }
 
 int Environment::Impl::lFireSignal(lua_State* state)
@@ -19120,9 +19348,14 @@ std::string Environment::Impl::generateGuid(bool braces) const
 Environment::Environment(lua_State* globalState, EnvironmentConfig config, CompileCallback compile)
     : impl_(std::make_unique<Impl>(globalState, std::move(config), std::move(compile)))
 {
+    Impl::active = impl_.get();
 }
 
-Environment::~Environment() = default;
+Environment::~Environment()
+{
+    if (Impl::active == impl_.get())
+        Impl::active = nullptr;
+}
 
 bool Environment::initialize(std::vector<std::string>& warnings, std::string& error)
 {

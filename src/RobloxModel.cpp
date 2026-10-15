@@ -6575,6 +6575,19 @@ bool DataModel::classIsA(std::string_view className, std::string_view target)
     return false;
 }
 
+bool DataModel::isKnownClass(std::string_view className)
+{
+    if (className == "Instance")
+        return true;
+    const std::string name(className);
+    if (inheritance().count(name))
+        return true;
+    for (const auto& [child, parent] : inheritance())
+        if (parent == name)
+            return true;
+    return false;
+}
+
 bool DataModel::isRenderablePart(std::string_view className)
 {
     return classIsA(className, "BasePart") && className != "Terrain";

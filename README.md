@@ -201,9 +201,9 @@ nested VM on a clean slate), `symbolic.history_void(...)` voids what a walk
 surfaces past one history index and `symbolic.history_forget(LX, ...)` ends a
 walk's branch there, and `symbolic.options(LX, { tsym_transfers = n,
 tsym_csymlimit = n })` with `symbolic.tsym_status(LX, ...)` bound how far a
-T-symbol spreads. `xdebug.fire_event(instance, ...)` fires
-an event the program connected, as the engine would,
-`xdebug.set_readonly_property(instance, member, value)` sets any member, and
+T-symbol spreads. `xdebug.set_readonly_property(instance, member, value)` sets
+any member, `xdebug.add_method` / `add_property` / `add_class` add members and
+classes, and
 `xdebug.interrupt(thread | nil, cb)` stops one thread or all of them, wherever
 each stands, once the calling callback returns.
 

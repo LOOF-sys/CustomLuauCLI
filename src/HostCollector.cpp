@@ -35,6 +35,7 @@ static_assert(((1 << WHITE0BIT) | (1 << WHITE1BIT) | (1 << BLACKBIT) | (1 << FIX
 constexpr std::size_t kMinimumAllowance = 8u << 20;
 
 HostCollectorStats gStats;
+HostRootProvider gRootProvider = nullptr;
 
 struct Pacing
 {
@@ -416,6 +417,11 @@ std::size_t collectHostGarbage(lua_State* state, std::uint8_t category)
     c.marking = keepinvariant(g);
     c.sweeping = g->gcstate == GCSsweep;
     c.markGlobals();
+    // what the host holds outside the heap (a symbolic path's snapshot)
+    if (gRootProvider)
+        gRootProvider(&c, [](void* collector, const void* value) {
+            static_cast<Collector*>(collector)->markValue(static_cast<const TValue*>(value));
+        });
     luaM_visitgco(state, &c, &Collector::rootVisitor);
     c.propagate();
     c.clearWeak();
@@ -457,5 +463,10 @@ void hostReentry(lua_State* state, std::uint8_t category)
 HostCollectorStats hostCollectorStats() noexcept
 {
     return gStats;
+}
+
+void setHostRootProvider(HostRootProvider provider) noexcept
+{
+    gRootProvider = provider;
 }
 } // namespace roblox

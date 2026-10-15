@@ -131,6 +131,9 @@ enum class GlobalOrigin
 {
     Dynamic,
     CompilerImport,
+    // printed as it is: text the listing was handed (symbolic.vip's
+    // condition), not a name
+    Verbatim,
 };
 
 struct Global

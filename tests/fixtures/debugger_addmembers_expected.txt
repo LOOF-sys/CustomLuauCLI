@@ -1,0 +1,40 @@
+[add]	true
+[add]	true
+[add]	true
+[add]	true
+[add]	true
+[add]	true
+[add]	true
+[bad]	false	xdebug.add_class: the class "Part" exists already
+[bad]	false	xdebug.add_class: the class "Widget" exists already
+[bad]	false	xdebug.add_method: there is no class "NoSuchClass"
+[bad]	false	xdebug.add_method: the callback is a function, or nil to remove the method, not a number
+[bad]	false	xdebug.add_property: readonly is true or false, not a string
+[bad]	false	xdebug.add_class: property "P" is {value, readonly}, not a number
+[bad]	false	xdebug.add_class: method "m" is a function, not a number
+[bad]	false	xdebug.add_property: there is no class "Gadget"
+greet	hello bob from Folder
+part greet	a part greets amy
+twice	6	8
+dot	function	true	hello dot from Folder
+no receiver	false	Expected ':' not '.' calling member function Greet
+native	[C]	Greet	[C]
+raises	false	no such thing
+not on folder	false	Twice is not a valid member of Part "Part"
+answer	42	false	Unable to assign property Answer. Property is read only
+note	start	start
+note after	nil	start
+signals	Changed:Note, Note signal, Changed:Note, Note signal
+widget	Widget	Widget	Instance	true	true	false
+widget props	10	gadget	false	Unable to assign property Kind. Property is read only
+widget size	20
+spin	Widget spins 3
+inherited	hello w from Widget
+parented	true	Workspace.Widget
+clone	Widget	Widget spins 1	20	child note
+clone apart	30	20
+destroyed	nil
+folder has no Spin	false	Spin is not a valid member of Folder "Folder"
+unknown class	false	Unable to create an Instance of type "Gizmo"
+[remove]	true	false
+removed	false	Twice is not a valid member of Folder "Folder"

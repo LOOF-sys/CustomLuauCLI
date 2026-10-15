@@ -1178,13 +1178,24 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
     )
 
     add_test(
-        NAME custom-luau-debugger-fireevent-runtime
+        NAME custom-luau-debugger-readonlyprop-runtime
         COMMAND "${CMAKE_COMMAND}"
             "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_fireevent_guest.lua"
-            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_fireevent_setup.luau"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-fireevent-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_fireevent_runtime.cmake"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_readonlyprop_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_readonlyprop_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-readonlyprop-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_readonlyprop_runtime.cmake"
+    )
+
+    add_test(
+        NAME custom-luau-debugger-addmembers-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_addmembers_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_addmembers_setup.luau"
+            "-DEXPECTED=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_addmembers_expected.txt"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-addmembers-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_addmembers_runtime.cmake"
     )
 
     add_test(
@@ -1403,15 +1414,6 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
     )
 
     add_test(
-        NAME custom-luau-debugger-fire-nesting-runtime
-        COMMAND "${CMAKE_COMMAND}"
-            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
-            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-fire-nesting-runtime-test"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_fire_nesting_runtime.cmake"
-    )
-
-    add_test(
         NAME custom-luau-symbolic-pcallmove-runtime
         COMMAND "${CMAKE_COMMAND}"
             "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
@@ -1429,7 +1431,7 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_maxhistory_runtime.cmake"
     )
 
-    foreach(_symbolic_case onlyjcc cbsinks pathmemory)
+    foreach(_symbolic_case onlyjcc cbsinks pathmemory vip)
         add_test(
             NAME custom-luau-symbolic-${_symbolic_case}-runtime
             COMMAND "${CMAKE_COMMAND}"

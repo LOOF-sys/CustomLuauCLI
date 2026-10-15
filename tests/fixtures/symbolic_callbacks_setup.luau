@@ -4,7 +4,7 @@ symbolic.accelerate(1, true)
 -- jcc(LX, limit, cb_nested_max, jcc_nested_max): explore every symbolic
 -- jump, 300 instructions a path, and the jumps met on an explored path one
 -- level further.
-symbolic.jcc(1, 300, 0, 1)
+symbolic.jcc(1, 300, -1, 1)
 -- callbacks(LX, limit, cb_nested_max, jcc_nested_max): run every Lua
 -- function handed to C, on a thread of its own, 2000 instructions a probe;
 -- inside it, the ones it registers one level further, and its jumps.
