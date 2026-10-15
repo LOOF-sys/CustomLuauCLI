@@ -20,7 +20,7 @@ symbolic.jcc(1, 300, CB_NEST, -1, function(context)
 	return true
 end)
 
-symbolic.callbacks(1, 2000, -1, JCC_IN_CB, function(context, func)
+symbolic.callbacks(1, 2000, -1, JCC_IN_CB, function(context, instructions, history, func)
 	local c = context.callback
 	print(string.format("[callback] argument=%d level=%d limit=%d cb_nested_max=%d jcc_nested_max=%d main=%s func=%s",
 		c.argument, c.level, c.limit, c.cb_nested_max, c.jcc_nested_max, tostring(context.thread == mainThread), type(func)))
@@ -33,7 +33,7 @@ symbolic.callbacks(1, 2000, -1, JCC_IN_CB, function(context, func)
 			debug.setupvalue(func, index, copy)
 		end
 	end
-	return 40, 2
+	return true, 40, 2 -- run it, called with 40, 2
 end)
 
 xdebug.fend(function()

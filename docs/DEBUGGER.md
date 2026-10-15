@@ -2993,8 +2993,8 @@ See [Branch exploration](#branch-exploration-symbolicjcc).
 
 **The jcc callback.** Whenever the jcc handler is about to explore a symbolic
 jump's other side — a jump of the run, or one met on an explored path that the
-nesting allows — it asks `cb(context)` first, with the
-[standard context](#the-context) of the jump (`context.event` is `"jcc"`,
+nesting allows — it asks `cb(context, instructions, register_history)` first,
+with the [standard context](#the-context) of the jump (`context.event` is `"jcc"`,
 `context.kind` `"symbolic"`) and `context.jcc`: `pc`, `target`, `fallthrough`,
 `taken` (the side the program will take), `explore` (the side that would be
 explored), `seq` (the jump's entry), `limit`, `cb_nested_max`,
@@ -3003,7 +3003,20 @@ nested maxima count the levels below that path, `-1` none, `0` no limit),
 `level` (0 for a jump of the run, n for one on a
 path n jump explorations deep) and `vmlevel`. On a callback probe's thread
 `context.thread` is the probe's thread, and the callback is asked by the
-debugger session of the run's thread it came from. What it returns decides:
+debugger session of the run's thread it came from.
+
+`instructions` and `register_history` are the jump's own C-symbolic walk, in
+the shape [`symbolic.vip`](#symbolicviplx-location-execute_limit-jcc_nested_max-callback_nested_max-vip_nested_max-callback--true)'s callback is
+handed a write's (owner, 2026-10-14): `instructions` is what `csymcb` gets for
+one event — `strings`, `bytes`, `code`, `entries` (the jump first, then what it
+read, as the output has them; each with `history`, its place in
+`register_history`, its register's local `name`, and each operand's `index` and
+`name`) and `events` — and `register_history` is the walk's pathway, the same
+tables, with each step's `status`. So a callback decides on exactly what the
+jump compared: which context it read, which constant, which history. The jump
+goes to the output as ever; the callback is handed copies.
+
+What it returns decides:
 
 | returns | the other side is |
 |---|---|
@@ -3108,24 +3121,43 @@ with the same `limit` (the `callbacknest`, `callbackjccnest` and
 is still taken, with `vip_nested_max` left out.
 
 **The callbacks callback.** `cb`, optional, is asked before each probe as
-`cb(context, func)`: `context` is the [standard context](#the-context) of the
-instruction that handed `func` over, with `context.callback` — `argument`
-(which argument of the call `func` was), `seq` (the call's entry), `limit`,
-`cb_nested_max`, `jcc_nested_max` and `vip_nested_max` (what the probe runs
-with), `level` (0
-for a callback the run registered, n for one registered n probes deep) and
-`vmlevel`; `func` is the function about to be probed. What it returns is what
-`func` is called with — nothing, no arguments. It may change `func` first —
+`cb(context, instruction_history, register_history, func)` (owner,
+2026-10-14; it was `cb(context, func)`): `context` is the
+[standard context](#the-context) of the instruction that handed `func` over,
+with `context.callback` — `argument` (which argument of the call `func` was),
+`seq` (the call's entry), `limit`, `cb_nested_max`, `jcc_nested_max` and
+`vip_nested_max` (what the probe runs with), `level` (0 for a callback the run
+registered, n for one registered n probes deep) and `vmlevel`; `func` is the
+function about to be probed. `instruction_history` and `register_history` are
+the walk of the call that registered it, exactly as the jcc callback is handed
+a jump's: the call first. When the call is an event (a T-sym reaches C) that
+walk went to the output and the callback is handed copies; when it is not, the
+walk is captured as [`symbolic.vip`](#symbolicviplx-location-execute_limit-jcc_nested_max-callback_nested_max-vip_nested_max-callback--true)'s is — used,
+not output — and let go once the callback has seen it, so a second
+registration is not handed what the first was; and if the probe symbolizes
+something, the call's own entry is output. Every probe of one call is handed
+the same walk.
+
+**What it returns: `true | false, ...`.** The first result says whether `func`
+runs at all; the rest are what it is called with (`true` alone: no arguments).
+`false`, `nil` or nothing: the probe does not run and nothing is recorded. A
+first result that is not a boolean is reported on stderr (`symbolic.callbacks:
+the callback answers first whether the function runs ...`) and the probe does
+not run — an old-style callback that returned the arguments alone. Without a
+callback every probe runs, with no arguments. It may change `func` first —
 its upvalues (`debug.setupvalue`), constants (`debug.setconstant`), inner
 prototypes (`debug.setproto`) — for the probe only: those are put back with
 everything else when the probe ends. Anything else it changes stays changed.
 Leaving `cb` out removes the one the level had.
 
 ```lua
-symbolic.callbacks(1, 5000, 1, 1, -1, function(context, func)
-    if context.callback.argument == 1 then
-        return "player", 42                         -- what the event would pass
+symbolic.callbacks(1, 5000, 1, 1, -1, function(context, instructions, history, func)
+    local call = instructions.entries[1]            -- the call that registered func
+    -- signal:Connect(func): a NAMECALL, func after self (argument 2)
+    if call.opcode == "NAMECALL" and context.callback.argument == 2 then
+        return true, "player", 42                   -- run it, with what the event would pass
     end
+    return false                                    -- leave the others alone
 end)
 ```
 
@@ -4120,6 +4152,7 @@ callee's code (which follows it in the log, as the callee ran).
 | `symbolic-cbsinks` | virtual functions handed to `setfenv`, `table.insert`, `debug.info` and `coroutine.wrap`: only the one `coroutine.wrap` keeps is probed (O5) |
 | `symbolic-pathmemory` | a failed key check's other side explored whole under `pathmemory = 256 MB`: the side that only makes garbage and the side that keeps every table both return (its history goes to disk), the side that keeps 10 KB strings ends `memory` (the Lua heap); a 40,000-step chain walked back whole; with 8 MB of history (stored and read back) and with 4 GB (nothing stored) the same entries are C-symbolized in the same order |
 | `symbolic-vip` | a toy VM whose JLT reads its destination from a jump table, its `vip` local named with `symbolic.vip`: every write goes to the callback (49), the first JLT's write is a C-symbolic event whose output is the callback (`symbolic_data` in `csymcb`'s shape, the write first; `register_history` its pathway, the same tables; the locals named; what the `rshift` call already output linked by seq, not walked), and what a callback was handed is eliminated (no entry handed twice, each of the 26 increments one entry); `{6, "R[1] >= R[3]"}` lists the path that sets R1 to 99 and returns under `if not (R[1] >= R[3]) then` while the control `{4, ...}` loops; `vip_nested_max` -1, 1 and 0 ask as deep as they may; `symbolic.jcc`'s `vip_nested_max` asks about the writes on a jump's side; bad arguments raise |
+| `symbolic-cbhistory` | the jcc callback is handed each jump's walk (the jump first, the R[1] it read, the constant it compared) and explores only the one against `"secret"`; the callbacks callback is handed each `Connect` call's walk with the function fourth, runs the first with `true, 7` and declines the second with `false`; nothing is handed twice |
 | `roblox-property-signals` | without the debugger: a same-value write fires neither `Changed` nor the property's signal; a handler re-setting a new value runs 80 times, then Roblox's re-entrancy error; Infinite Yield's enableshiftlock ends |
 | `symbolic-globals` | every descriptor type parses; a declared global through `GETGLOBAL`/`SETGLOBAL`, the environment table, `rawget`/`rawset` and `GETIMPORT`; `vcontext_update` moving it and `nil` voiding it |
 | `symbolic-rollback` | explorations leave the program byte-identical to a run with no debugger |

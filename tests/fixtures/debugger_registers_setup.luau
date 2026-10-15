@@ -117,9 +117,10 @@ end, "MARK_Y", "write")
 -- (a probe needs level 1, made by its virtual context, and the engine on)
 symbolic.vcontext(1, { "global", "CB_N" })
 symbolic.accelerate(1, true)
-symbolic.callbacks(1, 1000, -1, -1, function(context, func)
+symbolic.callbacks(1, 1000, -1, -1, function(context, instructions, history, func)
 	note("callback-context", check(context, "callback") and localNamed(context, "w") ~= nil and type(func) == "function",
 		string.format("locals=%d", #context.locals))
+	return true -- run it, with no arguments
 end)
 
 xdebug.fend(function()

@@ -2837,6 +2837,15 @@ struct Engine
         std::vector<std::pair<SymId, std::uint64_t>> unlink;
     };
     Capture* vipCapture = nullptr;
+    // *** AN EVENT'S WALK, FOR THE CALLBACK THAT DECIDES ABOUT IT. *** (owner,
+    // 2026-10-14) symbolic.jcc's callback and symbolic.callbacks' are handed
+    // the walk of the event they decide about -- the jump, the call that
+    // registers the function -- as symbolic.vip's is: its instructions and its
+    // register history. A jump, and a call that is an event, go to the output
+    // as ever; with eventMirror set the walk is also recorded here, by the
+    // event's seq, until its callback has it (concretizeMirrored).
+    Capture* eventMirror = nullptr;
+    std::unordered_map<std::uint64_t, Capture> eventWalks;
     // Entries a poison kept from the output, by seq, while they are in memory:
     // symbolic.history finds them from the entries that read them.
     std::unordered_map<std::uint64_t, SymId> voidedBySeq;
@@ -3908,6 +3917,44 @@ struct Engine
         c.unlink.clear();
     }
 
+    // An event C-symbolized as ever, its walk recorded for the callback that
+    // decides about it: the entries as the output has them, in walk order,
+    // and its pathway indexing them (Capture's shape, symbolic.vip's).
+    void concretizeMirrored(SymId id)
+    {
+        if (!id || !nodes[id].live)
+            return;
+        const std::uint64_t at = nodes[id].seq;
+        Capture mirror;
+        Capture* const outer = eventMirror;
+        eventMirror = &mirror;
+        concretize(id);
+        eventMirror = outer;
+        Capture c;
+        c.walk = std::move(mirror.walk);
+        for (PathStep& step : c.walk.steps)
+        {
+            // surfaced: as the output has it; past maxoutput: its copy
+            if (step.status == 0 && step.output < output.size())
+                if (const EntryPtr held = output.at(step.output); held && held->seq == step.seq)
+                {
+                    c.entries.push_back(*held);
+                    step.output = c.entries.size() - 1;
+                    continue;
+                }
+            if (step.status == 0 || step.status == 3)
+            {
+                c.entries.push_back(step.entry);
+                step.output = c.entries.size() - 1;
+                continue;
+            }
+            step.output = static_cast<std::size_t>(-1);
+        }
+        if (eventWalks.size() > 4096)
+            eventWalks.clear(); // ones no callback came for
+        eventWalks[at] = std::move(c);
+    }
+
     void pushOutput(Entry&& e)
     {
         e.thread = outputThreadOf(emitL);
@@ -4109,6 +4156,11 @@ struct Engine
             vipCapture->walk = std::move(walk);
             return;
         }
+        if (eventMirror)
+        {
+            eventMirror->walk = walk;
+            eventMirror->walk.root = rootSeq;
+        }
         if (rootSeq)
             if (const std::size_t at = output.find(rootSeq); at != EntryLog::npos)
                 output.edit(at, [](Entry& entry) { entry.root = true; });
@@ -4146,8 +4198,12 @@ struct Engine
             concretizePoisoned(root);
             return;
         }
-        // a capture (symbolic.vip) records its walk too
-        const bool recording = vipCapture || callbackRef != LUA_NOREF;
+        // a capture (symbolic.vip) records its walk too, and a mirror (an event
+        // a callback decides about); only a capture and the level's callback
+        // keep the history they used up until they have seen it -- a mirror's
+        // callback is handed copies
+        const bool recording = vipCapture || eventMirror || callbackRef != LUA_NOREF;
+        const bool deferUnlink = vipCapture || callbackRef != LUA_NOREF;
         const std::uint64_t rootSeq = root && nodes[root].live && !nodes[root].concrete ? nodes[root].seq : 0;
         Walk walk;
         // *** HISTORY ON DISK IS WALKED WHERE IT IS MET. *** (owner,
@@ -4201,10 +4257,9 @@ struct Engine
             n.concrete = true;
             const bool kept = emit(n);
             if (recording)
-            {
                 recordStep(walk, n, kept, 0);
+            if (deferUnlink)
                 (vipCapture ? vipCapture->unlink : deferredUnlink).emplace_back(id, n.seq);
-            }
             for (Operand& operand : n.operands)
             {
                 // A T-sym operand's own node, or else the history of the
@@ -4220,7 +4275,7 @@ struct Engine
                 // are in the output now; a later walk that reaches this node
                 // stops here, so the branch behind it is let go -- after the
                 // level's callback has seen the walk, when it has one.
-                if (!recording)
+                if (!deferUnlink)
                 {
                     unref(operand.hist);
                     operand.hist = 0;
@@ -4254,7 +4309,8 @@ struct Engine
     // and the history it held on to is let go.
     void concretizePoisoned(SymId root)
     {
-        const bool recording = vipCapture || callbackRef != LUA_NOREF;
+        const bool recording = vipCapture || eventMirror || callbackRef != LUA_NOREF;
+        const bool deferUnlink = vipCapture || callbackRef != LUA_NOREF;
         const std::uint64_t rootSeq = root && nodes[root].live && !nodes[root].concrete ? nodes[root].seq : 0;
         Walk walk;
         // what is left to walk: an entry in memory, or where one is on disk,
@@ -4429,7 +4485,7 @@ struct Engine
         // and with a callback, only once it has seen the walk).
         for (const SymId id : unlink)
         {
-            if (recording)
+            if (deferUnlink)
             {
                 (vipCapture ? vipCapture->unlink : deferredUnlink).emplace_back(id, nodes[id].seq);
                 continue;
@@ -6861,6 +6917,36 @@ struct Engine
     bool readVip(lua_State* L, ThreadState& ts, VipRead& out);
     void detectVip(lua_State* L, ThreadState& ts);
     void forgetVipFound();
+    // The functions whose locals can be read (callbacks' data names registers
+    // by them): those running on this thread and on a probe's registering
+    // threads, and every function inside one -- protos are not tracked once
+    // they could be freed.
+    std::unordered_set<const Proto*> liveProtos(lua_State* L)
+    {
+        std::unordered_set<const Proto*> live;
+        std::vector<const Proto*> work;
+        const auto running = [&](lua_State* T) {
+            for (CallInfo* ci = T->ci; ci > T->base_ci; --ci)
+                if (ttisfunction(ci->func) && !clvalue(ci->func)->isC)
+                    work.push_back(clvalue(ci->func)->l.p);
+        };
+        for (lua_State* T = L; T; T = threads.count(T) ? threads.at(T).registeredBy : nullptr)
+        {
+            running(T);
+            if (work.size() > 4096)
+                break;
+        }
+        while (!work.empty() && live.size() < 65536)
+        {
+            const Proto* p = work.back();
+            work.pop_back();
+            if (!live.insert(p).second)
+                continue;
+            for (int i = 0; i < p->sizep; ++i)
+                work.push_back(p->p[i]);
+        }
+        return live;
+    }
     void askVip(lua_State* L, ThreadState& ts);
     void exploreVip(lua_State* L, ThreadState& ts, const VipWrite& write, const TValue& value, const std::string& condition, Budget budget);
     void removeVip(lua_State* L);
@@ -8961,6 +9047,14 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
                      : opt.callMode == 2 ? (reachesC || symbolic)
                      : opt.callMode == 1 ? symbolic
                                          : (symbolic && reachesC);
+    // A Lua function handed to C here is probed (below); with a callbacks
+    // callback, the call's walk -- when the call is an event -- is recorded
+    // for it (concretizeMirrored).
+    bool probed = false;
+    if (callbacksCallbackRef != LUA_NOREF && callbackAllowedHere() && callbackBudgetHere().limit > 0 && !realMode && reachesC
+        && kind == Builtin::None && !(callee && callee->isC && neverCalls.count(callee->c.f)))
+        for (const TValue* a : argValues)
+            probed = probed || (ttisfunction(a) && !clvalue(a)->isC && clvalue(a)->l.p->memcat != kDebuggerMemoryCategory);
     if (event || (symbolic && !reachesC))
     {
         std::vector<Operand> ops;
@@ -8978,7 +9072,10 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
         if (event)
         {
             P.callSeq = n.seq;
-            concretize(id);
+            if (probed)
+                concretizeMirrored(id);
+            else
+                concretize(id);
         }
         else
         {
@@ -9215,7 +9312,14 @@ void Engine::handleJcc(lua_State* L, ThreadState& ts, Pending& P, Proto* p, cons
     P.jccSeq = n.seq;
     P.target = shape.target;
     P.fallthrough = shape.fallthrough;
-    concretize(id);
+    // whether the jcc handler explores it (below), and so asks its callback:
+    // then the jump's walk is recorded for the callback too
+    const bool explored = !(!onlyVfuncs.empty() && nodes[id].vfunc && !onlyVfuncs.count(nodes[id].vfunc)) && jccAllowedHere()
+        && jccBudgetHere().limit > 0;
+    if (explored && jccCallbackRef != LUA_NOREF)
+        concretizeMirrored(id);
+    else
+        concretize(id);
     ts.cur.event = id;
     // The jcc handler explores the other side -- with a jcc callback, asking
     // it first. A limit of 0 is off: nothing explored, nothing asked (owner,
@@ -9227,9 +9331,7 @@ void Engine::handleJcc(lua_State* L, ThreadState& ts, Pending& P, Proto* p, cons
     // unknown-obfuscated 91% of the jcc callback's questions were about
     // Luraph's own runtime functions, every one refused. A handler's own
     // symbolic.jcc for this jump still explores it.
-    const void* vfunc = nodes[id].vfunc;
-    const bool excluded = !onlyVfuncs.empty() && vfunc && !onlyVfuncs.count(vfunc);
-    if (!excluded && jccAllowedHere() && jccBudgetHere().limit > 0)
+    if (explored)
     {
         ts.cur.exploreLimit = jccBudgetHere().limit;
         ts.cur.autoJcc = true;
@@ -10000,8 +10102,14 @@ void Engine::after(lua_State* L)
     {
         explore(L, ts, ts.cur.exploreLimit);
     }
+    std::vector<std::uint64_t> registrations;
+    for (const CallbackProbe& probe : probes)
+        if (probe.callNode && nodes[probe.callNode].live)
+            registrations.push_back(nodes[probe.callNode].seq);
     for (const CallbackProbe& probe : probes)
         probeCallback(L, ts, probe);
+    for (const std::uint64_t at : registrations)
+        eventWalks.erase(at);
     // what the probes, and the handlers before them, C-symbolized
     if (!spec.active && (callbackRef != LUA_NOREF || !deferredUnlink.empty() || liveHeld))
         deliver(L, *this);
@@ -10113,6 +10221,8 @@ bool invertJump(Proto* p, int index, int predicted)
 // the branch a check takes on the run -- an invalid key, say -- whose other
 // side is the program: a callback that reads what was just C-symbolized
 // (symbolic.csymlist) can explore that side deeper and longer than the rest.
+int pushVipEvent(lua_State* L, Engine& e, const Engine::Capture& c, const std::unordered_set<const Proto*>& live);
+
 Engine::JccDecision Engine::askJccCallback(lua_State* L, ThreadState& ts, Budget budget)
 {
     JccDecision decision;
@@ -10126,10 +10236,23 @@ Engine::JccDecision Engine::askJccCallback(lua_State* L, ThreadState& ts, Budget
     const int parentLevel = spec.active ? spec.jccLevel : 0;
     const int predicted = predictJump(L, cur.proto, cur.pc);
     const std::uint64_t jccSeq = cur.event && nodes[cur.event].live ? nodes[cur.event].seq : 0;
+    // *** THE JCC CALLBACK IS HANDED THE JUMP'S WALK. *** (owner, 2026-10-14)
+    // callback(context, instructions, register_history): what the jump's
+    // C-symbolic walk reached, as symbolic.vip's callback has a write's, to
+    // decide on precisely (concretizeMirrored recorded it).
+    Capture walked;
+    if (jccSeq)
+        if (const auto found = eventWalks.find(jccSeq); found != eventWalks.end())
+        {
+            walked = std::move(found->second);
+            eventWalks.erase(found);
+        }
+    const std::unordered_set<const Proto*> live = liveProtos(L);
     SymbolicCall call;
     call.callbackRef = jccCallbackRef;
     call.level = vmLevel;
     call.event = "jcc";
+    call.pushArguments = [&](lua_State* state) { return pushVipEvent(state, *this, walked, live); };
     call.duringProbe = spec.active;
     // a jump on a callback probe's thread: its run's thread's session asks
     call.sessionThread = ts.home;
@@ -11606,6 +11729,30 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
     pinnedValues.push_back(&savedUpvalues);
     pinnedValues.push_back(&savedConstants);
 
+    // *** THE CALLBACKS CALLBACK IS HANDED THE REGISTRATION'S WALK. ***
+    // (owner, 2026-10-14) What led up to the call that handed the function
+    // over, as symbolic.vip's callback has a write's: when the call is an
+    // event, its walk as it went to the output (concretizeMirrored); when it
+    // is not, its walk captured -- used, not output -- and let go once the
+    // callback has seen it. Every probe of one call is handed the same walk.
+    Capture walked;
+    bool capturedCall = false;
+    if (callbacksCallbackRef != LUA_NOREF && probe.callNode && nodes[probe.callNode].live)
+    {
+        if (nodes[probe.callNode].concrete)
+        {
+            if (const auto found = eventWalks.find(nodes[probe.callNode].seq); found != eventWalks.end())
+                walked = found->second;
+        }
+        else
+        {
+            vipCapture = &walked;
+            concretize(probe.callNode);
+            vipCapture = nullptr;
+            capturedCall = true;
+        }
+    }
+
     Snapshot snap;
     take(L, ts, snap);
 
@@ -11627,8 +11774,13 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
     incr_top(NL);
 
     int argumentCount = 0;
+    // whether the function runs: without a callback, always; with one, what
+    // it answers first
+    bool run = callbacksCallbackRef == LUA_NOREF;
     if (callbacksCallbackRef != LUA_NOREF)
     {
+        const std::unordered_set<const Proto*> live = liveProtos(L);
+        const char* badFirst = nullptr;
         SymbolicCall call;
         call.callbackRef = callbacksCallbackRef;
         call.level = vmLevel;
@@ -11656,26 +11808,48 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
             lua_setfield(state, -2, "vmlevel");
             lua_setfield(state, context, "callback");
         };
+        // callback(context, instruction_history, register_history, func)
         call.pushArguments = [&](lua_State* state) {
+            const int pushed = pushVipEvent(state, *this, walked, live);
+            lua_checkstack(state, 1);
             luaA_pushvalue(state, &probe.function);
-            return 1;
+            return pushed + 1;
         };
-        // callback(context, func) -> ...: what func is called with
+        // -> true | false, ...: whether func runs, and what it is called with
         call.readResults = [&](lua_State* state, int first, int count) {
             if (count <= 0)
                 return;
-            lua_checkstack(state, count);
-            lua_checkstack(NL, count + 1);
-            for (int i = 0; i < count; ++i)
+            if (lua_isboolean(state, first))
+                run = lua_toboolean(state, first) != 0;
+            else if (!lua_isnil(state, first))
+                badFirst = luaL_typename(state, first);
+            if (!run || count <= 1)
+                return;
+            const int arguments = count - 1;
+            lua_checkstack(state, arguments);
+            lua_checkstack(NL, arguments + 1);
+            for (int i = 1; i < count; ++i)
                 lua_pushvalue(state, first + i);
-            lua_xmove(state, NL, count);
-            argumentCount = count;
+            lua_xmove(state, NL, arguments);
+            argumentCount = arguments;
         };
         ++gCallbackOnPath;
-        debuggerCallSymbolic(L, call);
+        const bool asked = debuggerCallSymbolic(L, call);
         --gCallbackOnPath;
+        // no stop could be made for it: the probe runs as it did without one
+        if (!asked)
+            run = true;
+        if (badFirst)
+            std::fprintf(stderr,
+                "symbolic.callbacks: the callback answers first whether the function runs (true or false), then its "
+                "arguments; it answered a %s first, so the function was not run\n",
+                badFirst);
+        // what the callback was handed is let go, as an event's is
+        flushCapture(walked);
     }
 
+    if (run)
+    {
     enterSpec();
     spec.active = true;
     spec.L = NL;
@@ -11721,6 +11895,7 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
         record.endLine = end.line;
         record.endOpcode = opcodeName(end.opcode);
     }
+    }
 
     // a jump the path inverted last, if its next step never came
     restoreInversion();
@@ -11761,14 +11936,30 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
         fp->p[i] = savedProtos[static_cast<std::size_t>(i)];
         luaC_objbarrier(L, fp, fp->p[i]);
     }
+    if (!run)
+    {
+        // the callbacks callback declined it: nothing ran, nothing is recorded
+        releaseNode();
+        return;
+    }
     leaveSpec();
     emitting(L, ts);
     // A registration whose callback symbolized something is output, symbolic
-    // registers or not: it is where the virtual program re-enters.
-    if (record.emitted > 0 && probe.callNode && nodes[probe.callNode].live && !nodes[probe.callNode].concrete)
+    // registers or not: it is where the virtual program re-enters. One the
+    // callbacks callback was handed is its own entry only: its history went
+    // to the callback.
+    if (record.emitted > 0 && probe.callNode && nodes[probe.callNode].live)
     {
-        record.callSeq = nodes[probe.callNode].seq;
-        concretize(probe.callNode);
+        if (!nodes[probe.callNode].concrete)
+        {
+            record.callSeq = nodes[probe.callNode].seq;
+            concretize(probe.callNode);
+        }
+        else if (capturedCall)
+        {
+            record.callSeq = nodes[probe.callNode].seq;
+            emit(nodes[probe.callNode]);
+        }
     }
     releaseNode();
     record.thread = knownOutputThread(L);
@@ -11982,32 +12173,7 @@ void Engine::askVip(lua_State* L, ThreadState& ts)
         ~Flush() { e.flushCapture(c); }
     } flush{*this, captured};
 
-    // The functions whose locals can be read: those running on this thread
-    // (and a probe's registering threads), and every function inside one.
-    std::unordered_set<const Proto*> live;
-    {
-        std::vector<const Proto*> work;
-        const auto running = [&](lua_State* T) {
-            for (CallInfo* ci = T->ci; ci > T->base_ci; --ci)
-                if (ttisfunction(ci->func) && !clvalue(ci->func)->isC)
-                    work.push_back(clvalue(ci->func)->l.p);
-        };
-        for (lua_State* T = L; T; T = threads.count(T) ? threads.at(T).registeredBy : nullptr)
-        {
-            running(T);
-            if (work.size() > 4096)
-                break;
-        }
-        while (!work.empty() && live.size() < 65536)
-        {
-            const Proto* p = work.back();
-            work.pop_back();
-            if (!live.insert(p).second)
-                continue;
-            for (int i = 0; i < p->sizep; ++i)
-                work.push_back(p->p[i]);
-        }
-    }
+    const std::unordered_set<const Proto*> live = liveProtos(L);
     const char* where = vip.what == 0 ? "register" : vip.what == 1 ? "upvalue" : vip.what == 2 ? "slot" : "buffer";
     const int parentLevel = spec.active ? spec.vipLevel : 0;
 
