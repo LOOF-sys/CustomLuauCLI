@@ -10,6 +10,7 @@
 #include "HttpClient.hpp"
 #include "RobloxModelLoader.hpp"
 #include "RobloxScheduler.hpp"
+#include "SymbolicEngine.hpp"
 
 #include "lua.h"
 #include "lualib.h"
@@ -2204,6 +2205,85 @@ struct Environment::Impl
     std::unordered_set<std::string> customClasses;
     // the environment xdebug's routines act on (one per run)
     static inline Impl* active = nullptr;
+
+    // *** WHAT THE SYMBOLIC ENGINE ASKS ABOUT INSTANCES. *** (owner,
+    // 2026-10-16: instance tracing, SC-symbolic events) Answered for the
+    // active environment; instances go to the engine as opaque pointers.
+    static inline symbolic::InstanceOracle oracle{};
+    static std::shared_ptr<void> oracleInstanceOf(void* block)
+    {
+        const auto* box = static_cast<const InstanceBox*>(block);
+        return box && box->value ? std::static_pointer_cast<void>(box->value) : std::shared_ptr<void>();
+    }
+    static std::shared_ptr<void> oracleSignalOf(void* block, std::string* name)
+    {
+        const auto* box = static_cast<const SignalBox*>(block);
+        if (!box)
+            return {};
+        if (name)
+            *name = box->name;
+        return std::static_pointer_cast<void>(box->instance.lock());
+    }
+    static std::uint64_t oracleIdOf(const void* instance)
+    {
+        return static_cast<const Instance*>(instance)->id();
+    }
+    static std::uint64_t oracleNextId()
+    {
+        return active ? active->model.nextInstanceId() : 0;
+    }
+    static bool oracleUnderGame(const void* instance)
+    {
+        if (!active || !instance)
+            return false;
+        const std::shared_ptr<Instance> root = active->model.root();
+        if (instance == root.get())
+            return true;
+        // each ancestor held while it is looked at: a detached chain is
+        // owned only from below
+        for (std::shared_ptr<Instance> at = static_cast<const Instance*>(instance)->parent(); at; at = at->parent())
+            if (at == root)
+                return true;
+        return false;
+    }
+    static bool oracleWithin(const void* instance, const void* ancestor)
+    {
+        if (!instance || !ancestor)
+            return false;
+        if (instance == ancestor)
+            return true;
+        for (std::shared_ptr<Instance> at = static_cast<const Instance*>(instance)->parent(); at; at = at->parent())
+            if (at.get() == ancestor)
+                return true;
+        return false;
+    }
+    static bool oracleConnected(lua_State* state, const void* instance, const std::string& member, bool signal, const void* function)
+    {
+        if (!active || !instance || !function)
+            return false;
+        const std::uint64_t id = static_cast<const Instance*>(instance)->id();
+        const auto same = [&](int ref) {
+            if (ref == LUA_NOREF)
+                return false;
+            lua_checkstack(state, 1);
+            lua_getref(state, ref);
+            const bool equal = lua_topointer(state, -1) == function;
+            lua_pop(state, 1);
+            return equal;
+        };
+        if (signal)
+        {
+            const auto found = active->connections.find(signalKey(id, member));
+            if (found == active->connections.end())
+                return false;
+            for (const std::shared_ptr<ConnectionRecord>& connection : found->second)
+                if (connection && connection->connected && same(connection->callbackRef))
+                    return true;
+            return false;
+        }
+        const auto found = active->callbackRefs.find(std::to_string(id) + ":" + member);
+        return found != active->callbackRefs.end() && same(found->second);
+    }
 
     // The definition an instance has for an added member: the most derived of
     // the classes it was added to that the instance IsA.
@@ -18234,6 +18314,56 @@ int Environment::Impl::lFireProximityPrompt(lua_State* state)
     return 0;
 }
 
+// *** xdebug.fire_signal: THE ENGINE FIRES A SIGNAL. *** (owner, 2026-10-14)
+// Every connection runs on a thread of its own, started at once (fireSignal,
+// as for any engine event), and threads parked in signal:Wait() wake: the
+// handler's stack holds nothing of what fired it. The signal is any
+// RBXScriptSignal -- instance.Event, button.Activated, a property's
+// GetPropertyChangedSignal -- fired with exactly the arguments given.
+std::string Environment::signalToFire(lua_State* state, int index)
+{
+    SignalBox* signal = testBox<SignalBox>(state, index, kSignalMeta);
+    if (!signal || !signal->owner)
+        return std::string("expected an RBXScriptSignal, got ") + luaL_typename(state, index);
+    if (signal->instance.expired())
+        return "the signal's instance is gone";
+    return std::string();
+}
+
+int Environment::fireSignalNow(lua_State* state)
+{
+    const std::string error = signalToFire(state, 1);
+    if (!error.empty())
+        luaL_error(state, "xdebug.fire_signal: %s", error.c_str());
+    SignalBox* signal = testBox<SignalBox>(state, 1, kSignalMeta);
+    Impl* owner = static_cast<Impl*>(signal->owner);
+    Impl::ActiveStateScope scope(owner, state);
+    const int top = lua_gettop(state);
+    owner->fireSignal(signal->instance.lock(), signal->name, [&](lua_State* callbackState) {
+        lua_checkstack(callbackState, top + 1);
+        for (int index = 2; index <= top; ++index)
+        {
+            lua_pushvalue(state, index);
+            if (callbackState != state)
+                lua_xmove(state, callbackState, 1);
+        }
+        return top - 1;
+    });
+    return 0;
+}
+
+bool Environment::fireSignalLater(lua_State* state, int index, std::function<void(lua_State*)> fire)
+{
+    SignalBox* signal = testBox<SignalBox>(state, index, kSignalMeta);
+    Impl* owner = signal ? static_cast<Impl*>(signal->owner) : nullptr;
+    if (!owner || !owner->scheduler || !owner->globalState)
+        return false;
+    owner->scheduler->scheduleHostCallback(owner->scheduler->clock(), [owner, fire = std::move(fire)] {
+        fire(owner->globalState);
+    });
+    return true;
+}
+
 int Environment::setReadonlyProperty(lua_State* state)
 {
     InstanceBox* box = testBox<InstanceBox>(state, 1, kInstanceMeta);
@@ -19354,7 +19484,10 @@ Environment::Environment(lua_State* globalState, EnvironmentConfig config, Compi
 Environment::~Environment()
 {
     if (Impl::active == impl_.get())
+    {
         Impl::active = nullptr;
+        symbolic::setInstanceOracle(nullptr);
+    }
 }
 
 bool Environment::initialize(std::vector<std::string>& warnings, std::string& error)
@@ -19483,8 +19616,33 @@ bool Environment::initialize(std::vector<std::string>& warnings, std::string& er
     impl_->registerGlobals();
     impl_->model.setEventSink([owner = impl_.get()](const ModelEvent& event) {
         if (!owner->muteModelEvents)
+        {
+            // the symbolic engine's instance tracing: what changed, before the
+            // handlers it fires run
+            symbolic::noteModelEvent(static_cast<int>(event.type), event.instance, event.related);
             owner->fireModelEvent(event);
+        }
     });
+    {
+        // instance tracing: the engine asks this environment about instances
+        symbolic::InstanceOracle& oracle = Impl::oracle;
+        lua_State* L = impl_->globalState;
+        luaL_getmetatable(L, kInstanceMeta);
+        oracle.instanceMetatable = lua_topointer(L, -1);
+        lua_pop(L, 1);
+        luaL_getmetatable(L, kSignalMeta);
+        oracle.signalMetatable = lua_topointer(L, -1);
+        lua_pop(L, 1);
+        oracle.instanceOf = &Impl::oracleInstanceOf;
+        oracle.signalOf = &Impl::oracleSignalOf;
+        oracle.idOf = &Impl::oracleIdOf;
+        oracle.nextId = &Impl::oracleNextId;
+        oracle.underGame = &Impl::oracleUnderGame;
+        oracle.within = &Impl::oracleWithin;
+        oracle.connected = &Impl::oracleConnected;
+        oracle.instanceNew = &Impl::lInstanceNew;
+        symbolic::setInstanceOracle(&oracle);
+    }
 
     impl_->initialized = true;
     return true;

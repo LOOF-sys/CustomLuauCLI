@@ -143,6 +143,19 @@ public:
     static int addMethod(lua_State* state);
     static int addProperty(lua_State* state);
     static int addClass(lua_State* state);
+    // xdebug.fire_signal(signal, ...) (owner, 2026-10-14). signalToFire: ""
+    // when the value at `index` is an RBXScriptSignal whose instance is still
+    // there, what is wrong with it otherwise. fireSignalNow(signal, ...): fires
+    // it as the engine fires one -- every connection on a thread of its own,
+    // with the arguments; a lua_CFunction, called on a guest thread.
+    // fireSignalLater runs `fire` with the environment's state at the
+    // scheduler's next step, between thread resumes (a client starts a
+    // handler at the program's own Fire or at a scheduler step, never between
+    // two instructions of another thread); false when there is no scheduler
+    // to wait for (fire it now).
+    [[nodiscard]] static std::string signalToFire(lua_State* state, int index);
+    static int fireSignalNow(lua_State* state);
+    [[nodiscard]] static bool fireSignalLater(lua_State* state, int index, std::function<void(lua_State*)> fire);
 
 private:
     struct Impl;

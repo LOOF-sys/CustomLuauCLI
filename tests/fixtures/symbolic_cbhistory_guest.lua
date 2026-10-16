@@ -1,5 +1,5 @@
 -- Guest for tests/symbolic_cbhistory_runtime.cmake: two functions handed to
--- C (a BindableEvent's Connect), and two symbolic jumps on a register file R
+-- an instance in game (a BindableEvent's Connect), and two symbolic jumps on a register file R
 -- the setup declares as virtual context. (Called through a table: a local
 -- function this small is inlined at -O2, and the rule naming it would match
 -- nothing.)
@@ -14,7 +14,9 @@ function Vm.run(key)
 	end
 	return R[2]
 end
-local event = Instance.new("BindableEvent")
+-- in game: its Connect is a C-symbolic registration (instance tracing), so
+-- the callbacks callback is asked for each function at once
+local event = Instance.new("BindableEvent", workspace)
 local function handler(tag)
 	return function(x)
 		R_SEEN = tag .. tostring(x)

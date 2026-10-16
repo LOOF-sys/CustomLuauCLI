@@ -8,6 +8,7 @@
 #include "LuauAssemblyFormatter.hpp"
 #include "ProcessMemory.hpp"
 #include "RobloxDebugger.hpp"
+#include "ExecutorEnvironment.hpp"
 
 #include "lua.h"
 #include "lualib.h"
@@ -650,6 +651,43 @@ struct WriteRec
     std::uint16_t part = 0;
 };
 
+// *** INSTANCE TRACING: WHERE AN INSTANCE STANDS. *** (owner, 2026-10-16)
+// Game: in `game` now, or it was when the program last changed it. Monitored:
+// the program made it out of `game` (an SC-symbolic creation) and it has not
+// reached `game`. Converted: made out of `game` by a C-symbolic event, or its
+// SC creation was C-symbolized since -- still watched for `game`, but it came
+// from a C-symbolic event. None: none of these (an instance the program never
+// made and never changed while it was in `game`).
+enum class InstState : std::uint8_t
+{
+    None,
+    Game,
+    Monitored,
+    Converted,
+};
+
+// What an instruction does to an instance, decided once the step's handlers
+// see it (Engine::instanceBefore) or once it has run (Engine::instanceAfter).
+struct InstanceOp
+{
+    bool active = false;
+    int what = 0; // 1 a C call, 2 a store into an Instance
+    bool creation = false; // Instance.new
+    bool registration = false; // hands a Lua function to the instance (Connect, BindAction, ...)
+    bool effect = false; // fires, waits or sends (FireServer, WaitForChild, ...)
+    bool decided = false; // its event was made before it ran
+    std::weak_ptr<void> receiver;
+    bool signal = false; // the receiver was a signal of the instance
+    std::string member; // the method, or the property stored into
+    std::string signalName;
+    InstState before = InstState::None;
+    std::uint64_t idMark = 0; // the next instance id when it began
+    std::uint64_t logMark = 0; // where the model log stood when it began
+    std::size_t probeFrom = static_cast<std::size_t>(-1); // the callback probes made for it
+    std::vector<std::pair<int, TValue>> deferred; // functions handed to a Monitored instance (argument, value)
+    SymId node = 0; // a store's own node
+};
+
 // What an instruction left to finish once the VM has executed it: the values
 // it wrote are only known afterwards, so its register writes are committed at
 // the next step taken at the same call depth.
@@ -702,7 +740,12 @@ struct Pending
         sortArg = -1;
         sortReads.clear();
         sortValues.clear();
+        if (inst.active || inst.node)
+            inst = InstanceOp{};
     }
+
+    // instance tracing: what it does to an instance
+    InstanceOp inst;
 
     bool valid = false;
     std::uint64_t serial = 0;
@@ -863,6 +906,11 @@ struct CallbackProbe
     // call is output
     SymId callNode = 0;
     int argument = 0;
+    // a deferred callback's function, held by the debugger until it is probed,
+    // and the thread that registered it (whose output table the probe writes
+    // into)
+    int functionRef = LUA_NOREF;
+    lua_State* home = nullptr;
 };
 
 struct Current
@@ -2599,6 +2647,10 @@ struct Options
     int callbackVipNest = 0;
     bool skipImpure = true;
     bool userdataReads = true;
+    // options({ instances = false }): no instance tracing -- an operation on
+    // an instance is an event by its T-symbols alone, and every function
+    // handed to C is probed, as before 2026-10-16.
+    bool instances = true;
     // options({ tsym_transfers = n, tsym_csymlimit = n }): the limits a fresh
     // T-symbol (a vread) starts with -- see TsymState. 0: no limit.
     std::uint32_t tsymTransfers = 0;
@@ -2654,6 +2706,35 @@ struct Options
 };
 
 constexpr const char* kApiRegistryKey = "CustomLuau.Debugger.Symbolic";
+
+// *** INSTANCE TRACING: WHAT THE ENVIRONMENT ANSWERS AND WHAT IT SAW. ***
+// (owner, 2026-10-16) The oracle answers questions about instances; the model
+// log is every DataModel change since the oldest instruction that may still
+// ask (bounded: past 65536 notes the older half goes, and a call that began
+// before then sees only what is left); gAncestryNotes counts the parent
+// changes, so a level knows to look at the instances it watches.
+const InstanceOracle* gOracle = nullptr;
+struct ModelNote
+{
+    int type = 0;
+    std::weak_ptr<void> instance;
+    std::weak_ptr<void> related;
+};
+std::deque<ModelNote> gModelLog;
+std::uint64_t gModelLogBase = 0;
+std::uint64_t gAncestryNotes = 0;
+constexpr int kModelAncestryChanged = 6; // ModelEventType::AncestryChanged
+
+// Methods that fire, wait or send rather than change an instance: C-symbolic
+// on an instance in `game`, nothing on one out of it (an effect changes no
+// instance state, so there is nothing for an SC event to hold back).
+bool isEffectMember(const std::string& member)
+{
+    static const std::unordered_set<std::string> kEffects = {"FireServer", "FireClient", "FireAllClients", "InvokeServer",
+        "InvokeClient", "Fire", "Invoke", "WaitForChild", "Wait", "wait", "Kick", "Teleport", "SetCore",
+        "SetCoreGuiEnabled", "firesignal", "fireclickdetector", "fireproximityprompt", "firetouchinterest"};
+    return kEffects.count(member) != 0;
+}
 
 // A marked range of one register's, slot's or buffer range's history indices
 // (symbolic.history_void, symbolic.history_forget): writes `from`..`to` of it
@@ -2846,6 +2927,62 @@ struct Engine
     // event's seq, until its callback has it (concretizeMirrored).
     Capture* eventMirror = nullptr;
     std::unordered_map<std::uint64_t, Capture> eventWalks;
+
+    // *** SC-SYMBOLIC (SHADOW-CONCRETE) EVENTS. *** (owner, 2026-10-16) An
+    // event that would be C-symbolic once something else holds: its walk runs
+    // exactly as a C-symbolic event's -- traced, its history used up -- and
+    // its entries go to the output, each marked with the SC event's id. Until
+    // the event is C-symbolized they are a shadow: symbolic.decompile leaves
+    // them out. It is C-symbolized when a C-symbolic walk reaches an entry it
+    // made or used (a later event depends on what it did), or when the
+    // instance it is about reaches `game`; one C-symbolized C-symbolizes the
+    // SC events its own walk stopped at (its history line is whole).
+    struct ScEvent
+    {
+        std::uint64_t root = 0;    // the event's own entry
+        bool converted = false;
+        std::uint64_t instance = 0; // the instance it is about
+        std::vector<std::uint32_t> needs;
+    };
+    std::vector<ScEvent> scEvents; // SC id n is scEvents[n - 1]
+    std::uint32_t scWalk = 0;      // the SC event the running walk is (0: C-symbolic)
+    // entry seq -> the SC events that made it or whose walks stopped at it
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> scNodes;
+    std::unordered_map<std::uint64_t, std::uint64_t> scStoredAt; // a stored entry an SC walk emitted: where -> its seq
+    std::unordered_map<std::size_t, std::uint32_t> scByIndex;    // output index -> its SC event
+    std::unordered_map<std::uint64_t, std::uint32_t> scBySeq;    // entry seq -> its SC event
+    std::uint64_t scConvertedCount = 0;
+    std::uint64_t instanceEvents = 0;
+
+    // A function handed to an instance while it was Monitored: probed once
+    // the instance becomes C-symbolic, if it is still connected, and its
+    // registration C-symbolized then ("resurfaced").
+    struct DeferredCallback
+    {
+        int functionRef = LUA_NOREF;
+        int argument = 0;
+        SymId node = 0; // the registration, held (referenced) until then
+        std::uint32_t sc = 0;
+        std::string member;
+        bool signal = false;
+        // the registration's walk, for the callbacks callback when it is
+        // probed (as an event's: eventWalks)
+        std::shared_ptr<Capture> walk;
+        lua_State* thread = nullptr; // the thread that registered it
+    };
+    struct TracedInstance
+    {
+        std::weak_ptr<void> instance;
+        bool gameKnown = false;
+        std::uint32_t creation = 0; // its SC creation
+        bool createdConcrete = false; // made out of `game` by a C-symbolic event
+        std::vector<std::uint32_t> events; // the SC events about it
+        std::vector<DeferredCallback> callbacks;
+    };
+    std::unordered_map<std::uint64_t, TracedInstance> traced; // by instance id
+    std::uint64_t ancestrySeen = 0;
+    std::vector<std::uint64_t> pendingRelease; // instances whose deferred callbacks are due
+    std::vector<CallbackProbe> scReady;        // deferred callbacks to probe at this step
     // Entries a poison kept from the output, by seq, while they are in memory:
     // symbolic.history finds them from the entries that read them.
     std::unordered_map<std::uint64_t, SymId> voidedBySeq;
@@ -3218,6 +3355,9 @@ struct Engine
     // C functions that read, store or call at once a function they are handed
     // and never keep it to call later: no callback probe (O5).
     std::unordered_set<lua_CFunction> neverCalls;
+    // hookfunction / replaceclosure (1) and hookmetamethod (2): a redirect
+    // hook of a function the environment exports is a C-symbolic event
+    std::unordered_map<lua_CFunction, int> hookFunctions;
     Closure* stub = nullptr;
     int stubRef = 0;
     LuaTable* sink = nullptr;
@@ -3448,6 +3588,7 @@ struct Engine
                 for (const WriteRec& w : p.histWrites)
                     f(w.sym);
                 f(p.histCall);
+                f(p.inst.node);
                 for (const auto& h : p.argHists)
                     f(h.first);
                 for (const auto& h : p.mmHists)
@@ -3462,12 +3603,20 @@ struct Engine
             for (const auto& h : ts.ret.hists)
                 f(h.first);
             f(ts.cur.event);
+            for (const CallbackProbe& probe : ts.cur.callbackProbes)
+                f(probe.callNode);
         };
         for (auto& [thread, ts] : threads)
         {
             (void)thread;
             eachOf(ts);
         }
+        // registrations held for a deferred callback, and the probes due
+        for (const auto& [id, t] : traced)
+            for (const DeferredCallback& d : t.callbacks)
+                f(d.node);
+        for (const CallbackProbe& probe : scReady)
+            f(probe.callNode);
         for (const Snapshot* snap : openSnapshots)
             eachOf(snap->thread);
         for (const Operand& o : histOps)
@@ -3955,6 +4104,301 @@ struct Engine
         eventWalks[at] = std::move(c);
     }
 
+    // ------------------------------------------------- instance tracing
+
+    bool scHidden(std::size_t index) const
+    {
+        if (scByIndex.empty())
+            return false;
+        const auto it = scByIndex.find(index);
+        return it != scByIndex.end() && !scEvents[it->second - 1].converted;
+    }
+
+    // An entry the running SC walk emitted (kept: it is the output's last).
+    void scMade(std::uint64_t entrySeq, bool kept)
+    {
+        scNodes[entrySeq].push_back(scWalk);
+        scBySeq[entrySeq] = scWalk;
+        if (kept && !vipCapture)
+            scByIndex[output.size() - 1] = scWalk;
+    }
+
+    // A walk stopped at an entry already C-symbolized or emitted: a
+    // C-symbolic walk C-symbolizes the SC events that made or used it; an SC
+    // walk needs them, and uses it.
+    void scMeet(std::uint64_t entrySeq)
+    {
+        if (scNodes.empty())
+            return;
+        const auto it = scNodes.find(entrySeq);
+        if (it == scNodes.end())
+            return;
+        if (!scWalk)
+        {
+            const std::vector<std::uint32_t> list = it->second;
+            for (const std::uint32_t sc : list)
+                convertSc(sc);
+            return;
+        }
+        bool mine = false;
+        for (const std::uint32_t sc : it->second)
+        {
+            if (sc == scWalk)
+                mine = true;
+            else if (!scEvents[sc - 1].converted)
+                scEvents[scWalk - 1].needs.push_back(sc);
+        }
+        if (!mine)
+            it->second.push_back(scWalk);
+    }
+
+    void convertSc(std::uint32_t first)
+    {
+        if (!first || first > scEvents.size())
+            return;
+        std::vector<std::uint32_t> work{first};
+        while (!work.empty())
+        {
+            const std::uint32_t s = work.back();
+            work.pop_back();
+            ScEvent& ev = scEvents[s - 1];
+            if (ev.converted)
+                continue;
+            ev.converted = true;
+            ++scConvertedCount;
+            work.insert(work.end(), ev.needs.begin(), ev.needs.end());
+            // its instance came from a C-symbolic event now: what was handed
+            // to it waits no longer
+            if (ev.instance)
+                if (const auto t = traced.find(ev.instance); t != traced.end() && t->second.creation == s)
+                    pendingRelease.push_back(ev.instance);
+        }
+    }
+
+    // The instance an Instance userdata is, or a signal's.
+    std::shared_ptr<void> instanceIn(const TValue* v, bool* signal = nullptr, std::string* signalName = nullptr) const
+    {
+        if (!gOracle || !v || !ttisuserdata(v))
+            return {};
+        Udata* u = uvalue(v);
+        const void* mt = u->metatable;
+        if (!mt)
+            return {};
+        if (mt == gOracle->instanceMetatable)
+        {
+            if (signal)
+                *signal = false;
+            return gOracle->instanceOf(u->data);
+        }
+        if (mt == gOracle->signalMetatable)
+        {
+            if (signal)
+                *signal = true;
+            std::string name;
+            std::shared_ptr<void> owner = gOracle->signalOf(u->data, &name);
+            if (signalName)
+                *signalName = std::move(name);
+            return owner;
+        }
+        return {};
+    }
+
+    InstState peekState(const std::shared_ptr<void>& inst) const
+    {
+        if (!inst)
+            return InstState::None;
+        if (gOracle->underGame(inst.get()))
+            return InstState::Game;
+        const auto it = traced.find(gOracle->idOf(inst.get()));
+        if (it == traced.end())
+            return InstState::None;
+        const TracedInstance& t = it->second;
+        if (t.gameKnown)
+            return InstState::Game;
+        if (t.createdConcrete || (t.creation && scEvents[t.creation - 1].converted))
+            return InstState::Converted;
+        return t.creation ? InstState::Monitored : InstState::None;
+    }
+
+    // As peekState; one the program made that is in `game` now has reached it.
+    InstState stateOf(const std::shared_ptr<void>& inst)
+    {
+        const InstState state = peekState(inst);
+        if (state == InstState::Game)
+            if (const auto it = traced.find(gOracle->idOf(inst.get())); it != traced.end() && !it->second.gameKnown)
+                reachedGame(it->first, it->second);
+        return state;
+    }
+
+    // *** AN INSTANCE THAT REACHES `game` IS C-SYMBOLIC FROM THEN ON. *** Every
+    // SC event about it is C-symbolized, and every function handed to it while
+    // it waited is probed (releaseCallbacks).
+    void reachedGame(std::uint64_t id, TracedInstance& t)
+    {
+        t.gameKnown = true;
+        const std::vector<std::uint32_t> events = t.events;
+        for (const std::uint32_t sc : events)
+            convertSc(sc);
+        pendingRelease.push_back(id);
+    }
+
+    // Every watched instance that reached `game` since the last look (a
+    // parent changed); those that are gone are let go.
+    void scanTraced(lua_State* L)
+    {
+        for (auto it = traced.begin(); it != traced.end();)
+        {
+            TracedInstance& t = it->second;
+            const std::shared_ptr<void> inst = t.instance.lock();
+            if (!inst)
+            {
+                dropCallbacks(L, t);
+                it = traced.erase(it);
+                continue;
+            }
+            if (!t.gameKnown && gOracle->underGame(inst.get()))
+                reachedGame(it->first, t);
+            ++it;
+        }
+    }
+
+    void dropCallbacks(lua_State* L, TracedInstance& t)
+    {
+        for (DeferredCallback& d : t.callbacks)
+        {
+            unref(d.node);
+            if (d.functionRef != LUA_NOREF)
+                debuggerUnref(L, d.functionRef);
+        }
+        t.callbacks.clear();
+    }
+
+    // *** A CALLBACK HANDED OVER WHILE ITS INSTANCE WAS SC-SYMBOLIC. *** Once
+    // the instance is C-symbolic, each one still connected is probed as if it
+    // had just been handed over, and its registration is C-symbolized: the
+    // registration resurfaces where it was made, with what the probe found.
+    void releaseCallbacks(lua_State* L, TracedInstance& t)
+    {
+        std::vector<DeferredCallback> list = std::move(t.callbacks);
+        t.callbacks.clear();
+        const std::shared_ptr<void> inst = t.instance.lock();
+        for (DeferredCallback& d : list)
+        {
+            bool active = false;
+            TValue function{};
+            if (inst && d.functionRef != LUA_NOREF)
+            {
+                lua_checkstack(L, 1);
+                debuggerGetRef(L, d.functionRef);
+                function = *luaA_toobject(L, -1);
+                active = ttisfunction(&function) && gOracle->connected(L, inst.get(), d.member, d.signal, lua_topointer(L, -1));
+                lua_pop(L, 1);
+            }
+            if (!active)
+            {
+                unref(d.node);
+                if (d.functionRef != LUA_NOREF)
+                    debuggerUnref(L, d.functionRef);
+                continue;
+            }
+            convertSc(d.sc);
+            if (d.walk && d.node && nodes[d.node].live)
+                eventWalks[nodes[d.node].seq] = *d.walk;
+            CallbackProbe probe;
+            probe.function = function;
+            probe.callNode = d.node; // its reference goes with it
+            probe.argument = d.argument;
+            probe.functionRef = d.functionRef;
+            if (d.thread && threads.count(d.thread))
+                probe.home = d.thread;
+            scReady.push_back(probe);
+        }
+    }
+
+    // A call's history entry as the event it is: a call of the method by name
+    // (a namecall's callee is ":Method" already) with its receiver and
+    // arguments, each with its history.
+    SymId eventCallNode(lua_State* L, ThreadState& ts, Pending& P, const std::string& member)
+    {
+        const SymId id = P.histCall;
+        if (!id || id >= nodes.size() || !nodes[id].live || nodes[id].concrete)
+            return 0;
+        Node& n = nodes[id];
+        if (n.kind == Kind::History)
+        {
+            n.kind = Kind::Call;
+            n.argCount = static_cast<int>(n.operands.size()) - 1;
+            n.label = member;
+            if (historyNodes)
+                --historyNodes;
+            // what it was called with, as values: a history entry leaves its
+            // register operands unrendered (most are never output), and an
+            // event shows them (the values are still where the call put them)
+            for (Operand& operand : n.operands)
+                if (operand.lazy && operand.text.empty() && !operand.sym)
+                {
+                    operand.text = renderConcrete(L, ts, &operand.value);
+                    operand.lazy = false;
+                }
+            if (P.inst.creation && !n.operands.empty() && !n.operands[0].sym)
+                n.operands[0].text = "Instance.new";
+        }
+        return id;
+    }
+
+    // An instance event: C-symbolic, or SC-symbolic about `instance`.
+    std::uint32_t emitInstanceEvent(SymId node, bool sc, std::uint64_t instance, bool mirrored)
+    {
+        ++instanceEvents;
+        if (!sc)
+        {
+            if (mirrored)
+                concretizeMirrored(node);
+            else
+                concretize(node);
+            return 0;
+        }
+        scEvents.push_back(ScEvent{nodes[node].seq, false, instance, {}});
+        const std::uint32_t id = static_cast<std::uint32_t>(scEvents.size());
+        const std::uint32_t outer = scWalk;
+        scWalk = id;
+        if (mirrored)
+            concretizeMirrored(node);
+        else
+            concretize(node);
+        scWalk = outer;
+        return id;
+    }
+
+    // Whether the DataModel changed under `inst` -- it, or something in it --
+    // since `mark`.
+    static bool changedWithin(const void* inst, std::uint64_t mark)
+    {
+        const std::uint64_t end = gModelLogBase + gModelLog.size();
+        for (std::uint64_t at = std::max(mark, gModelLogBase); at < end; ++at)
+        {
+            const ModelNote& note = gModelLog[static_cast<std::size_t>(at - gModelLogBase)];
+            if (const std::shared_ptr<void> changed = note.instance.lock(); changed && gOracle->within(changed.get(), inst))
+                return true;
+            if (const std::shared_ptr<void> related = note.related.lock(); related && related.get() == inst)
+                return true;
+        }
+        return false;
+    }
+
+    bool tracingInstances() const { return gOracle && opt.instances && !realMode; }
+
+    int instanceCall(Pending& P, const Closure* callee, bool namecall, const TValue* methodKey,
+        const std::vector<const TValue*>& argValues);
+    bool hookCall(lua_State* L, Pending& P, const Closure* callee, const std::vector<const TValue*>& argValues);
+    bool attachProbes(ThreadState& ts, InstanceOp& op, SymId node);
+    void deferCallbacks(lua_State* L, InstanceOp& op, std::uint64_t id, SymId node, std::uint32_t sc);
+    void instanceStore(lua_State* L, ThreadState& ts, Pending& P, const TValue* t, const TValue* key, const TValue* v,
+        const Operand& tableOp, const Operand& keyOp, const Operand& valueOp);
+    void instanceBefore(lua_State* L, ThreadState& ts, Pending& P);
+    void instanceAfter(lua_State* L, ThreadState& ts, Pending& P);
+    void instanceStep(lua_State* L, ThreadState& ts, bool afterProcess);
+
     void pushOutput(Entry&& e)
     {
         e.thread = outputThreadOf(emitL);
@@ -4226,11 +4670,25 @@ struct Engine
             {
                 const std::uint64_t at = step.stored;
                 if (!store.emitted.insert(at).second)
+                {
+                    if (const auto sc = scStoredAt.find(at); sc != scStoredAt.end())
+                        scMeet(sc->second);
                     continue;
+                }
                 Spilled record;
-                if (!loadSpilled(at, record) || record.concrete || output.contains(record.seq))
+                const bool loaded = loadSpilled(at, record);
+                if (!loaded || record.concrete || output.contains(record.seq))
+                {
+                    if (loaded)
+                        scMeet(record.seq);
                     continue;
+                }
                 const bool kept = emitSpilled(record);
+                if (scWalk)
+                {
+                    scMade(record.seq, kept);
+                    scStoredAt[at] = record.seq;
+                }
                 if (recording)
                     recordStep(walk, record, kept, 0);
                 for (const SpilledOperand& operand : record.operands)
@@ -4252,10 +4710,17 @@ struct Engine
             if (!id)
                 continue;
             Node& n = nodes[id];
-            if (!n.live || n.concrete)
+            if (!n.live)
                 continue;
+            if (n.concrete)
+            {
+                scMeet(n.seq);
+                continue;
+            }
             n.concrete = true;
             const bool kept = emit(n);
+            if (scWalk)
+                scMade(n.seq, kept);
             if (recording)
                 recordStep(walk, n, kept, 0);
             if (deferUnlink)
@@ -4369,10 +4834,19 @@ struct Engine
                         continue;
                     }
                     if (!store.emitted.insert(at).second)
+                    {
+                        if (const auto sc = scStoredAt.find(at); sc != scStoredAt.end())
+                            scMeet(sc->second);
                         continue;
+                    }
                     Spilled record;
-                    if (!loadSpilled(at, record) || record.concrete || output.contains(record.seq))
+                    const bool loaded = loadSpilled(at, record);
+                    if (!loaded || record.concrete || output.contains(record.seq))
+                    {
+                        if (loaded)
+                            scMeet(record.seq);
                         continue;
+                    }
                     const std::uint8_t mode = poisonOf(record);
                     if (mode == kForget)
                     {
@@ -4415,6 +4889,8 @@ struct Engine
                 {
                     if (const auto met = metNode.find(id); met != metNode.end())
                         meet(static_cast<int>(r), met->second);
+                    else
+                        scMeet(n.seq);
                     continue;
                 }
                 n.concrete = true;
@@ -4472,6 +4948,8 @@ struct Engine
                 continue;
             }
             const bool kept = visit.id ? emit(nodes[visit.id]) : emitSpilled(records[visit.record - 1]);
+            if (scWalk)
+                scMade(visit.id ? nodes[visit.id].seq : records[visit.record - 1].seq, kept);
             if (recording)
             {
                 if (visit.id)
@@ -7674,6 +8152,11 @@ void Engine::buildBuiltins(lua_State* L)
     for (const auto& [lib, name] : kNeverCall)
         if (lua_CFunction f = lookup(lib, name))
             neverCalls.insert(f);
+    for (const char* name : {"hookfunction", "replaceclosure"})
+        if (lua_CFunction f = lookup(nullptr, name))
+            hookFunctions.emplace(f, 1);
+    if (lua_CFunction f = lookup(nullptr, "hookmetamethod"))
+        hookFunctions.emplace(f, 2);
 
     // Whole libraries that are pure: every function in them.
     const auto addLibrary = [&](const char* lib, Builtin kind, std::initializer_list<const char*> except) {
@@ -8135,6 +8618,9 @@ void Engine::commit(lua_State* L, ThreadState& ts, int depth, int pcNow)
         scope.depth = depth;
         scope.frame = ts.frames[depth].serial;
     }
+    // instance tracing: what the call made, or what it or the store changed
+    if (P.inst.active && !spec.active)
+        instanceAfter(L, ts, P);
     P.valid = false;
 }
 
@@ -8353,6 +8839,12 @@ void Engine::handleStore(lua_State* L, ThreadState& ts, Pending& P, int srcReg, 
             concretize(id);
             ts.cur.event = id;
         }
+        else if (tracingInstances() && !spec.active)
+        {
+            // a property of an instance: an event by what it does to the
+            // instance (instanceAfter)
+            instanceStore(L, ts, P, t, key, v, tableOp, keyOp, valueOp);
+        }
         return;
     }
     // *** A STORE INTO A TABLE IS AN EVENT ONLY WHEN THE TABLE IS DECLARED. ***
@@ -8384,6 +8876,362 @@ void Engine::handleStore(lua_State* L, ThreadState& ts, Pending& P, int srcReg, 
     }
     if (key)
         heapTableWrite(hvalue(t), key, shadow, v, shadowPart);
+}
+
+// ================================================================ instance tracing
+//
+// *** AN OPERATION ON AN INSTANCE IS AN EVENT BY WHAT IT DOES TO THE
+// DATAMODEL. *** (owner, 2026-10-16) Instance identity and parentage are the
+// last concrete information the engine did not symbolize. On an instance in
+// `game` (InstState::Game), an operation that changes it -- a property store,
+// a method that changes it or something in it, a registration that hands it a
+// function -- or one that fires, waits or sends (isEffectMember) is a
+// C-symbolic event, T-symbols or not; a query (FindFirstChild, Raycast) is
+// not. Instance.new (or a method that makes an instance) is C-symbolic when
+// what it makes is in `game`, and SC-symbolic otherwise: the instance is then
+// watched (Monitored), and every change to it is SC-symbolic too, until it
+// reaches `game` (reachedGame) or a C-symbolic walk depends on what they did
+// (scMeet). An effect on an instance out of `game` is nothing: it changes no
+// instance state.
+
+// What a call does to an instance: P.inst, and whether the functions it hands
+// over are probed now (0), not at all (1) or once the instance is C-symbolic
+// (2).
+int Engine::instanceCall(Pending& P, const Closure* callee, bool namecall, const TValue* methodKey,
+    const std::vector<const TValue*>& argValues)
+{
+    const bool creation = callee && callee->isC && gOracle->instanceNew && callee->c.f == gOracle->instanceNew;
+    bool signal = false;
+    std::string signalName;
+    const std::shared_ptr<void> receiver =
+        creation || argValues.empty() ? std::shared_ptr<void>() : instanceIn(argValues[0], &signal, &signalName);
+    if (!creation && !receiver)
+        return 0;
+    bool functions = false;
+    for (std::size_t i = 1; i < argValues.size(); ++i)
+        if (ttisfunction(argValues[i]) && !clvalue(argValues[i])->isC && clvalue(argValues[i])->l.p->memcat != kDebuggerMemoryCategory)
+            functions = true;
+    const InstState state = receiver ? peekState(receiver) : InstState::None;
+    // *** A FUNCTION HANDED TO AN INSTANCE IS SIMULATED ONLY WHERE ITS
+    // REGISTRATION IS C-SYMBOLIC. *** In `game`, or made by a C-symbolic event:
+    // the registration is in the output, so its function is generated for it
+    // now. Made by the program out of `game`: when the instance becomes
+    // C-symbolic. Anything else: never.
+    int gate = 0;
+    if (functions)
+        gate = state == InstState::Game || state == InstState::Converted ? 0 : state == InstState::Monitored ? 2 : 1;
+    if (spec.active)
+        return gate == 2 ? 1 : gate;
+    InstanceOp& op = P.inst;
+    op = InstanceOp{};
+    op.active = true;
+    op.what = 1;
+    op.creation = creation;
+    op.receiver = receiver;
+    op.signal = signal;
+    op.signalName = std::move(signalName);
+    op.before = state;
+    if (namecall && methodKey && ttisstring(methodKey))
+        op.member = getstr(tsvalue(methodKey));
+    else if (callee && callee->isC && callee->c.debugname)
+        op.member = callee->c.debugname;
+    op.registration = receiver && functions;
+    op.effect = receiver && !functions && isEffectMember(op.member);
+    op.idMark = gOracle->nextId();
+    op.logMark = gModelLogBase + gModelLog.size();
+    return gate;
+}
+
+// *** A REDIRECT HOOK OF AN EXPORTED FUNCTION IS C-SYMBOLIC. *** (owner,
+// 2026-10-16) hookfunction(print, function() ... end) returns nothing a vwrite
+// could hold, so its effect would never reach the output: hookfunction (and
+// replaceclosure) of a C function the environment exports -- print, warn,
+// table.sort, anything not the guest's own (a newcclosure wraps a guest
+// function: that one is the guest's) -- and hookmetamethod of such a
+// metamethod are C-symbolic events, and the hook is probed by every level's
+// symbolic.callbacks, so every redirect is in plain sight.
+bool Engine::hookCall(lua_State* L, Pending& P, const Closure* callee, const std::vector<const TValue*>& argValues)
+{
+    (void)L;
+    if (!callee || !callee->isC || hookFunctions.empty())
+        return false;
+    const auto found = hookFunctions.find(callee->c.f);
+    if (found == hookFunctions.end())
+        return false;
+    const TValue* target = nullptr;
+    const TValue* hook = nullptr;
+    TValue metamethod{};
+    if (found->second == 1 && argValues.size() >= 2)
+    {
+        target = argValues[0];
+        hook = argValues[1];
+    }
+    else if (found->second == 2 && argValues.size() >= 3 && ttisstring(argValues[1]))
+    {
+        LuaTable* mt = ttistable(argValues[0]) ? hvalue(argValues[0])->metatable
+                       : ttisuserdata(argValues[0]) ? uvalue(argValues[0])->metatable
+                                                     : L->global->mt[ttype(argValues[0])];
+        if (mt)
+        {
+            metamethod = *luaH_getstr(mt, tsvalue(argValues[1]));
+            target = &metamethod;
+        }
+        hook = argValues[2];
+    }
+    const bool exported = target && ttisfunction(target) && clvalue(target)->isC
+        && !executorIsForwardedClosure(reinterpret_cast<const void*>(clvalue(target)->c.f));
+    if (!exported || !hook || !ttisfunction(hook) || clvalue(hook)->isC)
+        return false;
+    InstanceOp& op = P.inst;
+    op = InstanceOp{};
+    op.active = true;
+    op.what = 3;
+    op.registration = true;
+    op.member = callee->c.debugname ? callee->c.debugname : (found->second == 1 ? "hookfunction" : "hookmetamethod");
+    return true;
+}
+
+// A store into an Instance: decided once it has run (instanceAfter), with a
+// node of its own, `obj.Member = value`.
+void Engine::instanceStore(lua_State* L, ThreadState& ts, Pending& P, const TValue* t, const TValue* key, const TValue* v,
+    const Operand& tableOp, const Operand& keyOp, const Operand& valueOp)
+{
+    bool signal = false;
+    const std::shared_ptr<void> inst = instanceIn(t, &signal);
+    if (!inst || signal)
+        return;
+    InstanceOp& op = P.inst;
+    op = InstanceOp{};
+    op.active = true;
+    op.what = 2;
+    op.receiver = inst;
+    op.before = peekState(inst);
+    if (key && ttisstring(key))
+        op.member = getstr(tsvalue(key));
+    op.idMark = gOracle->nextId();
+    op.logMark = gModelLogBase + gModelLog.size();
+    std::vector<Operand> ops{tableOp, keyOp, valueOp};
+    op.node = newNode(L, ts, Kind::Store, std::move(ops));
+    nodes[op.node].flags |= kHostStore;
+    nodes[op.node].value = renderValue(v);
+}
+
+// The probes made for this call take its event's node.
+bool Engine::attachProbes(ThreadState& ts, InstanceOp& op, SymId node)
+{
+    bool attached = false;
+    if (op.probeFrom == static_cast<std::size_t>(-1))
+        return false;
+    for (std::size_t i = op.probeFrom; i < ts.cur.callbackProbes.size(); ++i)
+    {
+        CallbackProbe& probe = ts.cur.callbackProbes[i];
+        if (probe.callNode)
+            continue;
+        probe.callNode = node;
+        ref(node);
+        attached = true;
+    }
+    return attached;
+}
+
+// The functions handed to a Monitored instance, kept for when it is
+// C-symbolic (releaseCallbacks).
+void Engine::deferCallbacks(lua_State* L, InstanceOp& op, std::uint64_t id, SymId node, std::uint32_t sc)
+{
+    if (op.deferred.empty())
+        return;
+    TracedInstance& t = traced[id];
+    // the registration's walk (recorded when it was made), kept for each
+    std::shared_ptr<Capture> walk;
+    if (node && nodes[node].live)
+        if (const auto found = eventWalks.find(nodes[node].seq); found != eventWalks.end())
+        {
+            walk = std::make_shared<Capture>(std::move(found->second));
+            eventWalks.erase(found);
+        }
+    DebuggerAllocationScope scope(L);
+    for (const auto& [argument, function] : op.deferred)
+    {
+        DeferredCallback d;
+        lua_checkstack(L, 1);
+        luaA_pushvalue(L, &function);
+        d.functionRef = debuggerRef(L, -1);
+        lua_pop(L, 1);
+        d.argument = argument;
+        d.node = node;
+        ref(node);
+        d.sc = sc;
+        d.member = op.signal ? op.signalName : op.member;
+        d.signal = op.signal;
+        d.walk = walk;
+        d.thread = L;
+        t.callbacks.push_back(std::move(d));
+    }
+    op.deferred.clear();
+}
+
+// Before it runs: a registration's event (its probes need its node now), an
+// effect's (a wait may not return for a long time), a hook's.
+void Engine::instanceBefore(lua_State* L, ThreadState& ts, Pending& P)
+{
+    InstanceOp& op = P.inst;
+    if (!op.active || op.decided || !P.valid || op.what == 2)
+        return;
+    if (op.what == 3)
+    {
+        op.decided = true;
+        if (P.callSeq)
+            return; // a T-sym event already
+        if (const SymId node = eventCallNode(L, ts, P, op.member))
+        {
+            const bool probes = attachProbes(ts, op, node);
+            emitInstanceEvent(node, false, 0, probes && callbacksCallbackRef != LUA_NOREF);
+        }
+        return;
+    }
+    if (!gOracle || (!op.registration && !op.effect))
+        return;
+    const std::shared_ptr<void> inst = op.receiver.lock();
+    if (!inst)
+        return;
+    const InstState state = stateOf(inst);
+    const std::uint64_t id = gOracle->idOf(inst.get());
+    op.decided = true;
+    if (P.callSeq)
+    {
+        // a T-sym event already, C-symbolic: a function handed to a Monitored
+        // instance still waits for it
+        if (op.registration && state == InstState::Monitored)
+            deferCallbacks(L, op, id, P.callNode, 0);
+        return;
+    }
+    if (op.registration)
+    {
+        if (state == InstState::Game || state == InstState::Converted)
+        {
+            if (const SymId node = eventCallNode(L, ts, P, op.member))
+            {
+                const bool probes = attachProbes(ts, op, node);
+                emitInstanceEvent(node, false, 0, probes && callbacksCallbackRef != LUA_NOREF);
+            }
+        }
+        else if (state == InstState::Monitored)
+        {
+            if (const SymId node = eventCallNode(L, ts, P, op.member))
+            {
+                const std::uint32_t sc = emitInstanceEvent(node, true, id, callbacksCallbackRef != LUA_NOREF);
+                traced[id].events.push_back(sc);
+                deferCallbacks(L, op, id, node, sc);
+            }
+        }
+        return;
+    }
+    if (state == InstState::Game)
+        if (const SymId node = eventCallNode(L, ts, P, op.member))
+            emitInstanceEvent(node, false, 0, false);
+}
+
+// Once it has run: what a call made, and what a call or a store changed.
+void Engine::instanceAfter(lua_State* L, ThreadState& ts, Pending& P)
+{
+    InstanceOp& op = P.inst;
+    if (!op.active || op.what == 3 || !gOracle)
+        return;
+    if (op.what == 1 && P.funcSlot >= 0 && P.funcSlot < L->stacksize)
+    {
+        bool signal = false;
+        const std::shared_ptr<void> made = instanceIn(L->stack + P.funcSlot, &signal);
+        if (made && !signal && gOracle->idOf(made.get()) >= op.idMark)
+        {
+            const std::uint64_t id = gOracle->idOf(made.get());
+            const bool inGame = gOracle->underGame(made.get());
+            if (P.callSeq || op.decided)
+            {
+                // made by a C-symbolic event: watched for `game`, and from a
+                // C-symbolic event already
+                if (!inGame)
+                {
+                    TracedInstance& t = traced[id];
+                    t.instance = made;
+                    t.createdConcrete = true;
+                }
+                return;
+            }
+            const SymId node = eventCallNode(L, ts, P, op.member.empty() ? std::string("new") : op.member);
+            if (!node)
+                return;
+            if (inGame)
+            {
+                emitInstanceEvent(node, false, 0, false);
+                return;
+            }
+            const std::uint32_t sc = emitInstanceEvent(node, true, id, false);
+            TracedInstance& t = traced[id];
+            t.instance = made;
+            t.creation = sc;
+            t.events.push_back(sc);
+            return;
+        }
+    }
+    if (op.decided || op.creation || (op.what == 1 && P.callSeq))
+        return;
+    const std::shared_ptr<void> inst = op.receiver.lock();
+    if (!inst)
+        return;
+    // a store changes the instance; a call when the DataModel changed under
+    // the instance while it ran
+    if (op.what == 1 && !changedWithin(inst.get(), op.logMark))
+        return;
+    const InstState now = stateOf(inst);
+    const std::uint64_t id = gOracle->idOf(inst.get());
+    if (op.before == InstState::Game || now == InstState::Game)
+    {
+        if (now != InstState::Game)
+        {
+            // it left `game`: what it does from now on is still C-symbolic
+            TracedInstance& t = traced[id];
+            t.instance = inst;
+            t.gameKnown = true;
+        }
+        const SymId node = op.what == 1 ? eventCallNode(L, ts, P, op.member) : op.node;
+        if (node && nodes[node].live && !nodes[node].concrete)
+            emitInstanceEvent(node, false, 0, false);
+        return;
+    }
+    if (now == InstState::Monitored || now == InstState::Converted)
+    {
+        const SymId node = op.what == 1 ? eventCallNode(L, ts, P, op.member) : op.node;
+        if (node && nodes[node].live && !nodes[node].concrete)
+            traced[id].events.push_back(emitInstanceEvent(node, true, id, false));
+    }
+}
+
+// Once per step: after the commit, the watched instances when a parent
+// changed; after the instruction is decoded, what became due.
+void Engine::instanceStep(lua_State* L, ThreadState& ts, bool afterProcess)
+{
+    (void)ts;
+    if (!afterProcess)
+    {
+        if (gAncestryNotes != ancestrySeen)
+        {
+            ancestrySeen = gAncestryNotes;
+            if (!traced.empty())
+                scanTraced(L);
+        }
+        return;
+    }
+    if (!pendingRelease.empty())
+    {
+        std::vector<std::uint64_t> due = std::move(pendingRelease);
+        pendingRelease.clear();
+        for (const std::uint64_t id : due)
+            if (const auto it = traced.find(id); it != traced.end() && !it->second.callbacks.empty())
+                releaseCallbacks(L, it->second);
+    }
+    // the deferred callbacks are probed at the next after() that runs, on
+    // whichever thread: a step whose handlers are skipped (a thread's first,
+    // which makes its debugger session) would lose them
 }
 
 void Engine::speculativeCallPolicy(lua_State* L, ThreadState& ts, Closure* callee, const TValue* calleeValue,
@@ -8607,6 +9455,12 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
                 nodes[calleeOp.sym].flags |= kMoved;
             nodes[calleeOp.sym].label = methodKey && ttisstring(methodKey) ? std::string(":") + getstr(tsvalue(methodKey)) : "";
         }
+        else if (ttisnil(&resolved) && methodKey && ttisstring(methodKey))
+        {
+            // a userdata's method, which its __namecall (or __index) finds:
+            // the method by name -- it rendered as `nil`
+            calleeOp.text = std::string(":") + getstr(tsvalue(methodKey));
+        }
         else
         {
             calleeOp.text = renderValue(&resolved);
@@ -8617,6 +9471,9 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
         calleeValue = L->base + funcReg;
         calleeOp = regOperand(L, ts, funcReg);
     }
+    // how a call node names its callee: a userdata's method by name
+    const std::string calleeLabel = namecall && !calleeOp.sym && !calleeOp.text.empty() && calleeOp.text[0] == ':'
+        ? calleeOp.text : (calleeValue ? renderValue(calleeValue) : std::string("?"));
 
     Closure* callee = calleeValue && ttisfunction(calleeValue) ? clvalue(calleeValue) : nullptr;
 
@@ -9047,12 +9904,25 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
                      : opt.callMode == 2 ? (reachesC || symbolic)
                      : opt.callMode == 1 ? symbolic
                                          : (symbolic && reachesC);
+    // *** INSTANCE TRACING. *** (owner, 2026-10-16) What this call does to an
+    // instance -- the one it is a method of (a namecall's receiver, a method
+    // closure's first argument, a signal's instance), or one it makes -- is
+    // an event by what it does to the DataModel (instanceBefore,
+    // instanceAfter). A function it hands to an instance is probed only when
+    // the instance is in `game` or came from a C-symbolic event; one handed to
+    // an instance the program made and has not put in `game` waits for that
+    // (gate 2, deferred); to any other instance, not at all (gate 1).
+    int instanceGate = 0;
+    if (!realMode && !spec.active && reachesC && kind == Builtin::None && !calleeOp.sym && hookCall(L, P, callee, argValues))
+        instanceGate = 0;
+    else if (tracingInstances() && reachesC && kind == Builtin::None)
+        instanceGate = instanceCall(P, callee, namecall, methodKey, argValues);
     // A Lua function handed to C here is probed (below); with a callbacks
     // callback, the call's walk -- when the call is an event -- is recorded
     // for it (concretizeMirrored).
     bool probed = false;
     if (callbacksCallbackRef != LUA_NOREF && callbackAllowedHere() && callbackBudgetHere().limit > 0 && !realMode && reachesC
-        && kind == Builtin::None && !(callee && callee->isC && neverCalls.count(callee->c.f)))
+        && kind == Builtin::None && instanceGate == 0 && !(callee && callee->isC && neverCalls.count(callee->c.f)))
         for (const TValue* a : argValues)
             probed = probed || (ttisfunction(a) && !clvalue(a)->isC && clvalue(a)->l.p->memcat != kDebuggerMemoryCategory);
     if (event || (symbolic && !reachesC))
@@ -9063,7 +9933,7 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
             ops.push_back(a);
         const SymId id = newNode(L, ts, Kind::Call, std::move(ops));
         Node& n = nodes[id];
-        n.label = calleeValue ? renderValue(calleeValue) : "?";
+        n.label = calleeLabel;
         n.argCount = static_cast<int>(args.size());
         if (skipped)
             n.flags |= kSkipped;
@@ -9090,8 +9960,22 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
     // ones that only read or store it (setfenv, rawset, table.insert,
     // debug.info, ...) never call it: every classified builtin and every
     // function in neverCalls is left out (O5).
+    // a function handed to an instance the program made out of `game`: kept
+    // for when the instance is C-symbolic (instanceBefore)
+    if (instanceGate == 2 && P.inst.active)
+        for (std::size_t i = 0; i < argValues.size(); ++i)
+        {
+            const TValue* a = argValues[i];
+            if (ttisfunction(a) && !clvalue(a)->isC && clvalue(a)->l.p->memcat != kDebuggerMemoryCategory)
+                P.inst.deferred.emplace_back(static_cast<int>(i) + 1, *a);
+        }
+    // an instance's registration is its own event (instanceBefore): its probes
+    // take that node once it is made
+    const bool instanceRegistration = instanceGate == 0 && P.inst.active && P.inst.registration && !P.callNode;
+    if (instanceRegistration)
+        P.inst.probeFrom = ts.cur.callbackProbes.size();
     if (callbackAllowedHere() && callbackBudgetHere().limit > 0 && !realMode && reachesC && kind == Builtin::None
-        && !(callee && callee->isC && neverCalls.count(callee->c.f)))
+        && instanceGate == 0 && !(callee && callee->isC && neverCalls.count(callee->c.f)))
     {
         for (std::size_t i = 0; i < argValues.size(); ++i)
         {
@@ -9102,6 +9986,11 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
             probe.function = *a;
             probe.argument = static_cast<int>(i) + 1;
             probe.callNode = P.callNode;
+            if (instanceRegistration)
+            {
+                ts.cur.callbackProbes.push_back(probe);
+                continue;
+            }
             if (!probe.callNode)
             {
                 // Not an event by itself; made, and output only if the probe
@@ -9112,7 +10001,7 @@ void Engine::handleCall(lua_State* L, ThreadState& ts, Pending& P, Closure* cl, 
                     ops.push_back(operand);
                 probe.callNode = newNode(L, ts, Kind::Call, std::move(ops));
                 Node& made = nodes[probe.callNode];
-                made.label = calleeValue ? renderValue(calleeValue) : "?";
+                made.label = calleeLabel;
                 made.argCount = static_cast<int>(args.size());
                 P.callNode = 0;
             }
@@ -10005,6 +10894,10 @@ void Engine::before(lua_State* L)
     const int pcIndex = static_cast<int>(pc - p->code);
     if (ts.pending[depth].valid)
         commit(L, ts, depth, pcIndex);
+    // instance tracing: a parent changed -- an instance it watches may be in
+    // `game` now
+    if (gOracle && !spec.active)
+        instanceStep(L, ts, false);
     // symbolic.vip: what the last instruction wrote is in place now; a write
     // to the VIP is put to its callback once this step's handlers have run
     if (vip.declared && vipAllowedHere())
@@ -10032,6 +10925,15 @@ void Engine::before(lua_State* L)
     instructionSeq = seq;
     process(L, ts, depth, cl, p, pc);
     recordHistory(L, ts, ts.pending[depth], cl, p, pc);
+    // instance tracing: a registration's or an effect's event, before it runs;
+    // and what is due for the instances that became C-symbolic
+    if (!spec.active)
+    {
+        if (ts.pending[depth].inst.active)
+            instanceBefore(L, ts, ts.pending[depth]);
+        if (gOracle)
+            instanceStep(L, ts, true);
+    }
     if (realMode && !spec.active)
         emitReal(L, ts, ts.pending[depth], p, pc, depth);
     // The level's callback: this instruction's C-sym walks are done, and the
@@ -10062,6 +10964,13 @@ void Engine::after(lua_State* L)
     // Taken out first: a probe's snapshot must not carry them back in.
     std::vector<CallbackProbe> probes = std::move(ts.cur.callbackProbes);
     ts.cur.callbackProbes.clear();
+    // instance tracing: callbacks handed to an instance before it became
+    // C-symbolic, now due -- probed one after another (releaseCallbacks)
+    if (!scReady.empty() && !spec.active)
+    {
+        probes.insert(probes.end(), scReady.begin(), scReady.end());
+        scReady.clear();
+    }
     // the write to the VIP the step began with (symbolic.vip), first: the
     // path it explores starts at this instruction
     if (vipFound.L == L && vipFound.step == instructions)
@@ -10110,6 +11019,10 @@ void Engine::after(lua_State* L)
         probeCallback(L, ts, probe);
     for (const std::uint64_t at : registrations)
         eventWalks.erase(at);
+    // a deferred callback's function, held until it was probed
+    for (const CallbackProbe& probe : probes)
+        if (probe.functionRef != LUA_NOREF)
+            debuggerUnref(L, probe.functionRef);
     // what the probes, and the handlers before them, C-symbolized
     if (!spec.active && (callbackRef != LUA_NOREF || !deferredUnlink.empty() || liveHeld))
         deliver(L, *this);
@@ -11691,6 +12604,11 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
     const int jccLevel = spec.active ? spec.jccLevel : 0;
     const int vipLevel = spec.active ? spec.vipLevel : 0;
     lua_State* home = ts.home ? ts.home : L;
+    // a deferred callback (instance tracing) belongs to the thread that
+    // registered it, whichever thread made its instance C-symbolic
+    if (probe.home && probe.home != L)
+        if (const auto registering = threads.find(probe.home); registering != threads.end())
+            home = registering->second.home ? registering->second.home : probe.home;
 
     Exploration record;
     record.id = ++explorationIds; // probes nest, so they finish out of order
@@ -11962,7 +12880,7 @@ void Engine::probeCallback(lua_State* L, ThreadState& ts, const CallbackProbe& p
         }
     }
     releaseNode();
-    record.thread = knownOutputThread(L);
+    record.thread = knownOutputThread(home);
     explorations.push_back(record);
 }
 
@@ -13765,6 +14683,7 @@ int lOptions(lua_State* L)
         boolean("returns", o.returns);
         boolean("skipimpure", o.skipImpure);
         boolean("userdatareads", o.userdataReads);
+        boolean("instances", o.instances);
         // *** HISTORY IS THE EXTRACTION; IT CANNOT BE TURNED OFF. *** Without
         // it nothing past a T-sym is recovered. It starts when the engine is
         // enabled and is cleared when it is disabled.
@@ -13972,6 +14891,8 @@ int lOptions(lua_State* L)
     lua_setfield(L, -2, "skipimpure");
     lua_pushboolean(L, o.userdataReads);
     lua_setfield(L, -2, "userdatareads");
+    lua_pushboolean(L, o.instances);
+    lua_setfield(L, -2, "instances");
     lua_pushnumber(L, static_cast<double>(o.horizon));
     lua_setfield(L, -2, "horizon");
     lua_pushnumber(L, static_cast<double>(o.memory));
@@ -14236,6 +15157,16 @@ void pushEntryInfo(lua_State* L, const Engine& e, const Entry& entry)
         lua_pushboolean(L, 1);
         lua_setfield(L, -2, "inverted");
     }
+    // an SC-symbolic event's entry: its id, and whether it is still a shadow
+    // (symbolic.decompile leaves those out)
+    if (!e.scBySeq.empty())
+        if (const auto sc = e.scBySeq.find(entry.seq); sc != e.scBySeq.end())
+        {
+            lua_pushinteger(L, static_cast<int>(sc->second));
+            lua_setfield(L, -2, "sc");
+            lua_pushboolean(L, !e.scEvents[sc->second - 1].converted);
+            lua_setfield(L, -2, "shadow");
+        }
 }
 
 void pushEntry(lua_State* L, const Engine& e, const Entry& entry, int format)
@@ -15675,6 +16606,21 @@ private:
         const std::size_t colon = text.find(':');
         if (colon != std::string::npos && colon + 1 < text.size())
             return ast::Global(sanitizeIdentifier(text.substr(0, colon) + "_" + text.substr(text.size() > 4 ? text.size() - 4 : 0)));
+        // a function by its library path (Instance.new): a field of a global
+        if (text.find('.') != std::string::npos)
+        {
+            bool path = true;
+            for (std::size_t start = 0; path;)
+            {
+                const std::size_t dot = text.find('.', start);
+                path = ast::isValidIdentifier(text.substr(start, dot == std::string::npos ? std::string::npos : dot - start));
+                if (dot == std::string::npos)
+                    break;
+                start = dot + 1;
+            }
+            if (path)
+                return global(text);
+        }
         return ast::Global(sanitizeIdentifier(text));
     }
 
@@ -15879,6 +16825,22 @@ private:
                     rest.push_back(argument(i));
                 return ast::MethodCall(at(*load, 0, budget), load->label.substr(1), std::move(rest));
             }
+        // obj:method(...) when the callee is the method by name: a userdata's
+        // method (its __namecall finds it), an instance event
+        if (n.operands.size() >= 2 && !n.operands[0].first && n.operands[0].second.size() > 1 && n.operands[0].second[0] == ':')
+        {
+            const std::string method = n.operands[0].second.substr(1);
+            bool name = !std::isdigit(static_cast<unsigned char>(method[0]));
+            for (const char c : method)
+                name = name && (std::isalnum(static_cast<unsigned char>(c)) || c == '_');
+            std::vector<ast::RValue> rest;
+            for (std::size_t i = 2; i < end; ++i)
+                rest.push_back(argument(i));
+            if (name)
+                return ast::MethodCall(at(n, 1, budget), method, std::move(rest));
+            rest.insert(rest.begin(), at(n, 1, budget));
+            return ast::Call(ast::Index(at(n, 1, budget), ast::Literal::fromString(method)), std::move(rest));
+        }
         std::vector<ast::RValue> args;
         for (std::size_t i = 1; i < end; ++i)
             args.push_back(argument(i));
@@ -16864,6 +17826,9 @@ std::vector<ThreadLog> threadLogs(const Engine& e)
     std::vector<ThreadLog> logs(std::max<std::size_t>(1, e.outputThreads), ThreadLog(&e.output));
     for (std::size_t i = 0; i < e.output.size(); ++i)
     {
+        // an SC-symbolic event never C-symbolized is not in the final output
+        if (e.scHidden(i))
+            continue;
         const std::size_t n = e.output.threadOf(i) ? e.output.threadOf(i) : 1;
         if (n > logs.size())
             logs.resize(n, ThreadLog(&e.output));
@@ -16908,6 +17873,7 @@ int lClear(lua_State* L)
 {
     Engine& e = levelArgument(L, "symbolic.clear");
     e.output.clear();
+    e.scByIndex.clear();
     e.dropped = 0;
     e.explorations.clear();
     // the thread numbering starts again with the next output
@@ -16974,6 +17940,16 @@ int lStats(lua_State* L)
     lua_setfield(L, -2, "containers");
     lua_pushnumber(L, static_cast<double>(e.explorations.size()));
     lua_setfield(L, -2, "explorations");
+    // instance tracing: the events it made, the SC-symbolic ones among them
+    // and how many of those were C-symbolized, the instances it watches
+    lua_pushnumber(L, static_cast<double>(e.instanceEvents));
+    lua_setfield(L, -2, "instance_events");
+    lua_pushnumber(L, static_cast<double>(e.scEvents.size()));
+    lua_setfield(L, -2, "sc_events");
+    lua_pushnumber(L, static_cast<double>(e.scConvertedCount));
+    lua_setfield(L, -2, "sc_converted");
+    lua_pushnumber(L, static_cast<double>(e.traced.size()));
+    lua_setfield(L, -2, "traced_instances");
     // symbolic.vip, since it was declared: the writes found (on the run and
     // on paths), put to its callback, and explored
     if (e.vip.declared)
@@ -18461,6 +19437,31 @@ bool enabled() noexcept
 bool speculating() noexcept
 {
     return speculatingLevel() != nullptr;
+}
+
+void setInstanceOracle(const InstanceOracle* oracle) noexcept
+{
+    gOracle = oracle;
+    if (!oracle)
+    {
+        gModelLog.clear();
+        gModelLogBase = 0;
+    }
+}
+
+void noteModelEvent(int type, const std::shared_ptr<void>& instance, const std::shared_ptr<void>& related)
+{
+    if (!gOracle || !enabled())
+        return;
+    if (type == kModelAncestryChanged)
+        ++gAncestryNotes;
+    gModelLog.push_back(ModelNote{type, instance, related});
+    if (gModelLog.size() > 65536)
+    {
+        const std::size_t drop = gModelLog.size() / 2;
+        gModelLog.erase(gModelLog.begin(), gModelLog.begin() + static_cast<std::ptrdiff_t>(drop));
+        gModelLogBase += drop;
+    }
 }
 
 bool isConditionalJump(int opcode) noexcept

@@ -1347,12 +1347,59 @@ hook, a `fend`-less timer, a handler with no context at hand. As
 callbacks run with `ok = false, reason`, and then the script is unloaded and
 the host reports `reason` and exits non-zero.
 
-There is no `xdebug.fire_event` (removed 2026-10-14, owner: redundant): fire
-a signal with the executor's `firesignal(signal, ...)`, reached from the
-debugger through the guest's environment (`xdebug.getfenv().firesignal`, under
-`--executor`). It fires at once, on the calling thread, where `fire_event`
-waited for the scheduler's next step; `xdebug.fire_pending`, which counted
-`fire_event`'s queue, went with it.
+#### `xdebug.fire_signal(signal, ...)` → nothing
+
+**Purpose.** Fire an `RBXScriptSignal` as the engine would (owner,
+2026-10-14) — `instance.Event`, `button.Activated`,
+`part:GetPropertyChangedSignal("Name")`, any signal — so that the handlers a
+program connects and never fires itself run, **and the symbolic engine sees
+them**. `...` is what each connection is called with, exactly as given; a
+thread parked in `signal:Wait()` wakes with it. The same under `--executor`
+and `--roblox` (where the guest has no `firesignal` at all).
+
+```lua
+local env = xdebug.getfenv()
+xdebug.connect("monitor", function(c)
+    if env.EVENT then
+        xdebug.fire_signal(env.EVENT.Event, 1, "fired")  -- runs at the scheduler's next step
+    end
+    c.resume()
+end, "calls", env.task.wait)
+```
+
+**Errors.** A value that is not an `RBXScriptSignal` raises `xdebug.fire_signal:
+expected an RBXScriptSignal, got <type>` (an Instance is not a signal: fire its
+`.Event`); a signal whose instance is gone raises `xdebug.fire_signal: the
+signal's instance is gone`.
+
+**When it fires: at the Roblox scheduler's next step.** Nothing runs inside
+the call. The request is queued, handed to the scheduler once the stop that
+asked has returned to the guest, and fired at the scheduler's next step,
+between thread resumes, as the engine fires an event: every connection on a
+thread of its own, started at once, with nothing of what fired it on its stack
+(`debug.info(2, "f")` is nil there), in the guest's memory category. So a fire
+asked for while the program's thread runs starts only once that thread yields
+(a `task.wait`) or ends. Without a scheduler it fires at the end of the step
+instead. A request from a `fend` callback never fires.
+
+**Why not `firesignal`.** The executor's `firesignal(signal, ...)` (reached
+through `xdebug.getfenv().firesignal`, under `--executor` only) fires at once,
+on the calling thread: called from a debugger callback, its handlers run
+*inside* the callback — debugger traffic, which the engine skips (measured:
+0 instructions, nothing symbolized) and no registration stops on — and they
+allocate in the debugger's memory category for the rest of their lives.
+Firing at the end of the step instead (as `xdebug.fire_event` once did) nests:
+a fire asked for from inside a fired handler lands a level deeper each time,
+about 300 ended the process with a native stack overflow, and one landing
+inside a Luraph VM's lazy decoding ran the handlers on a half-decoded
+instruction. The scheduler's step has neither problem
+(`debugger-firesignal-nesting`).
+
+**Pacing.** One scheduler step fires every request due at its start, one after
+another; requests made during the step wait for the next. A setup that fires
+again on a side effect of the last handler can fire faster than the handlers
+start, and the backlog grows: pace on the handler's own progress, not on a
+value something else also sets.
 
 #### `xdebug.line_spoofing([on])` → whether it was on
 
@@ -1415,7 +1462,7 @@ makes against the place, the player or the instance it runs in.
 `__index` answers it before anything the member would answer otherwise. Where
 the model keeps the member (`Name`, `Parent`, a stored property) it is written
 there too, so the host's own code sees it — without firing `Changed`
-(`firesignal` does that, when asked). The script's own assignment to the member
+(`xdebug.fire_signal` does that, when asked). The script's own assignment to the member
 ends it: from then on it reads what the script wrote, and the assignment fires
 `Changed` as any does. An assignment the client refuses (`part.ClassName =
 "X"`: read only) raises as before and leaves the value set.
@@ -1913,6 +1960,12 @@ instructions into the output:
 | a store into a userdata whose `__newindex` is a C function, with a T-sym register | a native call, under the call rule |
 | `debug.setlocal`/`setstack`/`setupvalue` into a register or upvalue that holds a T-sym or is a vreg | a write the program made without an instruction — see [The `debug` library](#the-debug-library-is-not-a-way-around-it) |
 | `symbolic.symbolize(LX, 1 or 3)` from a handler | you said so |
+| an operation that changes an Instance in `game`, or fires, waits or sends through one; `Instance.new` of one in `game` — T-symbols or not | [instance tracing](#instance-tracing-and-sc-symbolic-events) |
+| `hookfunction`/`replaceclosure`/`hookmetamethod` of a C function the environment exports — T-symbols or not | [a redirect hook](#a-redirect-hook-is-c-symbolic) |
+
+And one that is not yet an event: an **SC-symbolic** (shadow-concrete) event,
+output in place but left out of `symbolic.decompile` until it is
+C-symbolized — see [instance tracing](#instance-tracing-and-sc-symbolic-events).
 
 When one fires, the engine walks the event's operands back — through the T-sym
 nodes to the vreg reads that started them, and through the **history** of every
@@ -2890,6 +2943,7 @@ location, because then closure *values* resolve too (`closure(F7)` in
 | `tracepaths` | `0` | record each exploration's first N instructions (`pc OPCODE depth=d -> callee`) in `explored()[i].trace` (`true` = 256) |
 | `skipimpure` | `true` | on an exploration, an impure call is replaced by a stub returning nothing; `false` ends the path there instead. `pcall` and `xpcall` are calls, not impure: a Lua function they call runs on the path, a C function is decided as if the path called it (an impure one stubbed: the protected call returns `true` and nothing) |
 | `userdatareads` | `true` | an exploration may index userdata; `false` ends the path at the first one |
+| `instances` | `true` | [instance tracing](#instance-tracing-and-sc-symbolic-events): an operation on an Instance is an event by what it does to the DataModel, and a function handed to an instance is probed only where its registration is C-symbolic; `false`: by its T-symbols alone, and every function handed to C probed, as before 2026-10-16 |
 | `pure` | — | a list of C functions to treat as pure on explorations |
 | `maxoutput` | `0` (no limit) | optional: at most this many entries are kept, later ones counted in `stats().dropped`; `0` keeps every one, which is the default. Past `outputmemory` the output goes to disk, so it does not fill memory; an entry keeps the values it moved, rendered up to `rendermax` characters each |
 | `rendermax` | 4,000 | how many characters of a string a rendered value keeps (`"..."..` past it). Every entry keeps its operands' renderings and a non-printable byte renders as four characters, so a program that grinds through binary strings (a decoder, a decompressor) needs a small one; a string literal in `decompile` is cut at it too |
@@ -3536,7 +3590,7 @@ heapshadows, containers, explorations, vip, threads, historynodes, rcfreed,
 reclaims, held, gctime, livebytes, spilled, spilledbytes, segments,
 segmentloads, loadedbytes, slots, buffers, bufferruns, outputsegments,
 outputstored, outputstoredbytes, outputloads, outputbytes, outputreadinbytes,
-outputindexbytes }`:
+outputindexbytes, instance_events, sc_events, sc_converted, traced_instances }`:
 entries created
 (`nodes`, of which `historynodes` were history), live after the last trace and
 their bytes, freed by count (`rcfreed`, over `reclaims` safe points, `held` kept
@@ -3546,7 +3600,10 @@ back (1 MB chunks), and bytes of them in memory now (the read-in region). Then t
 slots with a history, and the buffers with one and their runs of bits. Then the
 C-symbolic output's segments: how many, how many on disk and their bytes (the
 index's stored pages and runs among them), segments read back, bytes in memory
-and in its read-in region, and the bytes of its index in memory. With a
+and in its read-in region, and the bytes of its index in memory. Then
+[instance tracing](#instance-tracing-and-sc-symbolic-events): the instance
+events made, the SC-symbolic ones among them and how many of those were
+C-symbolized, and the instances it watches. With a
 second argument, `stats(LX, true)`, a `memory` table also says what each of the
 engine's stores holds in bytes, the process's committed bytes (`process`), the
 Luau heap (`luaheap`) and the host's part of it (`luahost`), the host's
@@ -3672,6 +3729,108 @@ upvalue's open stack slot or its closed value. `debug.getupvalue` follows the
 executor convention — one result, the value — so the symbol is that result;
 `debug.getlocal`'s is the second (`name, value`).
 
+### Instance tracing and SC-symbolic events
+
+(owner, 2026-10-16) Instance identity and parentage were the last concrete
+information the engine did not symbolize: `workspace.Part.Name = "x"` was no
+event unless a T-symbol reached it, and an instance the program built and
+never used was no different from one it put in the game. Now an operation on an
+Instance is an event by **what it does to the DataModel**, at every level
+(`symbolic.options(LX, { instances = false })` turns it off). The engine asks
+the environment about instances through an oracle (`InstanceOracle`,
+`src/SymbolicEngine.hpp`) and sees every DataModel change the environment makes
+(`noteModelEvent`), so nothing is hooked from Lua.
+
+**Where an instance stands.** *In game*: `game` or a descendant of it now, or
+it was when the program last changed it (one taken out of `game` stays
+C-symbolic). *Watched* (parent-monitored): the program made it out of `game`.
+*From a C-symbolic event*: watched, but made by a C-symbolic event (a T-sym
+`Instance.new`), or its SC creation was C-symbolized since. Anything else is
+*none*: an instance the program never made and never changed in `game`.
+
+**What is an event.** The instance is the one a call is a method of (a
+namecall's receiver, a method closure's first argument, a signal's instance) or
+the one a store writes into:
+
+| operation | in game | watched | none |
+|---|---|---|---|
+| `Instance.new(class, parent)` (or a method that makes an instance, `Clone`) | C-symbolic when what it made is in `game` | SC-symbolic when it is not; the instance is watched from then on | |
+| a property store (`obj.Name = "x"`, `obj.Parent = p`) | C-symbolic | SC-symbolic | nothing |
+| a method that changes it or something in it (the DataModel changed under it during the call: `Destroy`, `ClearAllChildren`, `SetAttribute`, ...) | C-symbolic | SC-symbolic | nothing |
+| an effect: fires, waits or sends (`FireServer`, `FireClient`, `FireAllClients`, `InvokeServer`, `InvokeClient`, `Fire`, `Invoke`, `WaitForChild`, `Wait`, `Kick`, `Teleport`, `SetCore`, `SetCoreGuiEnabled`, `firesignal`, `fireclickdetector`, `fireproximityprompt`, `firetouchinterest`) | C-symbolic | nothing: it changes no instance state | nothing |
+| a query (`FindFirstChild`, `Raycast`, `GetChildren`, a property read) | nothing — it is in history; `vreg = workspace:FindFirstChild("Part")` is a vwrite and traces it | nothing | nothing |
+| a registration: hands it a Lua function (`Connect`, `Once`, `BindAction`, `BindToRenderStep`, ...) | C-symbolic, the function probed at once | SC-symbolic, the function **deferred** | nothing, never probed |
+
+An instance event's walk is a C-symbolic walk like any: the call (or store) with
+its receiver and arguments, and every register's history back to where it
+began — `workspace.Part` is traced through the index that reached it. Its
+results carry no T-symbol: what the program does with an instance is decided
+by these rules, not spread by T-symbols. A call or store that is a T-sym event
+already is left as it is.
+
+**SC-symbolic (shadow-concrete) events.** An event that would be C-symbolic if
+something else held. Its walk runs exactly as a C-symbolic event's — traced, its
+history used up, its entries output in their place — but each entry is marked
+with the SC event's id, and until the event is **C-symbolized** it is a shadow:
+`symbolic.decompile` leaves it out. Listings show the mark: an entry's info has
+`sc` (the id) and `shadow` (whether it still is one). The csymcb callback is
+handed SC walks like any, marked so. An SC event is C-symbolized when:
+
+1. **A C-symbolic walk depends on it.** A later event's walk reaches an entry
+   an SC walk made or used: a vwrite of the instance, a call it is an argument
+   of. Every SC event that made or used that entry is C-symbolized — all the
+   operations on an instance use its register, so `vreg = p` brings `p`'s
+   creation and changes with it — and each C-symbolizes the SC events its own
+   walk stopped at, so its history line is whole.
+2. **Its instance reaches `game`.** On every parent change the engine looks at
+   the instances it watches; each now in `game` (itself or through an ancestor
+   parented there) has every SC event about it C-symbolized, in place.
+
+**Callbacks on instances.** A function handed to an instance is simulated
+(`symbolic.callbacks`) only where its registration is C-symbolic, because then
+the registration is in the output and a generated function for it is required:
+
+- in `game` (`workspace.ChildAdded:Connect(f)`), or made by a C-symbolic event:
+  probed at once, as `signal:Connect(function(...) <what the probe found> end)`;
+- on a watched instance (`Instance.new("BindableEvent").Event:Connect(f)`):
+  **deferred**. When the instance becomes C-symbolic — it reaches `game`, or its
+  creation is C-symbolized by a dependency — every function still connected is
+  probed, one after another, and its registration **resurfaces** where it was
+  made: the listing reads `event:Connect(<generated>)` at its place, with no
+  continuity error. The probes run at the next step's end, on whichever thread
+  made the instance C-symbolic, but each writes into the output table of the
+  thread that registered it, under its own registration. The callbacks
+  callback is asked about each, with the registration's walk, as for any. One
+  disconnected by then is not simulated; its registration still resurfaces
+  when its instance reaches `game` (every SC event about the instance does),
+  with the function as it is (`event:Connect(fn_XXXX)`);
+- on any other instance: never.
+
+A callback member stored on an instance (`OnInvoke = f`) is a property store
+under the table above; it is not probed (as before).
+
+**Every level.** An instance event is not tied to a level's T-symbols, so every
+enabled level makes it and every level's callbacks callback (and jcc callback)
+is asked about the same event. That is intended; a callback that must act once
+should keep its own note.
+
+#### A redirect hook is C-symbolic
+
+`hookfunction(print, function(...) ... end)` returns nothing a vwrite could
+hold, so without a rule its effect would never surface. `hookfunction` and
+`replaceclosure` of a C function the environment exports — `print`, `warn`,
+`table.sort`, anything not the guest's own (a `newcclosure` wraps a guest
+function: that one is the guest's, and symbolized normally) — and
+`hookmetamethod` of such a metamethod are C-symbolic events, T-symbols or not,
+and the hook is probed by every level's callbacks callback: the listing reads
+`hookfunction(print, function(...) <what the probe found> end)`. Every redirect
+is in plain sight.
+
+`tests/symbolic_instances_runtime.cmake` runs one block per rule (made in game;
+never in game; parented later; a subtree; deferred and immediate Connects; a
+vwrite depending on an SC creation; a query and an effect; a remote out of
+game; a hook) and its control with `instances = false`.
+
 ### Branch exploration (`symbolic.jcc`)
 
 The not-taken side of a jump is run **for real, in place**: the engine snapshots
@@ -3784,9 +3943,14 @@ program's output is byte-identical to a run without it.
 
 - **Which calls.** Any C function the program calls with a Lua function among
   its arguments — `hookfunction`, `coroutine.wrap`, `task.spawn`/`delay`,
-  `signal:Connect`, `setmetatable` with a method, anything. Builtins that call
-  the function right away anyway (`pcall`, `xpcall`, `table.sort`, the pure
-  library) are left out: it runs for real. Debugger functions are never probed.
+  `setmetatable` with a method, anything. Builtins that call the function right
+  away anyway (`pcall`, `xpcall`, `table.sort`, the pure library) are left out:
+  it runs for real. Debugger functions are never probed. **A function handed to
+  an instance** (`signal:Connect`, `BindAction`, ...) follows
+  [instance tracing](#instance-tracing-and-sc-symbolic-events) (2026-10-16):
+  probed only where its registration is C-symbolic — the instance is in `game`
+  or came from a C-symbolic event — deferred until then when the program made
+  the instance out of `game`, and never otherwise.
 - **Nesting.** A callback registered inside a probe is probed in turn, inside
   it, `cb_nested_max` levels deep (`-1`: only the ones the run registers);
   past that it is left alone. A jump inside a probe is explored
@@ -3854,6 +4018,7 @@ apart, one program per thread; `clear(LX)` starts the numbering again.
 | `real` | an instruction run in real mode ([`vmexit`](#symbolicvmexitlx--was-it-already--symbolicvmenterlx--was-it)) |
 | `skipped`, `plumbing`, `hoststore` | a stubbed call; a builtin the VM moved vregs with; a store a C `__newindex` received |
 | `inverted` | for a jcc: the jcc callback inverted it (`"!"`), so `taken` is the side the program was not going to take |
+| `sc`, `shadow` | an entry an [SC-symbolic event](#instance-tracing-and-sc-symbolic-events) output: its id, and whether it is still a shadow (left out of `decompile`) or was C-symbolized |
 
 `payload` is the instruction as annotated assembly
 (`ADD R8 R9 R10 ; + #3, #4`) or, with format 0, its bytes (4, or 8 for a
@@ -4152,7 +4317,8 @@ callee's code (which follows it in the log, as the callee ran).
 | `symbolic-cbsinks` | virtual functions handed to `setfenv`, `table.insert`, `debug.info` and `coroutine.wrap`: only the one `coroutine.wrap` keeps is probed (O5) |
 | `symbolic-pathmemory` | a failed key check's other side explored whole under `pathmemory = 256 MB`: the side that only makes garbage and the side that keeps every table both return (its history goes to disk), the side that keeps 10 KB strings ends `memory` (the Lua heap); a 40,000-step chain walked back whole; with 8 MB of history (stored and read back) and with 4 GB (nothing stored) the same entries are C-symbolized in the same order |
 | `symbolic-vip` | a toy VM whose JLT reads its destination from a jump table, its `vip` local named with `symbolic.vip`: every write goes to the callback (49), the first JLT's write is a C-symbolic event whose output is the callback (`symbolic_data` in `csymcb`'s shape, the write first; `register_history` its pathway, the same tables; the locals named; what the `rshift` call already output linked by seq, not walked), and what a callback was handed is eliminated (no entry handed twice, each of the 26 increments one entry); `{6, "R[1] >= R[3]"}` lists the path that sets R1 to 99 and returns under `if not (R[1] >= R[3]) then` while the control `{4, ...}` loops; `vip_nested_max` -1, 1 and 0 ask as deep as they may; `symbolic.jcc`'s `vip_nested_max` asks about the writes on a jump's side; bad arguments raise |
-| `symbolic-cbhistory` | the jcc callback is handed each jump's walk (the jump first, the R[1] it read, the constant it compared) and explores only the one against `"secret"`; the callbacks callback is handed each `Connect` call's walk with the function fourth, runs the first with `true, 7` and declines the second with `false`; nothing is handed twice |
+| `symbolic-cbhistory` | the jcc callback is handed each jump's walk (the jump first, the R[1] it read, the constant it compared) and explores only the one against `"secret"`; the callbacks callback is handed each `Connect` call's walk (a BindableEvent made in workspace, so each is a C-symbolic registration) with the function fourth, runs the first with `true, 7` and declines the second with `false`; nothing is handed twice |
+| `symbolic-instances` | instance tracing, one block per rule: made in game (C), never in game (left out), parented later and a subtree (C-symbolized in place), a Connect deferred until its instance reaches game (resurfaced before what came after it) and one in game probed at once, a vwrite depending on an SC creation, a query (no event) and an effect (an event), a remote out of game (nothing), `hookfunction(print, ...)` (C, probed); listings mark SC entries; the control with `instances = false` has none of it and probes every Connect |
 | `roblox-property-signals` | without the debugger: a same-value write fires neither `Changed` nor the property's signal; a handler re-setting a new value runs 80 times, then Roblox's re-entrancy error; Infinite Yield's enableshiftlock ends |
 | `symbolic-globals` | every descriptor type parses; a declared global through `GETGLOBAL`/`SETGLOBAL`, the environment table, `rawget`/`rawset` and `GETIMPORT`; `vcontext_update` moving it and `nil` voiding it |
 | `symbolic-rollback` | explorations leave the program byte-identical to a run with no debugger |
@@ -4169,6 +4335,8 @@ callee's code (which follows it in the log, as the callee ran).
 | `symbolic-threadout` | one program per thread: two coroutines resumed a virtual instruction at a time and the main thread each decompile to their own program, whole, in order and alone, and `symbolized()` tags the same entries with the same number |
 | `symbolic-tsymreset` | `tsym_reset`: a print of a value read from the context is an event before it and not after it (a register and a table slot), a fresh read of the context is T-sym again, and a coroutine's T-symbols outlive the main thread's reset; the control run keeps all four |
 | `debugger-interrupt` | `xdebug.interrupt`: nothing stops until the asking callback returns; `nil` stops the running thread first, then each suspended coroutine and the parked task where it waits; a local written in a suspended thread's interrupt is what it sees when resumed, and its `exit()` unwinds it when it next runs |
+| `debugger-firesignal` | `fire_signal` from a calls monitor (a debugger callback) on a BindableEvent's `Event` and a `GetPropertyChangedSignal("Name")`: a wrong value raises naming its type; nothing runs before the callback returns; then the parked `Wait()` wakes and the handler runs with the arguments on its own thread; the engine lists the handler's statements (the executor's `firesignal` from the same callback: nothing listed) |
+| `debugger-firesignal-nesting` | `fire_signal` from a 5 ms clock timer, usually inside the previous fire's handler, for 2 seconds: every handler's traceback is one line deep, and the run lasts |
 | `debugger-readonlyprop` | `set_readonly_property` on `game.PlaceId`, `ClassName`, `Name` and a member that does not exist reads what was set until the script's own write, which fires `Changed`; a refused write leaves the value set; a wrong target raises |
 | `debugger-addmembers` | `add_method`, `add_property` and `add_class`: an added method is a C function under its own name, the more derived class's wins, a removed one is not a member, it raises what its callback raises; a read-only property refuses with the client's message, a writable one fires `Changed` and its own signal (not for the value it holds), `Clone` carries it; a class of the host's is an Instance with every Instance member and its own; the same under `--executor` and `--roblox`; without the setup none exists |
 | `debugger-selfdisconnect` | a `calls` monitor that disconnects itself with another registered after it (D2: a segfault), one that disconnects a later registration and connects a new one, and an `error` monitor that disconnects itself: the walk skips nothing, a disconnected registration never fires again, a connected one is live from the next call |

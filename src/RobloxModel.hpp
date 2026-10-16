@@ -221,6 +221,10 @@ public:
 
     void setEventSink(EventSink sink);
     void emit(ModelEvent event) const;
+    // The id the next instance made will have (ids only grow): one made after
+    // this was read has at least this id. The symbolic engine's instance
+    // tracing tells a call that made an instance by it.
+    [[nodiscard]] std::uint64_t nextInstanceId() const noexcept { return nextId_; }
     void attachRoots(const std::vector<std::shared_ptr<Instance>>& roots, const std::shared_ptr<Instance>& parent);
 
     [[nodiscard]] static bool classIsA(std::string_view className, std::string_view target);

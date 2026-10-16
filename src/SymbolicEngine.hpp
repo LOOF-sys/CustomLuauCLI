@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <string>
 
 struct lua_State;
 
@@ -63,4 +65,42 @@ struct JccView
 [[nodiscard]] JccView currentJcc(lua_State* L);
 
 [[nodiscard]] bool isConditionalJump(int opcode) noexcept;
+
+// *** INSTANCE TRACING. *** (owner, 2026-10-16) What the Roblox environment
+// answers the engine about its instances, so an operation on one is an event
+// by what it does to the DataModel rather than by its T-symbols: C-symbolic
+// when the instance is in `game`, SC-symbolic (shadow-concrete) while one the
+// program made is not. Instances are the environment's own shared pointers,
+// opaque here. See docs/DEBUGGER.md, "Instance tracing".
+struct InstanceOracle
+{
+    // The metatables of an Instance userdata and of an RBXScriptSignal (the
+    // tables themselves, compared by address).
+    const void* instanceMetatable = nullptr;
+    const void* signalMetatable = nullptr;
+    // An Instance userdata's block -> its instance; a signal's -> the
+    // instance it belongs to, and its name in `signal`. Empty when gone.
+    std::shared_ptr<void> (*instanceOf)(void* block) = nullptr;
+    std::shared_ptr<void> (*signalOf)(void* block, std::string* signal) = nullptr;
+    std::uint64_t (*idOf)(const void* instance) = nullptr;
+    // The id the next instance made will have: one made during a call has
+    // at least the id answered before it.
+    std::uint64_t (*nextId)() = nullptr;
+    // Whether the instance is `game` or descends from it.
+    bool (*underGame)(const void* instance) = nullptr;
+    // Whether `instance` is `ancestor` or descends from it.
+    bool (*within)(const void* instance, const void* ancestor) = nullptr;
+    // Whether `function` is still connected to the instance's signal
+    // `member` (signal), or still its callback member `member` (OnInvoke...).
+    bool (*connected)(lua_State* L, const void* instance, const std::string& member, bool signal, const void* function) = nullptr;
+    // The C function behind Instance.new.
+    int (*instanceNew)(lua_State* L) = nullptr;
+};
+void setInstanceOracle(const InstanceOracle* oracle) noexcept;
+
+// The environment's DataModel changed: a ModelEventType (by its order in
+// RobloxModel.hpp) on `instance`, with `related` the child added or removed,
+// the new parent, ... Kept for the engine to classify what the running
+// instruction did, and to see an instance it watches reach `game`.
+void noteModelEvent(int type, const std::shared_ptr<void>& instance, const std::shared_ptr<void>& related);
 } // namespace roblox::symbolic

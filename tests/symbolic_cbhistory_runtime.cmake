@@ -8,13 +8,15 @@
 # instructions in csymcb's shape, the event first, and the pathway, the same
 # tables, every index naming what it says.
 #
-# tests/fixtures/symbolic_cbhistory_guest.lua hands two functions to a
-# BindableEvent's Connect and takes two symbolic jumps on R[1].
+# tests/fixtures/symbolic_cbhistory_guest.lua hands two functions to the
+# Connect of a BindableEvent made in workspace (so each Connect is a C-symbolic
+# registration: instance tracing, 2026-10-16) and takes two symbolic jumps on
+# R[1].
 #   - the jcc callback reads, from what it is handed, that each jump compares
 #     R[1] (a vread in the walk) with a constant, and explores only the one
 #     against "secret": one jump explored of two;
-#   - the callbacks callback is handed each Connect call (not an event: its
-#     walk is captured and let go) with the function fourth, runs the first
+#   - the callbacks callback is handed each Connect call (an event: a copy
+#     of its walk) with the function fourth, runs the first
 #     with an argument (true, 7) and declines the second (false): one probe of
 #     two;
 #   - nothing is handed twice: what a callback was handed is used up.

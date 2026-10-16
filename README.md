@@ -203,7 +203,11 @@ walk's branch there, and `symbolic.options(LX, { tsym_transfers = n,
 tsym_csymlimit = n })` with `symbolic.tsym_status(LX, ...)` bound how far a
 T-symbol spreads. `xdebug.set_readonly_property(instance, member, value)` sets
 any member, `xdebug.add_method` / `add_property` / `add_class` add members and
-classes, and
+classes, `xdebug.fire_signal(signal, ...)` fires a signal at the scheduler's
+next step where the engine sees its handlers, instance tracing makes an
+operation on an Instance an event by what it does to the DataModel (C-symbolic
+in `game`, SC-symbolic -- output but left out of `decompile` until something
+depends on it or it reaches `game` -- out of it), and
 `xdebug.interrupt(thread | nil, cb)` stops one thread or all of them, wherever
 each stands, once the calling callback returns.
 

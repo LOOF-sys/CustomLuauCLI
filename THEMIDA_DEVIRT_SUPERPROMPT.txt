@@ -1,0 +1,958 @@
+================================================================================
+ SUPER PROMPT: A NATIVE SYMBOLIC DEVIRTUALIZER FOR THEMIDA ON QEMU x86-64
+================================================================================
+
+You are building, inside QEMU, an analysis engine that devirtualizes code
+protected by Themida (Oreans; its virtualizer is the same technology as Oreans'
+Code Virtualizer). Everything below comes from a design that already works.
+It is a symbolic-execution devirtualizer embedded natively in a Luau runtime
+(CustomLuauCLI), which recovered whole programs from Luraph, IronBrew and
+Prometheus virtual machines. Every idea in it was stated in terms of Luau
+registers and tables. The owner's point is that all of it translates to
+machine code: Luau registers become x86-64 registers, tables and buffers
+become memory, C closures become native or OS functions, and Roblox instances
+become OS objects.
+
+Your job is that translation, implemented natively, then pointed at Themida.
+
+Scope: analyze binaries you are authorized to analyze (your own builds,
+malware samples, research corpora). The goal is recovering virtualized program
+logic for analysis. It is not removing licensing from software you don't own.
+
+--------------------------------------------------------------------------------
+ 0. HOUSE RULES (the owner's, carried over verbatim in spirit)
+--------------------------------------------------------------------------------
+
+1. Never modify the protected sample. Analyze it only through the
+   instrumentation layer. You may disassemble, dump or reformat a copy to READ
+   it, but always RUN the original. Patching it trips its integrity checks
+   (Themida checksums its own code), and then you are studying a different
+   program.
+
+2. The analysis must be invisible to the guest. The guest (the protected
+   program and everything it can observe) must not be able to detect the host
+   (the emulator, the engine and the controller script). Concretely:
+   - no software breakpoints;
+   - no bytes patched in guest memory;
+   - no extra threads or allocations in the guest;
+   - no guest-visible debug registers;
+   - no guest-visible change in exception behavior;
+   - CPUID, MSRs, timing, device names and firmware strings answer like real
+     hardware (section 2).
+   The protected program is "the guest attacking the host". Any detection path
+   you find, you fix.
+
+3. The engine is native. It runs inside the emulator, on every guest
+   instruction, in C/C++. It is not a Python or Lua harness fed by per-event
+   callbacks over a debug stub. Host callbacks exist for decisions, not for
+   per-instruction work. That is where the speed comes from.
+
+4. Never trade visibility for speed. Single-stepping and full guest-state
+   access are what make the analysis possible. Debugged runs get the time
+   they need; a timing budget measured with no instrumentation is meaningless.
+
+5. Verify, don't assume:
+   - Every feature gets a toy that exercises it and a regression test. Before
+     trusting a test, check it can discriminate: run the known-correct answer
+     and a known-wrong answer through it.
+   - A result that looks "wrong" may be the real hardware's or OS's behavior.
+     Compare with real hardware or a real OS before "fixing" it.
+   - One surface is not a rule: before generalizing, check the corpus isn't
+     one shape repeated.
+   - A captured log that ends abruptly is a truncated log, not a finding.
+   - When fixing an issue's first error reveals the next, follow the chain
+     for one sample before widening the survey.
+
+6. Document every routine:
+   - its purpose;
+   - what it does internally;
+   - whether it exists for undetectability.
+   Treat the docs as untested code: run every documented claim against the
+   binary.
+
+7. Bound every run with a timeout and a memory guard. Never kill a run you
+   didn't start. Clean up your own spill files.
+
+--------------------------------------------------------------------------------
+ 1. VOCABULARY (x86-64 translation)
+--------------------------------------------------------------------------------
+
+guest
+    The emulated machine and the protected program in it.
+
+host
+    The emulator, the engine and the controller script (the "debugger
+    script") that drives the engine.
+
+VM
+    The protector's virtual machine:
+    - an interpreter loop, or threaded handlers, that fetches virtual
+      instructions (bytecode) through a virtual instruction pointer (VIP);
+    - decodes them, often with rolling decryption keys;
+    - dispatches each through a handler table (typically an indirect jmp/call
+      through a table indexed by a decoded opcode);
+    - mutates a virtual context.
+
+vreg
+    A virtual register: a location the VM uses as one register of the
+    virtual program. On x86-64 a vreg is one of:
+    - a native register ("rbx", "xmm3");
+    - a memory slot { address, width }: usually an offset in the VM context
+      block, e.g. { ctx + 0x38, 8 };
+    - a memory slot relative to a base held somewhere: { base_reg, offset,
+      width } or { [mem], offset, width }.
+    The engine must accept all of these, and must follow them when the VM
+    moves them (vregs_update).
+
+vcontext
+    The VM's whole virtual state, declared as containers, so every slot in
+    them is a vreg:
+    - "container": a memory range { base, size } (the VM context block, the
+      virtual stack), or the range a register points at;
+    - "register": a native register IS a vreg;
+    - "slot": one { address, width };
+    - "global": a fixed address the program treats as a global (an IAT
+      slot, a .data variable), however the code reaches it;
+    - "code": the VM's bytecode / operand arrays. A read of a "code"
+      container is a CONSTANT: no T-symbol, no history behind it. A write
+      into it (self-patching, lazily decrypted bytecode) is a patch, kept as
+      no symbol. "code" is not virtual context: reads are not vreads and
+      writes are not vwrites. (Luraph patched its own opcodes and constants;
+      without "code", dispatch turned symbolic and decrypted constants read
+      as registers. Themida's encrypted, rolling-key bytecode will need the
+      same treatment.)
+
+VIP
+    The virtual instruction pointer: the register or memory slot holding the
+    position in the bytecode. Declared separately (symbolic.vip), never as a
+    vreg. Passing the VIP to vregs floods the output with handler junk.
+
+vpc / vfunction
+    Per output entry, the VIP value and the virtual function identity at the
+    time it ran (symbol info). Attach them with a "vpc rule": the location
+    of the VIP, and optionally of the current virtual function.
+
+LX
+    VM nesting level. L1 is the outermost VM; LX+1 is a VM interpreted
+    inside LX's virtual program. Each level is its own engine.
+
+T-sym (transparent symbol)
+    Taint-like status meaning "this value was computed from virtual state".
+
+C-sym (concrete symbolization)
+    The event that writes devirtualized instructions to the output.
+
+SC-sym (shadow-concrete)
+    An event that would be C-symbolic once a later condition holds (section 8).
+
+register history
+    The full, indexed write history of every register, memory slot and flag.
+    Combined with the C-sym walk over it, it IS the extraction (section 4).
+
+--------------------------------------------------------------------------------
+ 2. THE PLATFORM: QEMU x86-64, ANY INITIAL CONTEXT
+--------------------------------------------------------------------------------
+
+Recommended base: qemu-system-x86_64 with TCG (not KVM: you need instruction-
+level instrumentation), running a real Windows x64 guest, with the engine
+built into QEMU. Use either:
+  (a) a TCG plugin, using the plugin API for:
+      - translation-time instruction inspection;
+      - per-instruction exec callbacks;
+      - memory access callbacks;
+      - register/memory reads (recent QEMU versions);
+  (b) or patches in accel/tcg and target/i386, wherever the plugin API can't
+      do what is needed: register/memory WRITES, forcing values, inverting a
+      jump, fast snapshot/rollback, or invalidating translated blocks after a
+      rollback.
+Check what your QEMU version's plugin API offers before you design around it.
+A user-mode Windows emulator (Qiling/Unicorn, which are QEMU-derived) is an
+option for unit tests and toy VMs. Themida's anti-emulation will probably
+catch an incomplete Windows emulation, so the real target runs under full
+system emulation.
+
+Initial context: the engine must start from ANY of these:
+- a fresh boot plus launching the target (take a QEMU snapshot at process
+  creation, at the entry point, and at the first VM entry, so each run
+  restarts in seconds);
+- a saved full-system snapshot;
+- a raw context: memory images (a dump, a minidump) plus a register file,
+  loaded into a minimal harness; this is the mode for toys and unit tests;
+- a mid-run attach: enable the engine at any instruction. History starts
+  when the engine is enabled.
+
+Process and thread identity (system mode):
+- restrict tracing to the target process: CR3, CPL 3 user-mode code;
+- a thread is the TEB (GS base in x64 user mode; TEB.Self at gs:[0x30],
+  PEB at gs:[0x60]);
+- every guest thread has its own engine state and its own output table
+  (section 9);
+- kernel code is not traced unless you choose to. A syscall is a native
+  call (section 6).
+
+Invisibility and determinism (rule 2), as a checklist to verify and harden:
+- CPUID:
+  - no hypervisor bit (leaf 1, ECX bit 31);
+  - no "TCGTCGTCGTCG" or other hypervisor vendor leaves (0x40000000+);
+  - real model and brand strings.
+- Time:
+  - RDTSC, RDTSCP, QueryPerformanceCounter and GetTickCount advance
+    plausibly against guest work, not host work;
+  - make guest time deterministic (instruction-count based, as QEMU's icount
+    is), so the engine's cost is invisible;
+  - a loader that times a file write/read round trip can still notice an
+    expensive engine: enable the engine late, at the code you care about.
+- Firmware and devices: no QEMU/BOCHS/SeaBIOS strings in firmware, ACPI,
+  SMBIOS, disk/NIC/PCI ids, MAC prefixes or registry device keys.
+- Debugging artifacts:
+  - none of PEB.BeingDebugged, NtGlobalFlag or heap debug flags;
+  - no debug port or debug object (NtQueryInformationProcess);
+  - DR0-DR7 read as never set;
+  - single-step and trap flag behavior exactly as on hardware;
+  - INT 2D / INT 3 / ICEBP semantics native;
+  - no 0xCC anywhere (the engine never writes guest memory).
+- Code checksums: since nothing is patched, integrity checks pass.
+
+Guest/host separation (the D1/D5/D7 lessons):
+- The host's own memory, allocations, garbage and stack never live in the
+  guest or change it. The engine allocates nothing in guest RAM and uses no
+  guest stack.
+- The host's call depth never counts against guest limits. The guest's
+  limits stay exact; the host's own are generous.
+- Never hold a raw pointer into guest-adjacent state (a CPU state struct, a
+  translation block, a stack frame) across a host callback that can grow or
+  move it. Re-fetch after every callback.
+
+--------------------------------------------------------------------------------
+ 3. THE HOST API (the controller script's view)
+--------------------------------------------------------------------------------
+
+Embed a scripting language in the host (Lua is what the original uses;
+Python is fine) and expose two tables.
+
+`dbg` (the original's `xdebug`): stops and guest state.
+
+dbg.connect(kind, cb, ...) -> registration; dbg.disconnect(registration)
+  kinds:
+  - "step": every instruction (expensive; use sparingly);
+  - "calls" on a function address (and "monitor", which also catches
+    errors/exceptions);
+  - "memory" read/write watch on { address, width };
+  - "operation" watch on an instruction class: "jcc", "call", "ret",
+    "syscall", "indirect";
+  - "timer": ("clock", ms) or ("count", instructions). It fires after all
+    other events of the instruction were delivered; use it to end endless
+    runs;
+  - "exception" (first-chance, with the guest's own handlers still running
+    as on hardware).
+  Every callback receives `context`:
+  - thread, rip, the instruction's bytes and text;
+  - the registers (read/write);
+  - memory read/write helpers;
+  - the current symbolic state of each register;
+  - resume / skip / redirect.
+  Disconnecting a registration from inside its own callback must be safe.
+  Iterate a copy of the registration list.
+
+dbg.hook(address, cb)
+  An INVISIBLE hook: implemented at translation time, so no guest byte
+  changes. The hook body runs on the host. A forwarding hook must add no
+  guest stack frame and must not leak its existence through stack walks,
+  exceptions, return addresses or timing.
+
+dbg.read / dbg.write
+  Guest memory and registers, MSRs, CPUID answers.
+
+dbg.set_forced_value(location, value)
+  Make reads of a memory slot, CPUID leaf, MSR or time source answer
+  `value` until the guest writes it itself. This is the original's
+  set_readonly_property: the checks a sample makes against its environment.
+
+dbg.add_api(module!function, cb) / dbg.add_object(...)
+  The host models OS functionality the guest expects but the image lacks,
+  natively, so no guest-visible hooks are needed. This is the original's
+  add_method / add_property / add_class.
+
+dbg.inject(event, ...)
+  Deliver an asynchronous OS event to the guest: a window message, an APC,
+  a timer expiry, a signal. It is delivered at the guest's next scheduler-
+  safe point, never mid-instruction and never nested inside the current
+  handler, so the engine sees the handler as the guest's own code. This is
+  the original's fire_signal. Delivering it inside the host callback would
+  make the handler host traffic the engine cannot see; that was measured:
+  0 instructions, nothing symbolized.
+
+dbg.interrupt(thread | nil, cb)
+  Once the calling callback returns, stop that thread (nil: every thread,
+  the caller included) wherever it stands and call cb(context) there.
+
+dbg.fend(cb) / dbg.fexit(reason)
+  fend registers a callback for the end of the whole run. fexit interrupts
+  and suspends every thread, runs the fend callbacks (where you call
+  decompile and write files), then ends the run.
+
+--------------------------------------------------------------------------------
+ 4. REGISTER HISTORY: THE EXTRACTION ITSELF
+--------------------------------------------------------------------------------
+
+History is never optional. It starts when the engine is enabled and is
+cleared when it is disabled, so the junk of the VM's entry is never in it.
+Without it nothing past a T-sym is recovered.
+
+Every write to every location creates a history entry ("node"). This covers
+GPRs, partial registers, RFLAGS bits, XMM/YMM lanes and memory, whether
+T-sym or not. Locations:
+
+registers
+    Every GPR, RIP-relative effects, RFLAGS per flag (CF, ZF, SF, OF, PF and
+    AF are separate locations: a jcc reads only the flags it tests), and
+    vector lanes. Partial writes follow x86-64 semantics:
+    - writing EAX zero-extends into RAX: a new full write;
+    - writing AX, AL or AH merges: the new entry has the old full value as
+      an input.
+
+memory
+    History per written slot, not per object. A write of width w at address
+    a is one entry covering [a, a+w). A later read of any byte range finds
+    the write(s) that produced those bytes, possibly several, merged. "An
+    entire object having history" was rejected as fundamentally wrong;
+    `table[index]` is the unit, and on x86-64 the unit is the byte range.
+
+flags
+    History like registers. cmp/test/arith set them; jcc, setcc, cmovcc,
+    adc and sbb read them.
+
+The string format the history renders as (the owner's own notation, in x64
+terms):
+
+    operation(operands)[history index]{reference count}
+
+where an operand is a constant, `reg[index]`, `mem[address][index]` or a
+call. For example:
+
+    rax: mov(0)[0]{1} -> mov(rbx[1])[1]{0} -> xor(r14[3])[2]{0}
+         -> mov(mem[0x7ff6a010][3])[3]{0}
+    mem[0x7ff6a010]: mov(rcx[13])[0]{1}
+    rax: mov(0)[0] -> call(user32!MessageBoxW[...], rcx[4], rdx[6], r8[17], r9[19])[1]
+
+- The history index is the location's write counter. Every operand names
+  the exact state (index) of what it read, so the order of everything that
+  contributed is exact.
+- Every node records:
+  - its instruction (address and AOB, the instruction's bytes);
+  - its operation;
+  - its operands, each with its source node;
+  - its symbol info: thread, VIP and vfunction, frame, scope (section 5),
+    level.
+
+Reference counting and pruning (keep history finite):
+- Every node has a small saturating reference count: the number of later
+  nodes and live locations that name it.
+- When a location is overwritten, check the node it held. If its count is 0
+  and it is not the most recent write, it contributed nothing: free it, and
+  decrement each node it read. Cascade until a count stays above 0.
+- Example: rax: mov(0)[0]{1} -> xor(rax[0])[1]{0} -> mov(0)[2]{0}. The
+  final mov(0) makes [1] unreferenced, so [1] goes, then [0].
+- Long chains of dead computation vanish at the moment their last reference
+  dies; live chains are untouched.
+
+Storage budgets (all host-side):
+- History store: 1.4 GB in memory, a 100 MB disk write buffer and a 100 MB
+  read-in cache. The oldest history spills to disk in segments and comes
+  back when a walk reaches it. A walk that meets spilled history waits for
+  it, and walks it in the same order it would in memory (one work stack for
+  in-memory and on-disk steps). The output must not depend on what was on
+  disk.
+- Output store: the same budgets.
+- Every other large host store: the same.
+- Free slots are given back past the budget; indexes go to disk too.
+- An explored path collects and spills like the run, with its snapshot and
+  journals as roots.
+
+THE C-SYM WALK (how output is produced):
+- When a C-symbolic event happens (section 6), walk its node's operands
+  back:
+  - for a T-sym operand, follow its symbol;
+  - for a concrete operand, follow the history of the location it was read
+    from;
+  - recurse depth-first through every branch until every path reaches an
+    origin: a constant, a value with no history, or a node already walked.
+- Every node walked is emitted to the output in walk order and marked
+  C-symbolized.
+- C-symbolized history is not used again. The links behind every walked
+  node are cut, so a later walk that reaches one stops there, and that
+  branch is let go. Only the walked branches are erased; the rest of each
+  location's history stays.
+  Example: rax: mov(0)[0] -> mov(123)[1] and rbx: mov(rax[0])[0]. An event
+  using rax[1] erases rax[1] only; rbx's history through rax[0] is intact.
+- With a level's csymcb callback registered, the walk's pathway is handed to
+  the callback first; it is erased after the callback returns.
+- History horizon: an optional cap on how far back an UNWALKED chain is
+  kept (maxhistory). Cut the tail of every chain over the limit, not only
+  the deepest input; a "cut only the deepest" bug stalled the engine on a
+  live accumulator.
+
+T-sym guides, history decides reach: T-sym tells the engine which values are
+virtual (and so which events happen); history decides what the event's
+output contains.
+
+--------------------------------------------------------------------------------
+ 5. T-SYMBOLIZATION
+--------------------------------------------------------------------------------
+
+Origin: every read of a vreg or vcontext slot (a "vread") creates a fresh
+T-symbol.
+
+Propagation: through every instruction, branching. If any input is T-sym,
+the output is T-sym:
+- mov rax, rbx: rbx T-sym makes rax T-sym;
+- lea rax, [rbx+rcx*8]: either input T-sym makes rax T-sym;
+- loads through a T-sym address: a T-sym pointer makes the loaded value
+  T-sym. This is the VM reading the virtual stack or a decoded operand;
+- stores into undeclared memory: the slot takes the value's T-symbol.
+  Storage is never an event (see below);
+- flags written by an instruction with a T-sym input are T-sym;
+- implicit operands count:
+  - push/pop and RSP;
+  - mul/div (RDX:RAX);
+  - shifts by CL;
+  - rep movs/stos (RSI, RDI, RCX);
+  - cmpxchg, xchg, cmovcc and setcc (the condition is an input);
+  - adc/sbb (CF).
+
+Precedence: T-sym is not single-layered. A newer vread's symbol, or the
+source's symbol, takes precedence over what the destination held. A
+location carries one current symbol.
+
+Storage is never an event: memory, tables or buffers not declared as
+vcontext are storage. A store moves the value's T-symbol into the slot and
+records the slot's history. Only a write into a DECLARED vreg/vcontext slot
+(a vwrite) is C-symbolic.
+
+Limits (to cut junk from VMs that pump vregs through their own machinery):
+- tsym_transfers=n: a T-symbol can be transferred (made into a new T-symbol
+  by an operation that places it in a container) at most n times. The
+  counter is copied, decremented, to the new symbol. A value moved as it is
+  keeps its limits. 0 means no limit.
+- tsym_csymlimit=n: a T-symbol loses its status after taking part in n
+  C-symbolic events. 0 means no limit.
+- A vread always starts fresh, with the option's limits.
+- tsym_status(LX, location, nil | {csymlimit, transfers}): read or set one
+  symbol's limits.
+- tsym_remove(LX, location): that location is no longer virtual context at
+  this level.
+- tsym_reset(LX): forget the CURRENT THREAD's T-symbols at this level, for
+  when a second VM starts on a thread that ran a first one.
+
+Pitfall the owner raised: a VM can load every vreg, feed them all into one
+big formatting or hashing routine, and turn half the program into
+"computed from virtual state". Use the limits, history_void and
+history_forget, and real mode, to cut that.
+
+Manual origins: symbolize(mode) at a stop symbolizes the stopped
+instruction:
+    0  T-sym the instruction, registers not T-sym
+    1  C-sym it, registers not T-sym
+    2  T-sym, every register it touches T-sym
+    3  C-sym, every register it touches T-sym
+
+--------------------------------------------------------------------------------
+ 6. C-SYMBOLIC EVENTS
+--------------------------------------------------------------------------------
+
+An instruction is a C-symbolic event when:
+
+(a) It writes a declared vreg or vcontext slot (a vwrite). This happens
+    whatever the value; even a constant written into a vreg is one.
+(b) It calls native code with at least one T-sym register, including the
+    callee address. "Native" is the analog of Luau's C closures: code
+    outside the VM and outside the protected program's own virtualized
+    code:
+    - OS APIs (calls or jumps into system modules, through IAT slots, or
+      into Themida's API-wrapper thunks, which resolve to an API);
+    - syscall/sysenter (RAX is the service number; the arguments are R10,
+      RDX, R8, R9 and the stack);
+    - a call through a pointer the program got from GetProcAddress or a
+      PEB walk.
+    The arguments are the Windows x64 convention:
+    - RCX, RDX, R8, R9, XMM0-3;
+    - stack arguments above the 32-byte shadow space;
+    - a call event's operands are the callee and every argument location
+      in the state it was passed in;
+    - the result (RAX, XMM0) is the call's result.
+    Modes:
+    - "c" (default): a native call with at least one T-sym register;
+    - "symbolic": any call with a T-sym register;
+    - "all": every native call.
+    A call into the VM's own code is not an event. It is transparent:
+    values flow through its arguments and returns, and it reaches the
+    output only as part of a later event's history.
+(c) A redirect hook of a function the system exports is ALWAYS C-symbolic,
+    T-syms or not, because nothing else would ever surface it. That covers:
+    - a write into the IAT/EAT;
+    - a write into a system module's code (an inline hook);
+    - VEH/SEH registration that redirects;
+    - SetWindowsHookEx.
+    The installed hook function is then probed (section 7) by EVERY level's
+    callbacks handler. (In the original: hookfunction(print, f) has no `old`
+    a vwrite could hold, so it was made C-symbolic by default, with f
+    probed. A hook of the guest's OWN function is symbolized normally.)
+(d) Real mode (section 11): every instruction is an event.
+(e) Not an event by default: a conditional jump.
+    - There is no way to know whether a jcc is a real program branch or VM
+      noise, so a T-sym jcc gets an indicator in the output, not a
+      statement.
+    - Its taken/untaken side is recorded.
+    - Its other side can be explored (section 7).
+
+The output: the C-sym output is per thread and ordered by emission, with no
+dedupe by address. A VM dispatcher runs the same handler address for every
+virtual instruction, so "one entry per address" destroyed critical output.
+That was a real bug; never reintroduce it.
+
+An entry stores:
+- the instruction's AOB (bytes);
+- its address;
+- its symbol info: thread, VIP and vfunction, the scope it ran in (the
+  jcc whose outcome led to it, and the first instruction of that scope),
+  frame, level, exploration id;
+- its operands' sources (entry seq numbers, or rendered constants);
+- the event's root flag.
+Disassembly text is derived from the bytes when someone asks for it. Do not
+store strings per entry; that was 700 bytes per entry.
+
+A register is named by what it means. In the original, a register was named
+by its local variable. On x86-64 there are no locals, so name a vreg by its
+declared label and offset ("ctx+0x38", "vR3"). Every entry's operands index
+into the walk's own history table.
+
+Per level, the C-sym callback: csymcb(LX, cb).
+- cb(context, symbolic_data) is called after the instruction's C-sym walks
+  are complete, BEFORE the walked history is erased.
+- symbolic_data has:
+  - the new entries, as strings, as bytes, and as one concatenated code
+    buffer with each entry's offset;
+  - each entry's info;
+  - the events;
+  - each walk's exact pathway, each step with its status.
+- After the callback returns, the walked history is let go.
+- This is how you find the NEXT level's context: an L1 vwrite of the
+  routine that builds the L2 VM's register file tells you exactly where
+  L2's vregs live.
+
+csymlist(LX, {from, to} | last) lists output entries, for a callback that
+must inspect what just surfaced.
+
+--------------------------------------------------------------------------------
+ 7. EXPLORATION: JCC, CALLBACKS, VIP, ALL ON ROLLBACK PATHS
+--------------------------------------------------------------------------------
+
+A path explores code the run did not take, then puts EVERYTHING back. You
+need a whole-guest snapshot that is fast:
+- CPU state for the thread;
+- a write journal of guest RAM (old bytes on first write per path);
+- the engine's own journals: shadows, history slots, T-sym limits, VIP
+  stamps;
+- on rollback, restore and invalidate the translated blocks over restored
+  bytes. Themida decrypts code at run time, so self-modifying code is
+  normal.
+Paths nest; each journals only its own writes and is rolled back before its
+parent continues.
+
+A path does nothing that leaves the guest:
+- port I/O, MMIO, syscalls into the kernel and device effects are skipped
+  (stubbed: the call returns a neutral value and is marked "skipped") or
+  abort the path. This is the skipimpure option;
+- a host-declared "pure" list may run;
+- a path ends on an error or exception, on its instruction limit, or on its
+  memory budget (pathmemory: a path that allocates fast would otherwise
+  fill the machine).
+Whatever a path C-symbolizes is kept in the output, under its exploration
+id.
+
+Nesting arguments are the same everywhere:
+    -1  none: never inside this kind of path
+     0  no limit
+     n  n levels
+An instruction limit of 0 turns that kind of exploration OFF until it is
+set again above 0. Instruction limits are never unlimited.
+
+7.1 jcc: symbolic.jcc(LX, limit, cb_nested_max, jcc_nested_max,
+    vip_nested_max, callback)
+- At every jump whose condition (flags) is T-sym, the side NOT taken is
+  run first for up to `limit` instructions, on a path. Then everything is
+  rolled back and the taken side runs for real.
+- The explored side's C-sym output is placed right after the jcc entry and
+  rendered as:
+      if not (<the condition the jcc evaluated>) then <that path> end
+  The taken side is attributed to where the jump really went.
+- Inside the path, jumps are explored jcc_nested_max levels deep,
+  callbacks cb_nested_max deep and VIP writes vip_nested_max deep; past
+  that, the path takes its jumps as they go.
+- callback(context, instructions, register_history) is asked before each
+  exploration:
+  - `instructions` and `register_history` are the jump's own C-sym walk
+    (the jump first, then what it read), in the same shape as symbolic.vip
+    hands a write (7.3). So the callback decides on exactly what was
+    compared: which vreg, which constant;
+  - the jump still goes to the output; the callback gets copies.
+  It returns:
+    true                               explore with the limits given
+    false                              don't explore
+    {limit, cb_nested, jcc_nested, vip_nested}
+                                       explore with these limits
+    "!"                                invert: take the OTHER side for real
+                                       and don't explore the side it would
+                                       have taken
+  Implement "!" by rewriting the jump's outcome for that one execution
+  (flags or RIP), and put it back immediately. This is how a failing
+  integrity or key check is passed by analysis rather than by patching.
+- Feedback from the owner's agents:
+  - a callback that retires a jump site (or an engine-side cap per site)
+    saves most of the cost; one run asked 637,578 times for 461
+    explorations;
+  - the `only` option should filter every kind of ask.
+
+7.2 callbacks: symbolic.callbacks(LX, limit, cb_nested_max,
+    jcc_nested_max, vip_nested_max, callback)
+- A function the program hands to something that keeps it, to be called
+  LATER, is probed: run on a path, on a NEW thread (an OS callback runs on
+  its own stack with nothing of the registrar on it), with the same
+  environment, up to `limit` instructions.
+- Windows analogs:
+  - CreateThread / RtlCreateUserThread start routines;
+  - TLS callbacks;
+  - VEH / SEH handlers (AddVectoredExceptionHandler);
+  - window procedures (RegisterClass, SetWindowLongPtr);
+  - SetWindowsHookEx; SetTimer; QueueUserAPC; timer-queue and threadpool
+    callbacks; fibers;
+  - CRT atexit / onexit; COM vtables handed out.
+- Things that call the function NOW are not callbacks; they are followed as
+  ordinary code paths: qsort comparators, EnumWindows with immediate
+  callbacks, the analog of pcall.
+- Whatever a probe C-symbolizes renders as the registration's argument:
+  RegisterClassW({ lpfnWndProc = function(...) <probe output> end })
+  The control flow never calls it, but the listing contains it, so the
+  whole program is devirtualized.
+- callback(context, instruction_history, register_history, func) ->
+  true | false, ...
+  - The first result says whether func runs at all: false, nil or nothing
+    means it doesn't. The rest are the arguments it is called with.
+  - instruction_history and register_history are the walk of the call that
+    registered it, as in 7.1.
+  - When the registration is itself an event, its walk went to the output
+    and the callback gets copies. When it is not, the walk is captured as
+    symbolic.vip captures (used, not output) and let go once the callback
+    has seen it. If the probe symbolizes something, the registration's own
+    entry is output.
+  - The callback may edit func's captured state or arguments before it
+    runs (in Luau: upvalues and constants).
+- Probes can be declined cheaply by inspecting the registering walk. Luraph
+  handed 10,344 internal closures to a runtime helper; the callback
+  declined them all.
+
+7.3 VIP: symbolic.vip(LX, location, execute_limit, jcc_nested_max,
+    callback_nested_max, vip_nested_max, callback)
+- A VM can branch without a native conditional jump: it computes the
+  condition arithmetically from the compared vregs (flag arithmetic, setcc,
+  masks), indexes a table or adds an offset, and writes the result to the
+  VIP. symbolic.jcc never sees that. Expect Themida-class VMs to do exactly
+  this.
+- Declare the VIP's location.
+- Every write to it is a PARTIAL C-symbolic event. The engine's own C-sym
+  walk runs exactly as for a C-sym event: same order, same history used up,
+  same pathway. But the entries go to the callback instead of the output.
+- callback(context, symbolic_data, register_history) gets:
+  - symbolic_data: the walk's instructions, in the shape csymcb gets (text,
+    AOB, per-entry info, each register's name, and each operand's index
+    into register_history);
+  - register_history: the walk's exact pathway, every step with its status;
+  - the VIP's original value and the value written.
+  It returns:
+    "ignore_jcc" or nothing   the run goes on
+    {value, "condition"}      explore this write with the VIP holding
+                              `value` instead, from the next instruction,
+                              like a jcc's other side, rendered as
+                              `if not (condition) then ... end` under a
+                              vjump entry
+- After the callback returns, the walked history is ELIMINATED, exactly as
+  after a C-sym event. Each VIP write regenerates its history; if you don't
+  erase it, every later write re-walks every earlier chain and the cost
+  explodes.
+- The callback's job is to pair each history step with its instruction,
+  reverse the operations, and decide: a plain increment (next instruction),
+  or a computed jump (then try the other target). A census of VIP
+  computation shapes over many writes separates handler-normal increments
+  from data-dependent jumps.
+
+7.4 Cost lesson (O7): a path's rollback also undoes lazily decrypted
+bytecode, so every explored side decrypts again. Themida decrypts lazily
+too. Consider keeping a path's writes to declared "code" containers across
+rollback, as decrypted bytecode is not program state.
+
+--------------------------------------------------------------------------------
+ 8. SC-SYMBOLIC (SHADOW-CONCRETE) EVENTS AND OBJECT TRACING
+--------------------------------------------------------------------------------
+
+In the original this was Roblox instance tracing. It is the last kind of
+concrete information that was not yet symbolized: identity and reachability
+of OS-level objects. Translate "instance" to an OS object or to memory, and
+"descends from game" to "reachable from the outside world".
+
+The model:
+
+- An operation that CHANGES an object the outside world can already see is
+  C-symbolic by default, T-syms or not. So is one that WAITS on or SENDS
+  through such an object.
+  Original: instance.Name = "x" on an instance under `game`;
+  WaitForChild, because it queues the thread; RemoteEvent:FireServer.
+  Windows analogs:
+  - writes through a handle to a file, registry key, pipe or socket;
+  - WriteProcessMemory into another process;
+  - SetWindowText on a shown window;
+  - the wait functions;
+  - send / InternetWriteFile.
+- A pure QUERY is not an event by default. Original: FindFirstChild,
+  Raycast. Analogs: GetFileAttributes, GetSystemMetrics, VirtualQuery. It
+  is still in history, and a vwrite of its result traces it.
+- Creating an object that is NOT yet reachable is SC-symbolic.
+  Original: Instance.new without a parent in `game`. Analogs:
+  - VirtualAlloc'd memory being filled (a decrypted payload, a reflective
+    PE image);
+  - an unmapped section;
+  - a window class not yet used;
+  - an event object no one waits on;
+  - a buffer a later API call consumes.
+  Its walk runs EXACTLY like a C-sym walk (traced, its history used up),
+  and its entries go to the output in their place, each marked with the SC
+  event's id. Until it is converted it is a SHADOW: decompile leaves it
+  out. Listings show the mark (sc = id, shadow = true/false).
+- Every change to a monitored (SC-created) object is SC-symbolic too. An
+  effect on it (a wait or send that changes no object state) is nothing.
+- SC converts to C (its entries appear in place) when any of these happen:
+  1. A C-symbolic walk reaches a node an SC walk made or used. A later event
+     depends on what it did (a vwrite of the object, an API taking its
+     handle or pointer). Then every SC event that made or used that node
+     converts, and one that converts converts the SC events its own walk
+     stopped at, so its history line is whole.
+  2. The object becomes reachable from the outside world. Original: it, or
+     an ancestor, is parented into `game` (watch parent changes and check
+     every monitored object under the moved one). Analogs:
+     - the memory is made executable and executed (VirtualProtect to RX
+       and a jump into it: the classic unpack);
+     - it is written to disk or the registry;
+     - it is passed to a syscall that publishes it;
+     - a window is shown.
+     All its SC events convert.
+- An object that was reachable before stays "C" for everything done to it
+  later, even after it is detached again.
+
+Callbacks registered on objects follow the same rule:
+- Probed only when the registration is C-symbolic: the object is reachable,
+  or came from a C-symbolic event.
+- A callback handed to a monitored object waits (deferred). When the object
+  converts, every still-registered callback is simulated in order, and its
+  registration resurfaces at the point it was made, with the generated
+  function. The output then reads registration(generated function) with no
+  continuity error.
+  Analog: a window procedure registered for a class whose window is created
+  later; a VEH installed before the code that faults is unpacked.
+- A registration on a reachable object always simulates its callback. The
+  registration is in the output, so a generated function for it is
+  required.
+- A callback handed to an object that is neither reachable nor program-made
+  is never simulated.
+
+"Global" events (object events and redirect hooks) are not tied to one VM
+level's T-symbols, so every level's handlers fire for the same event.
+Callback handlers must expect that; it is intended. The same applies to jcc.
+
+--------------------------------------------------------------------------------
+ 9. THREADS, LEVELS, REAL MODE
+--------------------------------------------------------------------------------
+
+Threads:
+- Every guest thread has its own engine state (shadows, current symbols,
+  pending instruction) and its own output table, numbered in the order
+  threads first output something.
+- decompile returns one program per thread. Interleaving threads in one log
+  destroyed block structure.
+- A thread that enters the VM but never causes a C-sym event never happened
+  as far as the output is concerned.
+- There are no thread events: a new VM thread goes through VM entry, which
+  the engine sees.
+
+Levels (nested VMs):
+- symbolic.vregs(LX, ...) and symbolic.vcontext(LX, ...) bind level LX.
+  Binding LX+1 turns on a separate engine for it.
+- Each level has its own T-sym and C-sym state and its own output; decompile
+  each level separately.
+- L1 will see L2's vreg traffic as part of L1's virtual program; that is
+  expected.
+- Register history is native at every level: the same machine history,
+  walked from that level's own events.
+- csymcb at LX is how you find LX+1's context (section 6).
+
+Rebinding:
+- vregs_update(LX, old, new) and vcontext_update(LX, type, old, new | nil):
+  for a VM that moves or swaps its registers or context. Themida allocates
+  its context per VM entry, often on the stack, so expect to rebind at
+  every VM entry.
+- Hook the VM-entry stub (invisibly) and rebind there.
+
+Real mode: symbolic.vmexit(LX) / symbolic.vmenter(LX).
+- After vmexit, every guest instruction is a C-symbolic event the moment it
+  runs, with the history its inputs had. Nothing it writes is linked into
+  history; the history indices still advance, so a later walk that reaches
+  such a write simply ends there.
+- No T-sym in real mode.
+- vmenter returns to symbolic operation.
+- Use it when the analyzer knows the VM left virtual operation and runs
+  native, possibly mutated, code. Themida mutates non-virtualized code too.
+
+--------------------------------------------------------------------------------
+ 10. CUTTING JUNK BY HAND
+--------------------------------------------------------------------------------
+
+symbolic.history_void(LX, location, mode, index | 0 | -offset_from_top)
+  Marks one history index of a location. When a walk passes it, the walk
+  still goes to the end and uses everything up, but only this surfaces:
+    mode 0   nothing of the walk
+    mode 1   the history before (farther back than) the voided write,
+             without the event
+    mode 2   the same, with the event
+  The voided write itself never surfaces.
+
+symbolic.history_forget(LX, location, index | 0 | -offset)
+  The walk stops there: nothing behind it is walked, used up or surfaced,
+  and the branch is let go. Use it at anti-symbolic-execution chokepoints.
+  On Luraph, forgetting the proto record at the closure factory cut each
+  closure's walk from 38,511 entries to the record itself.
+
+options({ only = {vfunctions...} })
+  Only activations of these virtual functions make events. Everything is
+  still tracked, so their dependencies still reach inside.
+
+--------------------------------------------------------------------------------
+ 11. RECONSTRUCTION: decompile(LX)
+--------------------------------------------------------------------------------
+
+decompile(LX) -> { [thread] = source }, { [thread] = assembly }
+- Input: the per-thread ordered C-sym output (AOB plus symbol info), minus
+  SC entries never converted.
+- Inside a VM there is no call depth; a virtual call only moves the VIP.
+  So:
+  - functions: a block of 20 or more identical instructions occurring twice
+    or more becomes a function, and each occurrence becomes a call to it;
+  - loops: identical blocks back to back, separated only by a jcc
+    indicator, fuse into a loop on that jcc's condition;
+  - explored sides: `if not (cond) then ... end`;
+  - otherwise loops stay unrolled. That is realistic, and correct.
+- Two outputs, correlated:
+  - the reconstructed program;
+  - the organized, decorated disassembly it was built from, with functions
+    and loops filtered and sorted, and line cross-references in both
+    directions.
+- For x86-64, the "source" can be:
+  - lifted C-like pseudocode (lift the devirtualized instruction stream to
+    an IR such as LLVM IR, VTIL or P-code, and feed a decompiler such as
+    Ghidra headless or RetDec);
+  - or a clean x86-64 listing of the semantic instructions per virtual
+    instruction.
+  Keep both. Credit any decompiler you embed.
+- Performance: decompile of millions of entries must stay near-linear. A
+  superlinear pass turned 5 s into 43 s, and a 5 MB round trip never
+  finished.
+
+--------------------------------------------------------------------------------
+ 12. THE THEMIDA CAMPAIGN (suggested order)
+--------------------------------------------------------------------------------
+
+Phase 0, the toys:
+- Write your own small x86-64 VMs (register-based and stack-based, with
+  encrypted bytecode, a handler table, a computed-VIP branch, mutated
+  handlers, a context block on the stack) with known programs.
+- Devirtualize them end to end.
+- Each engine feature gets a toy and a regression test, and a control that
+  proves the test discriminates.
+- Make one toy a nested VM (L2 inside L1).
+
+Phase 1, the environment:
+- Run the protected sample untouched under full-system QEMU until it
+  reaches its real program, with the engine OFF.
+- Fix every detection, by making the environment behave like hardware and
+  a real OS, never by patching the sample.
+- Snapshot at the protected function's VM entry.
+
+Phase 2, finding the VM:
+- Profile hot indirect jumps: the dispatcher.
+- Find the handler table and the bytecode reads (the "code" container,
+  decrypted per fetch).
+- Find the VIP: the location every handler advances.
+- Find the context block: where handlers read and write virtual registers,
+  base plus offset, relative to a base register set at VM entry.
+- Hook the VM entry invisibly and bind vregs, vcontext, VIP and code there,
+  then enable the engine.
+- Expect several VM types (Themida ships multiple VM architectures and
+  complexity levels) and several VM instances per binary. Bind each entry
+  point you meet.
+
+Phase 3, devirtualization:
+- Run with csymcb to watch the events.
+- Use the jcc and VIP callbacks to explore both sides of virtual branches.
+- Use callbacks probes for handlers registered with the OS.
+- Use the T-sym limits and history_void/forget against junk.
+- Use real mode for native mutated stretches.
+
+Phase 4, reconstruction and validation:
+- Run decompile per thread and per level.
+- Validate by re-execution: reassemble or lift the recovered logic, run it
+  on the same inputs, and compare observable behavior (API calls and their
+  arguments, outputs) with the protected original. Differential testing is
+  the proof; a listing that merely looks plausible is not.
+
+Deliverables:
+- the engine source and tests;
+- the docs (every routine: purpose, internals, stealth role);
+- per sample: notes (what was recovered, how it was bound, what stopped
+  it), setups, listings, and repros for every defect found, each numbered.
+
+--------------------------------------------------------------------------------
+ 13. LESSONS THAT COST REAL TIME (don't repeat them)
+--------------------------------------------------------------------------------
+
+Engine:
+- Address dedupe destroyed VM output (section 6).
+- The VIP must not be a vreg.
+- Bytecode arrays must be "code". Undeclared, a patched opcode carried a
+  register's symbol and dispatch turned symbolic.
+
+Callbacks and history:
+- A callback's walk must be consumed after the callback returns, or history
+  is re-walked forever.
+- A callback that runs on every write piles up host garbage. Collect the
+  host's garbage before re-entering the guest, with the path's snapshot and
+  journals as roots.
+- Memory budgets must cover every store (indexes, free slots, read-in
+  caches), or the "bounded" engine reaches 10 GB.
+
+Instrumentation and the guest:
+- Instrumentation perturbs: hooking hot guest functions changed what a
+  Luraph sample did. Prefer engine-side observation.
+- A wrapper must not add a frame. A protected program that probes its own
+  stack depth (or exception unwinding) detects an extra frame.
+- Delivering events inside host callbacks hides the handlers from the
+  engine (dbg.inject).
+
+Running and measuring:
+- An 8-second "did it hang?" classifier conflates slow with hung. Measure
+  guest CPU against wall time, and record every run with its exact flags.
+- A count recorded without its flags is unreproducible.
+- Deviations may be intentional; real hardware is odd in the same ways
+  (-nan, odd error text). Capture before "repairing" ugly output.
+- An audit that only confirms reports its own scope. A zero means "nothing
+  in what I looked at", so widen its scope and direction.
+
+================================================================================
+ END OF SUPER PROMPT
+================================================================================
