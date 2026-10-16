@@ -1450,7 +1450,7 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/symbolic_maxhistory_runtime.cmake"
     )
 
-    foreach(_symbolic_case onlyjcc cbsinks pathmemory vip cbhistory instances)
+    foreach(_symbolic_case onlyjcc cbsinks pathmemory vip cbhistory instances hoststate)
         add_test(
             NAME custom-luau-symbolic-${_symbolic_case}-runtime
             COMMAND "${CMAKE_COMMAND}"

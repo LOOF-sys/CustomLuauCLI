@@ -3739,7 +3739,12 @@ Instance is an event by **what it does to the DataModel**, at every level
 (`symbolic.options(LX, { instances = false })` turns it off). The engine asks
 the environment about instances through an oracle (`InstanceOracle`,
 `src/SymbolicEngine.hpp`) and sees every DataModel change the environment makes
-(`noteModelEvent`), so nothing is hooked from Lua.
+(`noteModelEvent`), so nothing is hooked from Lua. **No symbolic event comes
+from host state**: the debugger's own code is never traced (a hook the setup
+puts on `print`, an instance it makes, connects or parents, is no event), and a
+DataModel change it makes -- in the setup, in a callback, in an added method's
+host body -- is never noted, so it cannot make the guest call it stopped at
+read as a change (`tests/symbolic_hoststate_runtime.cmake`).
 
 **Where an instance stands.** *In game*: `game` or a descendant of it now, or
 it was when the program last changed it (one taken out of `game` stays
@@ -4318,6 +4323,7 @@ callee's code (which follows it in the log, as the callee ran).
 | `symbolic-pathmemory` | a failed key check's other side explored whole under `pathmemory = 256 MB`: the side that only makes garbage and the side that keeps every table both return (its history goes to disk), the side that keeps 10 KB strings ends `memory` (the Lua heap); a 40,000-step chain walked back whole; with 8 MB of history (stored and read back) and with 4 GB (nothing stored) the same entries are C-symbolized in the same order |
 | `symbolic-vip` | a toy VM whose JLT reads its destination from a jump table, its `vip` local named with `symbolic.vip`: every write goes to the callback (49), the first JLT's write is a C-symbolic event whose output is the callback (`symbolic_data` in `csymcb`'s shape, the write first; `register_history` its pathway, the same tables; the locals named; what the `rshift` call already output linked by seq, not walked), and what a callback was handed is eliminated (no entry handed twice, each of the 26 increments one entry); `{6, "R[1] >= R[3]"}` lists the path that sets R1 to 99 and returns under `if not (R[1] >= R[3]) then` while the control `{4, ...}` loops; `vip_nested_max` -1, 1 and 0 ask as deep as they may; `symbolic.jcc`'s `vip_nested_max` asks about the writes on a jump's side; bad arguments raise |
 | `symbolic-cbhistory` | the jcc callback is handed each jump's walk (the jump first, the R[1] it read, the constant it compared) and explores only the one against `"secret"`; the callbacks callback is handed each `Connect` call's walk (a BindableEvent made in workspace, so each is a C-symbolic registration) with the function fourth, runs the first with `true, 7` and declines the second with `false`; nothing is handed twice |
+| `symbolic-hoststate` | the setup hooks guest exports (`print`, `game.__index`) at setup time and from a callback, makes, connects and parents instances from a callback, and changes `workspace` while the guest is stopped at a `FindFirstChild`: no instance event, no SC event, no watched instance, nothing output, no probe asked |
 | `symbolic-instances` | instance tracing, one block per rule: made in game (C), never in game (left out), parented later and a subtree (C-symbolized in place), a Connect deferred until its instance reaches game (resurfaced before what came after it) and one in game probed at once, a vwrite depending on an SC creation, a query (no event) and an effect (an event), a remote out of game (nothing), `hookfunction(print, ...)` (C, probed); listings mark SC entries; the control with `instances = false` has none of it and probes every Connect |
 | `roblox-property-signals` | without the debugger: a same-value write fires neither `Changed` nor the property's signal; a handler re-setting a new value runs 80 times, then Roblox's re-entrancy error; Infinite Yield's enableshiftlock ends |
 | `symbolic-globals` | every descriptor type parses; a declared global through `GETGLOBAL`/`SETGLOBAL`, the environment table, `rawget`/`rawset` and `GETIMPORT`; `vcontext_update` moving it and `nil` voiding it |

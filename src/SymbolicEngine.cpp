@@ -19451,7 +19451,11 @@ void setInstanceOracle(const InstanceOracle* oracle) noexcept
 
 void noteModelEvent(int type, const std::shared_ptr<void>& instance, const std::shared_ptr<void>& related)
 {
-    if (!gOracle || !enabled())
+    // *** NO SYMBOLIC EVENT COMES FROM HOST STATE. *** (owner, 2026-10-16) A
+    // change the debugger makes -- in a setup, a callback, an added method's
+    // host body -- is not the guest's: noted, it made a guest query the
+    // debugger stopped at read as a call that changed `workspace`.
+    if (!gOracle || !enabled() || debuggerInCallback())
         return;
     if (type == kModelAncestryChanged)
         ++gAncestryNotes;
