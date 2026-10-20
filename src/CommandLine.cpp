@@ -442,6 +442,19 @@ CommandLineParseResult parseCommandLine(int argc, char** argv)
             result.options.capture.envLogErrors = true;
             result.options.capture.envLogCanonical = true;
         }
+        else if (argument == "--envdump-members")
+        {
+            // Implies --envdump: the member lines interleave with the calls.
+            result.options.capture.envLog = true;
+            result.options.capture.envLogErrors = true;
+            result.options.capture.envLogMembers = true;
+        }
+        else if (argument == "--envdump-exact")
+        {
+            result.options.capture.envLog = true;
+            result.options.capture.envLogErrors = true;
+            result.options.capture.envLogExact = true;
+        }
         else if (argument == "--capture-values")
         {
             result.options.capture.dumpValues = true;
@@ -1105,6 +1118,9 @@ void printUsage(const char* executableName)
         << "  --capture-strings            Write every string the interpreter interns to strings.txt.\n"
         << "  --capture-heap               Write every live table and buffer to heap.jsonl when the run ends.\n"
         << "  --envdump-guest              Also log the guest calling its own Lua closures (implies --envdump).\n"
+        << "  --envdump-members            Also log every member read/write on a host object (userdata or\n"
+        << "                               vector): property reads the call log never sees (implies --envdump).\n"
+        << "  --envdump-exact              Log numbers in %.17g so a logged call replays bit-exactly (implies --envdump).\n"
         << "  --envdump-canonical          Write the env log so two RUNS OF DIFFERENT BUILDS can be diffed\n"
         << "                               directly (implies --envdump). Drops script:line pc=N, replaces every\n"
         << "                               pointer with a first-seen ordinal (table#1, function#2, ...) so identity\n"

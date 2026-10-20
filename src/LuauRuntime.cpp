@@ -51,6 +51,29 @@ void unyieldableErrorCallback(lua_State* state)
         debugger->onError(state, lua_tostring(state, -1));
 }
 
+// *** AN ERROR THAT ENDS A COROUTINE. *** (owner, 2026-10-18) Nothing inside the
+// coroutine caught it, so no debugprotectederror ever ran: the coroutine just
+// died and its resumer got (false, error). The main thread's equivalent -- the
+// error that ends the run -- always reached the error monitor; a coroutine's
+// never did. The patched ldo.cpp hands it here with the thread's frames still
+// in place. Only a runtime error carries its value on the stack; the two Luau
+// raises without one are named the way the resumer will see them.
+void threadErrorCallback(lua_State* state, int status)
+{
+    roblox::DebuggerAllocationScope tooling(state);
+    roblox::Debugger* debugger = roblox::Debugger::active();
+    if (!debugger || !debugger->catching())
+        return;
+    const char* message = status == LUA_ERRMEM ? "not enough memory"
+        : status == LUA_ERRERR                 ? "error in error handling"
+        : lua_isstring(state, -1)              ? lua_tostring(state, -1)
+                                               : "";
+    const std::string captured = message ? message : "";
+    // protected: coroutine.resume runs the coroutine in protected mode, and it
+    // is what catches this -- the run goes on. threadended says which kind.
+    debugger->onError(state, captured.c_str(), true, true);
+}
+
 // Flatten the scheduler's still-queued coroutines into the capture's own struct.
 // The capture deliberately knows nothing about the Roblox scheduler, so the
 // translation lives here rather than pulling one layer into the other.
@@ -212,7 +235,10 @@ LuauRuntime::LuauRuntime(RuntimeConfig config)
         {
             lua_callbacks(state)->debugprotectederror = &LuauRuntime::protectedErrorCallback;
             if (config_.roblox.debugger)
+            {
                 custom_luau_unyieldableerror = &unyieldableErrorCallback;
+                custom_luau_threaderror = &threadErrorCallback;
+            }
         }
         // Stepping is what decodes calls and global reads alike, so any
         // --envdump channel needs it, not only call tracing.
@@ -253,6 +279,7 @@ LuauRuntime::~LuauRuntime()
         callbacks->debugprotectederror = nullptr;
         callbacks->userdata = nullptr;
         custom_luau_unyieldableerror = nullptr;
+        custom_luau_threaderror = nullptr;
     }
 
     robloxEnvironment_.reset();

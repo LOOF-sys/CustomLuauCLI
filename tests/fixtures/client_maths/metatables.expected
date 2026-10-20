@@ -1,0 +1,28 @@
+MT| Enum typeof=Enums type=userdata getmetatable=The metatable is locked
+MT| Enum.PartType typeof=Enum type=userdata getmetatable=The metatable is locked
+MT| EnumItem typeof=EnumItem type=userdata getmetatable=The metatable is locked
+MT| Instance typeof=Instance type=userdata getmetatable=The metatable is locked
+MT| game typeof=Instance type=userdata getmetatable=The metatable is locked
+MT| signal typeof=RBXScriptSignal type=userdata getmetatable=The metatable is locked
+MT| conn typeof=RBXScriptConnection type=userdata getmetatable=The metatable is locked
+MT| Vector3 typeof=Vector3 type=vector getmetatable=The metatable is locked
+MT| Vector2 typeof=Vector2 type=userdata getmetatable=The metatable is locked
+MT| CFrame typeof=CFrame type=userdata getmetatable=The metatable is locked
+MT| UDim typeof=UDim type=userdata getmetatable=The metatable is locked
+MT| UDim2 typeof=UDim2 type=userdata getmetatable=The metatable is locked
+MT| Random typeof=Random type=userdata getmetatable=The metatable is locked
+MT| Path2DControlPoint typeof=Path2DControlPoint type=userdata getmetatable=The metatable is locked
+MT| Color3 typeof=Color3 type=userdata getmetatable=The metatable is locked
+MT| Rect typeof=Rect type=userdata getmetatable=The metatable is locked
+MT| string typeof=string type=string getmetatable=The metatable is locked
+MT| env typeof=table type=table getmetatable=The metatable is locked
+MT| string lib typeof=table type=table getmetatable=nil
+MT| buffer typeof=buffer type=buffer getmetatable=nil
+MT| vector.create typeof=Vector3 type=vector getmetatable=The metatable is locked
+MT| newproxy typeof=userdata type=userdata getmetatable=table
+MT| rawequal() missing argument #1
+MT| rawlen string 3
+MT| rawlen table 3
+MT| rawequal(nil,nil) true
+MT| tonumber(0.45371761615992245) 0.45371761615992245
+MT| assert(0.65) 0.6531887783417201

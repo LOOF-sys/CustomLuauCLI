@@ -27,11 +27,15 @@ string(REPLACE "\r\n" "\n" stdout "${stdout}")
 if(NOT result EQUAL 0)
     message(FATAL_ERROR "the run failed (${result}):\n${stdout}\n${stderr}")
 endif()
+# Six stops: the five top-level errors and the one inside the coroutine. The
+# registrations are every thread's (owner, 2026-10-18); this used to say 5,
+# because a coroutine was a blind spot for a monitor connected on the main
+# thread -- and the deep handler now also runs on the coroutine's stack.
 set(expected "caught\tfalse:boom 1,false:boom 2,false:boom 3,false:boom 4,false:boom 5
 co\ttrue\tfalse\tinner
 co\ttrue\tdone
 traceback lines\t1
-[stops]\t5
+[stops]\t6
 ")
 if(NOT stdout STREQUAL expected)
     message(FATAL_ERROR "error monitor with a deep handler:\n--- expected\n${expected}--- got\n${stdout}\n${stderr}")

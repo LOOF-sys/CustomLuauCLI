@@ -5798,6 +5798,12 @@ void Instance::setName(std::string name)
 
 bool Instance::setParent(const std::shared_ptr<Instance>& newParent, std::string& error)
 {
+    // Assigning the parent an instance already has is a no-op, and it is
+    // checked BEFORE the lock: a destroyed instance accepts `Parent = nil`
+    // silently on a client, where this raised "... new parent NULL". Measured
+    // 2026-10-16 (probe INST1).
+    if (!newParent && parent_.expired())
+        return true;
     if (destroyed_)
     {
         // MEASURED: a client names the instance and both parents rather than
@@ -6926,23 +6932,94 @@ CFrame cframeFromEuler(double xRadians, double yRadians, double zRadians, Vector
     // 0.1 and 1/3 and wrong at 0.2, because float32(0.2) = 0.20000000298023224
     // while a client answers one float32 ULP BELOW that. Neither halfway model
     // survives all three; only narrowing at both ends does.
-    const auto r = [](double v) { return static_cast<double>(static_cast<float>(v)); };
-
-    const double ax = r(xRadians), ay = r(yRadians), az = r(zRadians);
-    const double cx = r(std::cos(ax)), sx = r(std::sin(ax));
-    const double cy = r(std::cos(ay)), sy = r(std::sin(ay));
-    const double cz = r(std::cos(az)), sz = r(std::sin(az));
-
-    // Roblox CFrame.Angles uses XYZ intrinsic rotations. Each product is
-    // rounded as it is formed, the way a float32 matrix accumulates.
     CFrame frame;
     frame.position = position;
-    frame.rotation = {
-        r(cy * cz), r(-cy * sz), sy,
-        r(r(r(sx * sy) * cz) + r(cx * sz)), r(r(-r(r(sx * sy) * sz)) + r(cx * cz)), r(-r(sx * cy)),
-        r(r(-r(r(cx * sy) * cz)) + r(sx * sz)), r(r(r(cx * sy) * sz) + r(sx * cz)), r(cx * cy),
-    };
+    frame.rotation = rotationFromEuler("XYZ", xRadians, yRadians, zRadians);
     return frame;
+}
+
+std::array<double, 9> rotationFromEuler(std::string_view order, double xRadians, double yRadians,
+                                        double zRadians)
+{
+    // *** THE PRODUCT OF THE THREE AXIS MATRICES, LEFT TO RIGHT, WITH THEIR
+    // STRUCTURAL ZEROS LEFT OUT OF EVERY SUM. *** (A * B) * C in float32 gets
+    // every non-zero entry right for all six orders, but the SIGN OF ZERO wrong
+    // wherever a sum of exact zeros meets a -sin(0): a client answers -0 for
+    // fromEulerAngles(0, pi/2, 0, YXZ)[1][2], the closed-form -sin(x), where a
+    // plain product sums 0 + -0 + 0 = +0. Dropping the terms that are zero by
+    // construction is exactly the closed form, and fits 78/78 across the six
+    // orders (FIT1); the plain product fits 70/78, right-associated 32/78.
+    //
+    // cos and sin are the UCRT's cosf/sinf of the float32 angle, not the
+    // correctly rounded value: they differ on 0.26% of angles, and a client
+    // matched the UCRT on 24 of 24 such angles and the correctly rounded value
+    // on none (FIT3). The angle is narrowed first -- the parameters are floats.
+    struct Axis
+    {
+        float value[9];
+        bool zero[9];
+    };
+    const auto axisMatrix = [](char which, float angle) {
+        const float c = ::cosf(angle);
+        const float s = ::sinf(angle);
+        Axis m{};
+        for (int i = 0; i < 9; ++i)
+        {
+            m.value[i] = 0.0f;
+            m.zero[i] = true;
+        }
+        const auto set = [&m](int i, float v) {
+            m.value[i] = v;
+            m.zero[i] = false;
+        };
+        if (which == 'X')
+        {
+            set(0, 1.0f); set(4, c); set(5, -s); set(7, s); set(8, c);
+        }
+        else if (which == 'Y')
+        {
+            set(0, c); set(2, s); set(4, 1.0f); set(6, -s); set(8, c);
+        }
+        else
+        {
+            set(0, c); set(1, -s); set(3, s); set(4, c); set(8, 1.0f);
+        }
+        return m;
+    };
+    const auto product = [](const Axis& a, const Axis& b) {
+        Axis out{};
+        for (int row = 0; row < 3; ++row)
+        {
+            for (int col = 0; col < 3; ++col)
+            {
+                bool any = false;
+                float sum = 0.0f;
+                for (int k = 0; k < 3; ++k)
+                {
+                    if (a.zero[row * 3 + k] || b.zero[k * 3 + col])
+                        continue;
+                    const float term = a.value[row * 3 + k] * b.value[k * 3 + col];
+                    sum = any ? sum + term : term;
+                    any = true;
+                }
+                out.value[row * 3 + col] = any ? sum : 0.0f;
+                out.zero[row * 3 + col] = !any;
+            }
+        }
+        return out;
+    };
+    const auto angleFor = [&](char which) {
+        return static_cast<float>(which == 'X' ? xRadians : (which == 'Y' ? yRadians : zRadians));
+    };
+    std::string_view use = order.size() == 3 ? order : std::string_view("XYZ");
+    const Axis first = axisMatrix(use[0], angleFor(use[0]));
+    const Axis second = axisMatrix(use[1], angleFor(use[1]));
+    const Axis third = axisMatrix(use[2], angleFor(use[2]));
+    const Axis result = product(product(first, second), third);
+    std::array<double, 9> rotation{};
+    for (std::size_t i = 0; i < 9; ++i)
+        rotation[i] = static_cast<double>(result.value[i]);
+    return rotation;
 }
 
 CFrame multiply(const CFrame& left, const CFrame& right)

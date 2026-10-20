@@ -261,6 +261,10 @@ private:
 [[nodiscard]] CFrame valueToCFrame(const Value& value, CFrame fallback = {});
 
 [[nodiscard]] CFrame cframeFromEuler(double xRadians, double yRadians, double zRadians, Vector3 position = {});
+// Roblox's rotation for Euler angles applied in `order` ("XYZ", "XZY", "YXZ",
+// "YZX", "ZXY", "ZYX"): the float32 product of the axis rotations, left to right.
+[[nodiscard]] std::array<double, 9> rotationFromEuler(std::string_view order, double xRadians,
+                                                      double yRadians, double zRadians);
 [[nodiscard]] CFrame multiply(const CFrame& left, const CFrame& right);
 [[nodiscard]] Vector3 transformPoint(const CFrame& frame, const Vector3& point);
 // Whether Roblox knows this class name AT ALL -- creatable, service, or an

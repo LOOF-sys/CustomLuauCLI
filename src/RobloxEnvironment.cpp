@@ -3,6 +3,7 @@
 #include "RobloxEnumTable.hpp"
 #include "RobloxClassTable.hpp"
 #include "UnicodeNormTable.hpp"
+#include "GraphemeBreakTable.hpp"
 
 #include "Digest.hpp"
 #include "RobloxDebugger.hpp"
@@ -2655,6 +2656,7 @@ struct Environment::Impl
     static int lRandomShuffle(lua_State* state);
 
     static int lEnumRootIndex(lua_State* state);
+    static void pushEnumType(lua_State* state, Impl* owner, const std::string& enumName);
     static int lEnumsGetEnums(lua_State* state);
     static int lEnumTypeIndex(lua_State* state);
     static int lEnumFromLookup(lua_State* state);
@@ -3561,6 +3563,14 @@ void Environment::Impl::installThreadGlobals(lua_State* state)
     // game, workspace, the libraries -- stays reachable through the sandboxed
     // environment's __index but is deliberately not written here, so iterating
     // the environment lists what the script owns rather than the whole host.
+    //
+    // *** THE INSERTION ORDER IS WHAT next() SHOWS. *** A server Script in
+    // Studio walks its getfenv() as `_G script shared` (probe LPHW_390e_1,
+    // 2026-10-17); inserting script, shared, _G walked `_G shared script`, and a
+    // Luraph v15.1 build walks exactly this table and hashes the keys. Three
+    // orders give the measured walk for these three keys -- (script, _G,
+    // shared), (_G, script, shared), (shared, script, _G) -- and a fourth key a
+    // script adds would tell them apart; this is the first of them.
     if (script)
         setGlobalInstance(state, "script", script);
     else
@@ -3568,17 +3578,6 @@ void Environment::Impl::installThreadGlobals(lua_State* state)
         lua_pushnil(state);
         lua_setglobal(state, "script");
     }
-
-    if (sharedRef == LUA_NOREF)
-    {
-        lua_newtable(state);
-        sharedRef = lua_ref(state, -1);
-    }
-    else
-    {
-        lua_getref(state, sharedRef);
-    }
-    lua_setglobal(state, "shared");
 
     if (userGlobalsRef == LUA_NOREF)
     {
@@ -3597,6 +3596,17 @@ void Environment::Impl::installThreadGlobals(lua_State* state)
         executorEnvironment->pushExecutorGlobals(state);
     }
     lua_setglobal(state, "_G");
+
+    if (sharedRef == LUA_NOREF)
+    {
+        lua_newtable(state);
+        sharedRef = lua_ref(state, -1);
+    }
+    else
+    {
+        lua_getref(state, sharedRef);
+    }
+    lua_setglobal(state, "shared");
 
     // Both tables belong to the Roblox half of the environment, so getrenv()
     // lists them alongside print and game. They are the same objects the
@@ -8110,12 +8120,17 @@ Point2 bezierDerivativeAt(const CurveSegment& seg, double t)
 // one directly under a ScreenGui -- resolves its scale against the viewport.
 Point2 Environment::Impl::guiAbsoluteSize(const Instance* instance) const
 {
-    // The emulator draws nothing, so there is no real viewport to ask. This is
-    // the size Roblox reports for a 1080p client's ScreenGui, and it only
-    // matters for a Size with a scale component; the offset half is exact
-    // either way.
-    constexpr double kViewportWidth = 1920.0;
-    constexpr double kViewportHeight = 1080.0;
+    // The emulator draws nothing, so there is no real viewport to ask. A client
+    // answers its window: 1920x1080 is a 1080p client's ScreenGui. A SERVER has
+    // no window and answers 800x600 -- measured in a Studio server Script
+    // (probe LPHP2, 2026-10-17): an unparented ScreenGui's AbsoluteSize is
+    // 800, 600 there. (Luraph v15.1 reads it; switching the server to 800x600
+    // did NOT change that sample's RC4 key -- tested 2026-10-18 -- so this is a
+    // parity fix, not the v15.1 decrypt fix.) Only a Size with a scale
+    // component sees the difference; the offset half is exact either way.
+    const bool onClient = config.clientContext || config.executor;
+    const double kViewportWidth = onClient ? 1920.0 : 800.0;
+    const double kViewportHeight = onClient ? 1080.0 : 600.0;
     if (!instance || !DataModel::isGuiBase2d(instance->className()))
         return Point2{kViewportWidth, kViewportHeight};
 
@@ -12312,50 +12327,478 @@ Vector3 rotationColumn(const std::array<double, 9>& r, int column)
     return Vector3{r[column], r[column + 3], r[column + 6]};
 }
 
-std::array<double, 9> multiplyRotation(const std::array<double, 9>& a,
-                                       const std::array<double, 9>& b)
+// *** ROBLOX'S ROTATION MATHS, IN float32, WITH THE C RUNTIME'S float TRIG. ***
+//
+// Every routine below was fitted bit-for-bit against Studio (probes FIT1-FIT3,
+// 2026-10-16), with discriminating inputs: random frames, deliberately
+// non-orthonormal ones, the gimbal edges and the six Euler orders. Two rules
+// hold across all of them:
+//
+//  1. Every operation rounds to float32, in source order -- (a*b + c*d) + e*f,
+//     never accumulated in double. This host used double for all of it, which
+//     is one or more ULP out on most outputs, and a Luraph v15.1 build folds a
+//     battery of these answers into its key (fromEulerAnglesYXZ, fromOrientation,
+//     fromAxisAngle and fromRotationBetweenVectors were all wrong there).
+//  2. sin, cos, asin and acos are the UCRT's sinf/cosf/asinf/acosf, NOT the
+//     correctly rounded value. They differ on 0.26% of float inputs (sinf/cosf)
+//     and on 5 of 51 measured asin/acos inputs; Studio matched the UCRT on 24/24
+//     and 51/51 of those and the correctly rounded value on 0/24. This binary
+//     links the same UCRT, so calling it IS the model. atan2f agrees with the
+//     correctly rounded value on 100,000 random pairs, so it is called too.
+//
+// The structures are G3D's (Matrix3::fromAxisAngle, toEulerAngles*,
+// orthonormalize, toAxisAngle), which is where Roblox's CoordinateFrame came
+// from; each was confirmed against the alternatives rather than assumed.
+namespace rbxf
 {
-    std::array<double, 9> out{};
+using M3 = std::array<float, 9>;
+struct V3
+{
+    float x, y, z;
+};
+
+inline M3 load(const std::array<double, 9>& r)
+{
+    M3 m{};
+    for (std::size_t i = 0; i < 9; ++i)
+        m[i] = static_cast<float>(r[i]);
+    return m;
+}
+inline std::array<double, 9> store(const M3& m)
+{
+    std::array<double, 9> r{};
+    for (std::size_t i = 0; i < 9; ++i)
+        r[i] = static_cast<double>(m[i]);
+    return r;
+}
+inline V3 load(const Vector3& v)
+{
+    return {static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)};
+}
+inline Vector3 store(V3 v)
+{
+    return {static_cast<double>(v.x), static_cast<double>(v.y), static_cast<double>(v.z)};
+}
+inline float dot(V3 a, V3 b)
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+inline V3 cross(V3 a, V3 b)
+{
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+// A reciprocal multiply, not three divisions -- measured on fromAxisAngle's axis
+// and on fromRotationBetweenVectors' inputs, the same rule unitFloat32 records.
+inline V3 unit(V3 v)
+{
+    const float inverse = 1.0f / std::sqrt(dot(v, v));
+    return {v.x * inverse, v.y * inverse, v.z * inverse};
+}
+inline M3 transpose(const M3& m)
+{
+    return {m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]};
+}
+inline V3 apply(const M3& m, V3 v)
+{
+    return {m[0] * v.x + m[1] * v.y + m[2] * v.z,
+            m[3] * v.x + m[4] * v.y + m[5] * v.z,
+            m[6] * v.x + m[7] * v.y + m[8] * v.z};
+}
+inline M3 multiply(const M3& a, const M3& b)
+{
+    M3 out{};
     for (int row = 0; row < 3; ++row)
         for (int col = 0; col < 3; ++col)
-            out[row * 3 + col] = a[row * 3 + 0] * b[0 * 3 + col] +
-                                 a[row * 3 + 1] * b[1 * 3 + col] +
-                                 a[row * 3 + 2] * b[2 * 3 + col];
+            out[row * 3 + col] = a[row * 3] * b[col] + a[row * 3 + 1] * b[3 + col]
+                               + a[row * 3 + 2] * b[6 + col];
     return out;
 }
+// G3D's aCos: clamped, so a slightly non-orthonormal trace answers 0 or pi
+// rather than NaN.
+inline float acosClamped(float value)
+{
+    if (value >= 1.0f)
+        return 0.0f;
+    if (value <= -1.0f)
+        return static_cast<float>(3.14159265358979323846);
+    return ::acosf(value);
+}
+
+// Matrix3(Quat) the Ogre way: doubled components, products, then 1 - (a + b).
+inline M3 fromQuaternion(float x, float y, float z, float w)
+{
+    const float tx = x + x, ty = y + y, tz = z + z;
+    const float twx = tx * w, twy = ty * w, twz = tz * w;
+    const float txx = tx * x, txy = ty * x, txz = tz * x;
+    const float tyy = ty * y, tyz = tz * y, tzz = tz * z;
+    return {1.0f - (tyy + tzz), txy - twz,          txz + twy,
+            txy + twz,          1.0f - (txx + tzz), tyz - twx,
+            txz - twy,          tyz + twx,          1.0f - (txx + tyy)};
+}
+
+// G3D Matrix3::fromAxisAngle, the axis normalised first. Fitted 13/13 including
+// non-unit axes; dividing instead of a reciprocal multiply fits 10/13.
+inline M3 fromAxisAngle(V3 axis, float angle)
+{
+    const V3 u = unit(axis);
+    const float c = ::cosf(angle);
+    const float s = ::sinf(angle);
+    const float omc = 1.0f - c;
+    const float x2 = u.x * u.x, y2 = u.y * u.y, z2 = u.z * u.z;
+    const float xym = u.x * u.y * omc, xzm = u.x * u.z * omc, yzm = u.y * u.z * omc;
+    const float xs = u.x * s, ys = u.y * s, zs = u.z * s;
+    return {x2 * omc + c, xym - zs,     xzm + ys,
+            xym + zs,     y2 * omc + c, yzm - xs,
+            xzm - ys,     yzm + xs,     z2 * omc + c};
+}
+
+// The shortest-arc quaternion between two normalised vectors (Ogre's
+// getRotationTo), normalised again, then Matrix3(Quat). Antiparallel vectors
+// turn pi about X cross `from` (Y cross `from` if that vanishes).
+//
+// *** NOT FULLY FITTED. *** It is exact for the axis-aligned cases -- including
+// the (1,0,0)->(0,1,0) a Luraph v15.1 build feeds its key, whose -1.19e-07 /
+// -1.0000001 shape only this construction produced -- and for the identity and
+// an antiparallel pair; on random vectors it is one to three ULP away, and two
+// antiparallel pairs differ in the sign of a zero. 200+ variants were searched
+// (FIT1); the closest quaternion is a few ULP off the measured one in every
+// component, which looks like a different normalisation inside the client.
+inline M3 fromRotationBetween(V3 from, V3 to)
+{
+    const V3 v0 = unit(from);
+    const V3 v1 = unit(to);
+    const float d = dot(v0, v1);
+    if (d >= 1.0f)
+        return {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    if (d < 1e-6f - 1.0f)
+    {
+        V3 axis = cross(V3{1, 0, 0}, v0);
+        if (dot(axis, axis) == 0.0f)
+            axis = cross(V3{0, 1, 0}, v0);
+        axis = unit(axis);
+        return fromQuaternion(axis.x, axis.y, axis.z, 0.0f);
+    }
+    const float s = std::sqrt((1.0f + d) * 2.0f);
+    const float inverse = 1.0f / s;
+    const V3 c = cross(v0, v1);
+    float q[4] = {c.x * inverse, c.y * inverse, c.z * inverse, s * 0.5f};
+    const float norm = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    const float scale = 1.0f / std::sqrt(norm);
+    for (float& component : q)
+        component *= scale;
+    return fromQuaternion(q[0], q[1], q[2], q[3]);
+}
+
+// Euler extraction, G3D's toEulerAngles* for every order, returned as (x, y, z)
+// whatever the order. 16/16 per order on random and non-orthonormal frames.
+inline void toEuler(const M3& m, std::string_view order, float& x, float& y, float& z)
+{
+    const auto e = [&m](int row, int col) { return m[row * 3 + col]; };
+    const float halfPi = static_cast<float>(3.14159265358979323846 / 2.0);
+    x = y = z = 0.0f;
+    if (order == "XZY")
+    {
+        if (e(0, 1) < 1.0f)
+        {
+            if (e(0, 1) > -1.0f)
+            {
+                x = ::atan2f(e(2, 1), e(1, 1));
+                z = ::asinf(-e(0, 1));
+                y = ::atan2f(e(0, 2), e(0, 0));
+            }
+            else
+            {
+                x = ::atan2f(e(2, 0), e(2, 2));
+                z = halfPi;
+            }
+        }
+        else
+        {
+            x = ::atan2f(-e(2, 0), e(2, 2));
+            z = -halfPi;
+        }
+        return;
+    }
+    if (order == "YXZ")
+    {
+        if (e(1, 2) < 1.0f)
+        {
+            if (e(1, 2) > -1.0f)
+            {
+                y = ::atan2f(e(0, 2), e(2, 2));
+                x = ::asinf(-e(1, 2));
+                z = ::atan2f(e(1, 0), e(1, 1));
+            }
+            else
+            {
+                y = ::atan2f(e(0, 1), e(0, 0));
+                x = halfPi;
+            }
+        }
+        else
+        {
+            y = ::atan2f(-e(0, 1), e(0, 0));
+            x = -halfPi;
+        }
+        return;
+    }
+    if (order == "YZX")
+    {
+        if (e(1, 0) < 1.0f)
+        {
+            if (e(1, 0) > -1.0f)
+            {
+                y = ::atan2f(-e(2, 0), e(0, 0));
+                z = ::asinf(e(1, 0));
+                x = ::atan2f(-e(1, 2), e(1, 1));
+            }
+            else
+            {
+                y = -::atan2f(e(2, 1), e(2, 2));
+                z = -halfPi;
+            }
+        }
+        else
+        {
+            y = ::atan2f(e(2, 1), e(2, 2));
+            z = halfPi;
+        }
+        return;
+    }
+    if (order == "ZXY")
+    {
+        if (e(2, 1) < 1.0f)
+        {
+            if (e(2, 1) > -1.0f)
+            {
+                z = ::atan2f(-e(0, 1), e(1, 1));
+                x = ::asinf(e(2, 1));
+                y = ::atan2f(-e(2, 0), e(2, 2));
+            }
+            else
+            {
+                z = -::atan2f(e(0, 2), e(0, 0));
+                x = -halfPi;
+            }
+        }
+        else
+        {
+            z = ::atan2f(e(0, 2), e(0, 0));
+            x = halfPi;
+        }
+        return;
+    }
+    if (order == "ZYX")
+    {
+        if (e(2, 0) < 1.0f)
+        {
+            if (e(2, 0) > -1.0f)
+            {
+                z = ::atan2f(e(1, 0), e(0, 0));
+                y = ::asinf(-e(2, 0));
+                x = ::atan2f(e(2, 1), e(2, 2));
+            }
+            else
+            {
+                z = -::atan2f(e(0, 1), e(0, 2));
+                y = halfPi;
+            }
+        }
+        else
+        {
+            z = ::atan2f(-e(0, 1), -e(0, 2));
+            y = -halfPi;
+        }
+        return;
+    }
+    // XYZ, the default.
+    if (e(0, 2) < 1.0f)
+    {
+        if (e(0, 2) > -1.0f)
+        {
+            x = ::atan2f(-e(1, 2), e(2, 2));
+            y = ::asinf(e(0, 2));
+            z = ::atan2f(-e(0, 1), e(0, 0));
+        }
+        else
+        {
+            x = -::atan2f(e(1, 0), e(1, 1));
+            y = -halfPi;
+        }
+    }
+    else
+    {
+        x = ::atan2f(e(1, 0), e(1, 1));
+        y = halfPi;
+    }
+}
+
+// G3D Matrix3::toAxisAngle. 16/16, the trace summed left to right.
+inline void toAxisAngle(const M3& m, V3& axis, float& angle)
+{
+    const float trace = m[0] + m[4] + m[8];
+    angle = acosClamped(0.5f * (trace - 1.0f));
+    const float pi = static_cast<float>(3.14159265358979323846);
+    if (!(angle > 0.0f))
+    {
+        axis = {1.0f, 0.0f, 0.0f};
+        return;
+    }
+    if (angle < pi)
+    {
+        // G3D's unitize, which leaves a vector shorter than 1e-6 alone: a
+        // symmetric matrix has a zero axis here and a client answers (0, 0, 0),
+        // not NaN (FIT2, 51/51).
+        axis = V3{m[7] - m[5], m[2] - m[6], m[3] - m[1]};
+        const float length = std::sqrt(dot(axis, axis));
+        if (length > 1e-6f)
+        {
+            const float inverse = 1.0f / length;
+            axis = {axis.x * inverse, axis.y * inverse, axis.z * inverse};
+        }
+        return;
+    }
+    // The angle is pi: the axis comes from the largest diagonal term.
+    const auto e = [&m](int row, int col) { return m[row * 3 + col]; };
+    if (e(0, 0) >= e(1, 1) && e(0, 0) >= e(2, 2))
+    {
+        axis.x = 0.5f * std::sqrt(e(0, 0) - e(1, 1) - e(2, 2) + 1.0f);
+        const float half = 0.5f / axis.x;
+        axis.y = half * e(0, 1);
+        axis.z = half * e(0, 2);
+    }
+    else if (e(0, 0) < e(1, 1) && e(1, 1) >= e(2, 2))
+    {
+        axis.y = 0.5f * std::sqrt(e(1, 1) - e(0, 0) - e(2, 2) + 1.0f);
+        const float half = 0.5f / axis.y;
+        axis.x = half * e(0, 1);
+        axis.z = half * e(1, 2);
+    }
+    else
+    {
+        axis.z = 0.5f * std::sqrt(e(2, 2) - e(0, 0) - e(1, 1) + 1.0f);
+        const float half = 0.5f / axis.z;
+        axis.x = half * e(0, 2);
+        axis.y = half * e(1, 2);
+    }
+}
+
+// G3D Matrix3::orthonormalize: Gram-Schmidt over the COLUMNS, the third column
+// reduced by (d0*q0 + d1*q1) in one subtraction. 16/16 on non-orthonormal input;
+// taking the third column as a cross product fits 4/16.
+inline M3 orthonormalize(const M3& m)
+{
+    V3 q0{m[0], m[3], m[6]};
+    V3 q1{m[1], m[4], m[7]};
+    V3 q2{m[2], m[5], m[8]};
+    q0 = unit(q0);
+    const float d0 = dot(q0, q1);
+    q1 = unit(V3{q1.x - d0 * q0.x, q1.y - d0 * q0.y, q1.z - d0 * q0.z});
+    const float d1 = dot(q1, q2);
+    const float d0b = dot(q0, q2);
+    q2 = unit(V3{q2.x - (d0b * q0.x + d1 * q1.x),
+                 q2.y - (d0b * q0.y + d1 * q1.y),
+                 q2.z - (d0b * q0.z + d1 * q1.z)});
+    return {q0.x, q1.x, q2.x, q0.y, q1.y, q2.y, q0.z, q1.z, q2.z};
+}
+
+// Shoemake's matrix -> quaternion, unnormalised.
+inline void toQuaternion(const M3& m, float q[4])
+{
+    const auto e = [&m](int row, int col) { return m[row * 3 + col]; };
+    const float trace = e(0, 0) + e(1, 1) + e(2, 2);
+    if (trace > 0.0f)
+    {
+        float s = std::sqrt(trace + 1.0f);
+        q[3] = s * 0.5f;
+        s = 0.5f / s;
+        q[0] = (e(2, 1) - e(1, 2)) * s;
+        q[1] = (e(0, 2) - e(2, 0)) * s;
+        q[2] = (e(1, 0) - e(0, 1)) * s;
+        return;
+    }
+    static constexpr int next[3] = {1, 2, 0};
+    int i = 0;
+    if (e(1, 1) > e(0, 0))
+        i = 1;
+    if (e(2, 2) > e(i, i))
+        i = 2;
+    const int j = next[i];
+    const int k = next[j];
+    float s = std::sqrt(e(i, i) - (e(j, j) + e(k, k)) + 1.0f);
+    q[i] = s * 0.5f;
+    s = 0.5f / s;
+    q[3] = (e(k, j) - e(j, k)) * s;
+    q[j] = (e(j, i) + e(i, j)) * s;
+    q[k] = (e(k, i) + e(i, k)) * s;
+}
+
+// CFrame:Lerp's rotation: slerp of the two frames' quaternions, nlerp below
+// 0.05 rad, the result normalised and turned back into a matrix.
+//
+// *** NOT FULLY FITTED. *** This is the best of ~600 variants and reproduces 13
+// of 26 measured rows exactly; the rest are one to three ULP out. Interpolating
+// between frames with no rotation -- the case a Luraph v15.1 build measures --
+// is exact.
+inline M3 slerp(const M3& from, const M3& to, float alpha)
+{
+    float a[4], b[4];
+    toQuaternion(from, a);
+    toQuaternion(to, b);
+    float cosine = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if (cosine < 0.0f)
+    {
+        for (float& component : b)
+            component = -component;
+        cosine = -cosine;
+    }
+    const float phi = acosClamped(cosine);
+    float r[4];
+    if (phi < 0.05f)
+    {
+        const float keep = 1.0f - alpha;
+        for (int i = 0; i < 4; ++i)
+            r[i] = a[i] * keep + b[i] * alpha;
+        const float length = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]);
+        for (float& component : r)
+            component /= length;
+    }
+    else
+    {
+        const float sine = ::sinf(phi);
+        const float s0 = ::sinf((1.0f - alpha) * phi) / sine;
+        const float s1 = ::sinf(alpha * phi) / sine;
+        for (int i = 0; i < 4; ++i)
+            r[i] = a[i] * s0 + b[i] * s1;
+    }
+    const float norm = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3];
+    const float scale = 1.0f / std::sqrt(norm);
+    return fromQuaternion(r[0] * scale, r[1] * scale, r[2] * scale, r[3] * scale);
+}
+
+// The fuzzy comparison every FuzzyEq shares, per component: equal, or within
+// eps * (1 + |self|). Fitted 1200/1200 (FIT2) on Vector3, Vector2 and CFrame
+// across five magnitudes and six tolerances; max(1, |a|, |b|) -- G3D's form --
+// fits 1184.
+inline bool fuzzy(float self, float other, float eps)
+{
+    if (self == other)
+        return true;
+    return std::fabs(self - other) <= eps * (1.0f + std::fabs(self));
+}
+} // namespace rbxf
 
 std::array<double, 9> rotationFromAxisAngle(const Vector3& axis, double angle)
 {
-    const double length = std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
-    if (length == 0.0)
+    // A zero axis keeps the identity it always answered; the rest is float32.
+    if (axis.x == 0.0 && axis.y == 0.0 && axis.z == 0.0)
         return std::array<double, 9>{1, 0, 0, 0, 1, 0, 0, 0, 1};
-    const double x = axis.x / length;
-    const double y = axis.y / length;
-    const double z = axis.z / length;
-    const double c = std::cos(angle);
-    const double s = std::sin(angle);
-    const double t = 1.0 - c;
-    return std::array<double, 9>{
-        t * x * x + c,     t * x * y - s * z, t * x * z + s * y,
-        t * x * y + s * z, t * y * y + c,     t * y * z - s * x,
-        t * x * z - s * y, t * y * z + s * x, t * z * z + c};
+    return rbxf::store(rbxf::fromAxisAngle(rbxf::load(axis), static_cast<float>(angle)));
 }
 
-// Gram-Schmidt: the documented behaviour of Orthonormalize.
 std::array<double, 9> orthonormalize(const std::array<double, 9>& r)
 {
-    Vector3 x = rotationColumn(r, 0);
-    Vector3 y = rotationColumn(r, 1);
-    const double xLength = std::sqrt(x.x * x.x + x.y * x.y + x.z * x.z);
-    if (xLength > 0.0)
-        x = Vector3{x.x / xLength, x.y / xLength, x.z / xLength};
-    const double projection = x.x * y.x + x.y * y.y + x.z * y.z;
-    y = Vector3{y.x - x.x * projection, y.y - x.y * projection, y.z - x.z * projection};
-    const double yLength = std::sqrt(y.x * y.x + y.y * y.y + y.z * y.z);
-    if (yLength > 0.0)
-        y = Vector3{y.x / yLength, y.y / yLength, y.z / yLength};
-    const Vector3 z{x.y * y.z - x.z * y.y, x.z * y.x - x.x * y.z, x.x * y.y - x.y * y.x};
-    return std::array<double, 9>{x.x, y.x, z.x, x.y, y.y, z.y, x.z, y.z, z.z};
+    return rbxf::store(rbxf::orthonormalize(rbxf::load(r)));
 }
 } // namespace
 
@@ -12437,9 +12880,14 @@ int Environment::Impl::lValueIndex(lua_State* state)
             // easy to miss -- the two disagreed with each other, and only one
             // of them disagreed with a client. A guard here turns a NaN a
             // script can test for into a zero it cannot.
-            const double length = std::hypot(vector2Value->x, vector2Value->y);
-            owner->pushValue(state,
-                Value{Vector2{vector2Value->x / length, vector2Value->y / length}});
+            //
+            // Float32 with a RECIPROCAL MULTIPLY, the rule unitFloat32 records for
+            // Vector3; dividing by a double hypot was one ULP out on 8 of 11 random
+            // vectors (FIT1). The zero vector still answers NaN, NaN.
+            const float x = static_cast<float>(vector2Value->x);
+            const float y = static_cast<float>(vector2Value->y);
+            const float inverse = 1.0f / std::sqrt(x * x + y * y);
+            owner->pushValue(state, Value{Vector2{x * inverse, y * inverse}});
             return 1;
         }
     }
@@ -12518,11 +12966,10 @@ int Environment::Impl::lValueIndex(lua_State* state)
         // with -- a numeric literal, so `Enum.KeyCode.Space.Value == 32` was
         // false for every script that asked.
         if (key == "Value") { lua_pushnumber(state, static_cast<double>(enumValue->value)); return 1; }
+        // Directly, not through the `Enum` global's __index: see pushEnumType.
         if (key == "EnumType")
         {
-            lua_getglobal(state, "Enum");
-            lua_getfield(state, -1, enumValue->enumName.c_str());
-            lua_remove(state, -2);
+            pushEnumType(state, owner, enumValue->enumName);
             return 1;
         }
         // EnumItem:IsA(name) -- true when the name is this item's own enum type.
@@ -12794,8 +13241,11 @@ int Environment::Impl::lValueMethod(lua_State* state)
             const Value other = owner->requireOperand(state, 2);
             const auto* right = std::get_if<Vector2>(&other);
             if (!right) return raiseLuaTypeError(state, 2, "Vector2");
-            // The 2D cross product is the scalar z of the 3D one.
-            lua_pushnumber(state, left->x * right->y - left->y * right->x);
+            // The 2D cross product is the scalar z of the 3D one -- in float32,
+            // each product rounded first. It was returned in double. 11/11, FIT1.
+            const float x1 = static_cast<float>(left->x), y1 = static_cast<float>(left->y);
+            const float x2 = static_cast<float>(right->x), y2 = static_cast<float>(right->y);
+            lua_pushnumber(state, x1 * y2 - y1 * x2);
             return 1;
         }
         if (method == "Angle")
@@ -12803,9 +13253,12 @@ int Environment::Impl::lValueMethod(lua_State* state)
             const Value other = owner->requireOperand(state, 2);
             const auto* right = std::get_if<Vector2>(&other);
             if (!right) return raiseLuaTypeError(state, 2, "Vector2");
-            double angle = std::atan2(left->x * right->y - left->y * right->x,
-                                      left->x * right->x + left->y * right->y);
-            // Unsigned unless the caller asks for a signed angle.
+            // atan2f of the float32 cross against the float32 dot (it was double
+            // throughout). Unsigned unless the caller asks for a signed angle.
+            // 11/11 both ways, FIT1.
+            const float x1 = static_cast<float>(left->x), y1 = static_cast<float>(left->y);
+            const float x2 = static_cast<float>(right->x), y2 = static_cast<float>(right->y);
+            float angle = ::atan2f(x1 * y2 - y1 * x2, x1 * x2 + y1 * y2);
             if (!lua_toboolean(state, 3))
                 angle = std::fabs(angle);
             lua_pushnumber(state, angle);
@@ -12815,11 +13268,25 @@ int Environment::Impl::lValueMethod(lua_State* state)
         {
             const Value other = owner->requireOperand(state, 2);
             const auto* right = std::get_if<Vector2>(&other);
-            const double epsilon = luaL_optnumber(state, 3, 1e-5);
-            const bool close = right &&
-                std::fabs(left->x - right->x) <= epsilon &&
-                std::fabs(left->y - right->y) <= epsilon;
-            lua_pushboolean(state, close);
+            if (!right) return raiseLuaTypeError(state, 2, "Vector2");
+            // The shared relative rule (rbxf::fuzzy). The tolerance defaults to
+            // 1e-5, must be a NUMBER when given -- an explicit nil is refused --
+            // and above 0.1 or below 0 is refused, all measured (FIT1-FIT3).
+            float epsilon = 1e-5f;
+            if (lua_gettop(state) >= 3)
+            {
+                if (!lua_isnumber(state, 3))
+                    return raiseLuaError(state,
+                        "invalid argument #3 to 'FuzzyEq' (number expected, got %s)",
+                        luaL_typename(state, 3));
+                epsilon = static_cast<float>(lua_tonumber(state, 3));
+                if (!(epsilon >= 0.0f && epsilon <= 0.1f))
+                    return raiseLuaError(state,
+                        "The eps value provided to FuzzyEq should be a small positive value <= 0.1");
+            }
+            lua_pushboolean(state,
+                rbxf::fuzzy(static_cast<float>(left->x), static_cast<float>(right->x), epsilon)
+                && rbxf::fuzzy(static_cast<float>(left->y), static_cast<float>(right->y), epsilon));
             return 1;
         }
 
@@ -12828,7 +13295,10 @@ int Environment::Impl::lValueMethod(lua_State* state)
             const Value other = owner->requireOperand(state, 2);
             const auto* right = std::get_if<Vector2>(&other);
             if (!right) return raiseLuaTypeError(state, 2, "Vector2");
-            lua_pushnumber(state, left->x * right->x + left->y * right->y);
+            // Float32, left to right; it was double. 11/11, FIT1.
+            const float x1 = static_cast<float>(left->x), y1 = static_cast<float>(left->y);
+            const float x2 = static_cast<float>(right->x), y2 = static_cast<float>(right->y);
+            lua_pushnumber(state, x1 * x2 + y1 * y2);
             return 1;
         }
         if (method == "Lerp")
@@ -12887,21 +13357,23 @@ int Environment::Impl::lValueMethod(lua_State* state)
     }
     if (const auto* left = std::get_if<CFrame>(&box->value))
     {
+        // The inverse: the transpose, and 0 - (R^T p) summed left to right in
+        // float32. Negating the sum instead -- which this did, in double --
+        // answers -0 for the identity's translation where a client answers 0,
+        // and the double accumulation was one ULP out on most frames. 16/16,
+        // FIT1 (2026-10-16).
+        const auto inverseOf = [](const CFrame& frame) {
+            const rbxf::M3 transposed = rbxf::transpose(rbxf::load(frame.rotation));
+            const rbxf::V3 rotated = rbxf::apply(transposed, rbxf::load(frame.position));
+            CFrame result;
+            result.rotation = rbxf::store(transposed);
+            result.position = rbxf::store(
+                rbxf::V3{0.0f - rotated.x, 0.0f - rotated.y, 0.0f - rotated.z});
+            return result;
+        };
         if (method == "Inverse")
         {
-            CFrame result;
-            result.rotation = {
-                left->rotation[0], left->rotation[3], left->rotation[6],
-                left->rotation[1], left->rotation[4], left->rotation[7],
-                left->rotation[2], left->rotation[5], left->rotation[8],
-            };
-            const Vector3 p = left->position;
-            result.position = {
-                -(result.rotation[0] * p.x + result.rotation[1] * p.y + result.rotation[2] * p.z),
-                -(result.rotation[3] * p.x + result.rotation[4] * p.y + result.rotation[5] * p.z),
-                -(result.rotation[6] * p.x + result.rotation[7] * p.y + result.rotation[8] * p.z),
-            };
-            owner->pushValue(state, result);
+            owner->pushValue(state, inverseOf(*left));
             return 1;
         }
         if (method == "Lerp")
@@ -12910,10 +13382,17 @@ int Environment::Impl::lValueMethod(lua_State* state)
             const auto* right = std::get_if<CFrame>(&other);
             if (!right) return raiseLuaTypeError(state, 2, "CFrame");
             const double alpha = luaL_checknumber(state, 3);
+            // The position is a + (b - a) * t in float32 (16/16, FIT1). The
+            // rotation is a quaternion slerp: this interpolated the nine matrix
+            // components linearly, which is not a rotation at all away from the
+            // endpoints. See rbxf::slerp for how close the rotation is.
             CFrame result;
-            result.position = add(left->position, scale(subtract(right->position, left->position), alpha));
-            for (std::size_t i = 0; i < result.rotation.size(); ++i)
-                result.rotation[i] = left->rotation[i] + (right->rotation[i] - left->rotation[i]) * alpha;
+            result.position = Vector3{lerpFloat32(left->position.x, right->position.x, alpha),
+                                      lerpFloat32(left->position.y, right->position.y, alpha),
+                                      lerpFloat32(left->position.z, right->position.z, alpha)};
+            result.rotation = rbxf::store(rbxf::slerp(rbxf::load(left->rotation),
+                                                      rbxf::load(right->rotation),
+                                                      static_cast<float>(alpha)));
             owner->pushValue(state, result);
             return 1;
         }
@@ -12930,122 +13409,128 @@ int Environment::Impl::lValueMethod(lua_State* state)
             const Value other = owner->requireOperand(state, 2);
             const auto* right = std::get_if<Vector3>(&other);
             if (!right) return raiseLuaTypeError(state, 2, "Vector3");
-            Vector3 result = transformPoint(*left, *right);
-            if (method == "VectorToWorldSpace") result = subtract(result, left->position);
-            owner->pushValue(state, result);
+            if (method == "VectorToWorldSpace")
+            {
+                // R v alone. Transforming the point and subtracting the position
+                // back out -- what this did -- is a different number in float32,
+                // and not even exact for a frame with no rotation:
+                // CFrame.new(v1):VectorToWorldSpace(v2) must be v2 itself.
+                // 16/16, FIT1.
+                owner->pushValue(state, rbxf::store(rbxf::apply(rbxf::load(left->rotation),
+                                                                rbxf::load(*right))));
+                return 1;
+            }
+            owner->pushValue(state, transformPoint(*left, *right));
             return 1;
         }
-        // The three ObjectSpace forms were named as valid members but never
-        // implemented, so calling any of them reported the datatype as not
-        // supporting a method it lists. Each is the WorldSpace one through the
-        // inverse frame.
-        // Named in the member list but never handled, so calling it reported
-        // the datatype as not supporting a method it offers. Compares all
-        // twelve components, with the same default tolerance the vectors use.
+        // FuzzyEq compares the POSITIONS and the RELATIVE ROTATION A^T B against
+        // the identity, each component with the shared rbxf::fuzzy rule. Not the
+        // nine raw components: a client answers FALSE for a non-orthonormal
+        // frame compared with ITSELF (FIT1, FIT3), which only a relative
+        // rotation explains. The tolerance defaults to 1e-5, must be a NUMBER
+        // when given (an explicit nil is refused), and above 0.1 is refused --
+        // all measured. 240/240 positional and 18/18 rotational rows reproduce
+        // except two borderline rows of a deliberately non-orthonormal frame.
         if (method == "FuzzyEq")
         {
             const Value other = owner->requireOperand(state, 2);
             const auto* right = std::get_if<CFrame>(&other);
             if (!right) return raiseLuaTypeError(state, 2, "CFrame");
-            const double epsilon = luaL_optnumber(state, 3, 1e-5);
-            bool same = std::fabs(left->position.x - right->position.x) <= epsilon
-                     && std::fabs(left->position.y - right->position.y) <= epsilon
-                     && std::fabs(left->position.z - right->position.z) <= epsilon;
-            for (std::size_t index = 0; same && index < left->rotation.size(); ++index)
-                same = std::fabs(left->rotation[index] - right->rotation[index]) <= epsilon;
+            float epsilon = 1e-5f;
+            if (lua_gettop(state) >= 3)
+            {
+                if (!lua_isnumber(state, 3))
+                    return raiseLuaError(state,
+                        "invalid argument #3 to 'FuzzyEq' (number expected, got %s)",
+                        luaL_typename(state, 3));
+                epsilon = static_cast<float>(lua_tonumber(state, 3));
+                if (!(epsilon >= 0.0f && epsilon <= 0.1f))
+                    return raiseLuaError(state,
+                        "The eps value provided to FuzzyEq should be a small positive value <= 0.1");
+            }
+            bool same = rbxf::fuzzy(static_cast<float>(left->position.x),
+                                    static_cast<float>(right->position.x), epsilon)
+                     && rbxf::fuzzy(static_cast<float>(left->position.y),
+                                    static_cast<float>(right->position.y), epsilon)
+                     && rbxf::fuzzy(static_cast<float>(left->position.z),
+                                    static_cast<float>(right->position.z), epsilon);
+            const rbxf::M3 relative = rbxf::multiply(rbxf::transpose(rbxf::load(left->rotation)),
+                                                     rbxf::load(right->rotation));
+            static constexpr float kIdentity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            for (std::size_t index = 0; same && index < 9; ++index)
+                same = rbxf::fuzzy(kIdentity[index], relative[index], epsilon);
             lua_pushboolean(state, same ? 1 : 0);
             return 1;
         }
         if (method == "ToObjectSpace" || method == "PointToObjectSpace"
             || method == "VectorToObjectSpace")
         {
-            CFrame inverse;
-            inverse.rotation = {
-                left->rotation[0], left->rotation[3], left->rotation[6],
-                left->rotation[1], left->rotation[4], left->rotation[7],
-                left->rotation[2], left->rotation[5], left->rotation[8],
-            };
-            const Vector3 p = left->position;
-            inverse.position = {
-                -(inverse.rotation[0] * p.x + inverse.rotation[1] * p.y + inverse.rotation[2] * p.z),
-                -(inverse.rotation[3] * p.x + inverse.rotation[4] * p.y + inverse.rotation[5] * p.z),
-                -(inverse.rotation[6] * p.x + inverse.rotation[7] * p.y + inverse.rotation[8] * p.z),
-            };
             const Value other = owner->requireOperand(state, 2);
             if (method == "ToObjectSpace")
             {
                 const auto* right = std::get_if<CFrame>(&other);
                 if (!right) return raiseLuaTypeError(state, 2, "CFrame");
-                owner->pushValue(state, multiply(inverse, *right));
+                // Inverse() * other, with the inverse's own rounding. Rotating the
+                // difference of the positions directly fits 5/16; this, 16/16.
+                owner->pushValue(state, multiply(inverseOf(*left), *right));
                 return 1;
             }
             const auto* right = std::get_if<Vector3>(&other);
             if (!right) return raiseLuaTypeError(state, 2, "Vector3");
-            // SUBTRACT FIRST, then rotate. This rotated the point and added the
-            // inverse's translation -- the same value in exact arithmetic, a
-            // different one in floating point, because it is a difference of two
-            // nearly-equal quantities whose residue never cancels.
-            // cf:PointToObjectSpace(cf.Position) is the case that shows it: the
-            // answer is the zero vector BY CONSTRUCTION, and a client returns
-            // exactly 0 where this returned 5.9e-09. Rotating the delta reaches it
-            // because the delta is itself exactly zero. Measured, RBX_60.
-            CFrame rotationOnly;
-            rotationOnly.rotation = inverse.rotation;
-            rotationOnly.position = Vector3{0.0, 0.0, 0.0};
-            // A vector carries no position, so it is rotated as-is.
-            const Vector3 relative = (method == "VectorToObjectSpace")
-                                         ? *right
-                                         : subtract(*right, p);
-            owner->pushValue(state, transformPoint(rotationOnly, relative));
+            // SUBTRACT FIRST, then rotate. Rotating the point and adding the
+            // inverse's translation is the same value in exact arithmetic and a
+            // different one in floating point: cf:PointToObjectSpace(cf.Position)
+            // is the zero vector by construction, and a client returns exactly 0
+            // where that returned 5.9e-09 (RBX_60). And nothing is added after the
+            // rotation -- adding a zero translation turned a -0 into +0. 16/16,
+            // FIT1.
+            const rbxf::M3 transposed = rbxf::transpose(rbxf::load(left->rotation));
+            rbxf::V3 relative = rbxf::load(*right);
+            if (method == "PointToObjectSpace")
+            {
+                const rbxf::V3 p = rbxf::load(left->position);
+                relative = {relative.x - p.x, relative.y - p.y, relative.z - p.z};
+            }
+            owner->pushValue(state, rbxf::store(rbxf::apply(transposed, relative)));
             return 1;
         }
-        // ToEulerAngles(order) defaults to XYZ. The order argument used to be
-        // IGNORED, so ToEulerAngles(Enum.RotationOrder.YXZ) silently answered
-        // XYZ. Only the two orders this host can also CONSTRUCT are honoured;
-        // the other four fall back to XYZ rather than inventing an extraction
-        // nothing here can round-trip against.
-        if (method == "ToEulerAngles")
+        // The four Euler extractions share G3D's toEulerAngles* (rbxf::toEuler),
+        // in float32 with the UCRT's asinf. ToEulerAngles(order) honours all six
+        // orders: it used to honour two and answer XYZ for the other four.
+        if (method == "ToEulerAngles" || method == "ToEulerAnglesXYZ"
+            || method == "ToEulerAnglesYXZ" || method == "ToOrientation")
         {
             std::string order = "XYZ";
-            if (ValueBox* orderBox = testBox<ValueBox>(state, 2, valueMetatableName("EnumItem")))
+            if (method == "ToEulerAnglesYXZ" || method == "ToOrientation")
             {
-                if (const auto* item = std::get_if<EnumValue>(&orderBox->value))
-                    order = item->itemName;
+                order = "YXZ";
             }
-            else if (lua_isstring(state, 2))
+            else if (method == "ToEulerAngles")
             {
-                order = lua_tostring(state, 2);
+                if (ValueBox* orderBox = testBox<ValueBox>(state, 2, valueMetatableName("EnumItem")))
+                {
+                    if (const auto* item = std::get_if<EnumValue>(&orderBox->value))
+                        order = item->itemName;
+                }
+                else if (lua_isstring(state, 2))
+                {
+                    order = lua_tostring(state, 2);
+                }
             }
-            if (order == "YXZ")
-            {
-                const auto r = [](double v) { return static_cast<double>(static_cast<float>(v)); };
-                const double sx = std::clamp(-left->rotation[5], -1.0, 1.0);
-                lua_pushnumber(state, r(std::asin(sx)));
-                lua_pushnumber(state, r(std::atan2(left->rotation[2], left->rotation[8])));
-                lua_pushnumber(state, r(std::atan2(left->rotation[3], left->rotation[4])));
-                return 3;
-            }
-            const double sy = std::clamp(left->rotation[2], -1.0, 1.0);
-            lua_pushnumber(state, std::atan2(-left->rotation[5], left->rotation[8]));
-            lua_pushnumber(state, std::asin(sy));
-            lua_pushnumber(state, std::atan2(-left->rotation[1], left->rotation[0]));
+            float x = 0.0f, y = 0.0f, z = 0.0f;
+            rbxf::toEuler(rbxf::load(left->rotation), order, x, y, z);
+            lua_pushnumber(state, x);
+            lua_pushnumber(state, y);
+            lua_pushnumber(state, z);
             return 3;
         }
         if (method == "ToAxisAngle")
         {
-            const double trace = left->rotation[0] + left->rotation[4] + left->rotation[8];
-            const double cosine = std::clamp((trace - 1.0) * 0.5, -1.0, 1.0);
-            const double angle = std::acos(cosine);
-            Vector3 axis{left->rotation[7] - left->rotation[5],
-                         left->rotation[2] - left->rotation[6],
-                         left->rotation[3] - left->rotation[1]};
-            const double length = std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
-            if (length > 0.0)
-                axis = Vector3{axis.x / length, axis.y / length, axis.z / length};
-            else
-                axis = Vector3{1.0, 0.0, 0.0};
-            owner->pushValue(state, axis);
-            lua_pushnumber(state, asFloat32(angle));
+            rbxf::V3 axis{1.0f, 0.0f, 0.0f};
+            float angle = 0.0f;
+            rbxf::toAxisAngle(rbxf::load(left->rotation), axis, angle);
+            owner->pushValue(state, rbxf::store(axis));
+            lua_pushnumber(state, angle);
             return 2;
         }
         if (method == "AngleBetween")
@@ -13053,14 +13538,16 @@ int Environment::Impl::lValueMethod(lua_State* state)
             const Value other = owner->requireOperand(state, 2);
             const auto* right = std::get_if<CFrame>(&other);
             if (!right) return raiseLuaTypeError(state, 2, "CFrame");
-            // Angle of the relative rotation, from its trace.
+            // *** IN DOUBLE, unlike everything around it. *** The answer is not a
+            // float32 (3.1177239127387848 on a client), so this one is computed
+            // from the float32 components in double: the trace of A^T B, each
+            // diagonal term summed over k left to right, then acos((t - 1) * 0.5).
+            // 29/30 (FIT2); the thirtieth is one double ULP, an acos difference.
             double trace = 0.0;
-            for (int row = 0; row < 3; ++row)
-                for (int col = 0; col < 3; ++col)
-                    if (row == col)
-                        trace += left->rotation[0 * 3 + row] * right->rotation[0 * 3 + col] +
-                                 left->rotation[1 * 3 + row] * right->rotation[1 * 3 + col] +
-                                 left->rotation[2 * 3 + row] * right->rotation[2 * 3 + col];
+            for (int d = 0; d < 3; ++d)
+                trace += left->rotation[0 * 3 + d] * right->rotation[0 * 3 + d]
+                       + left->rotation[1 * 3 + d] * right->rotation[1 * 3 + d]
+                       + left->rotation[2 * 3 + d] * right->rotation[2 * 3 + d];
             const double cosine = std::clamp((trace - 1.0) * 0.5, -1.0, 1.0);
             lua_pushnumber(state, std::acos(cosine));
             return 1;
@@ -13071,46 +13558,6 @@ int Environment::Impl::lValueMethod(lua_State* state)
             result.rotation = orthonormalize(left->rotation);
             owner->pushValue(state, result);
             return 1;
-        }
-        if (method == "ToOrientation" || method == "ToEulerAnglesXYZ" || method == "ToEulerAnglesYXZ")
-        {
-            // The basis is float32 (see cframeFromEuler) and a client extracts
-            // from it in float32, so the three angles are narrowed on the way
-            // out too. Rounding ONLY here would be the wrong model -- it gives
-            // float32(0.2) where a client answers one ULP below -- but rounding
-            // here as well as at the input is what reproduces all three
-            // measured angles.
-            const auto r = [](double v) { return static_cast<double>(static_cast<float>(v)); };
-
-            // *** XYZ AND YXZ ARE DIFFERENT MATRICES AND NEED DIFFERENT
-            // EXTRACTIONS. *** All three methods used to share the XYZ formula,
-            // so the YXZ pair did not round-trip: fromEulerAnglesYXZ(0.3,0.5,0.7)
-            // came back as (0.338888,0.475758,0.539937) instead of its own
-            // input. A round trip has to be the identity, so this one needed no
-            // client measurement to call wrong -- it is self-refuting.
-            //
-            //   ToEulerAnglesXYZ            R = Rx * Ry * Rz
-            //   ToEulerAnglesYXZ / ToOrientation
-            //                               R = Ry * Rx * Rz   <- what
-            //                               lCFrameFromEulerAnglesYXZ builds
-            //
-            // Verified by round-tripping five angle triples through the YXZ
-            // constructor, including negatives and past a right angle.
-            if (method == "ToEulerAnglesXYZ")
-            {
-                const double sy = std::clamp(left->rotation[2], -1.0, 1.0);
-                const double y = r(std::asin(sy));
-                const double x = r(std::atan2(-left->rotation[5], left->rotation[8]));
-                const double z = r(std::atan2(-left->rotation[1], left->rotation[0]));
-                lua_pushnumber(state, x); lua_pushnumber(state, y); lua_pushnumber(state, z);
-                return 3;
-            }
-            const double sx = std::clamp(-left->rotation[5], -1.0, 1.0);
-            const double x = r(std::asin(sx));
-            const double y = r(std::atan2(left->rotation[2], left->rotation[8]));
-            const double z = r(std::atan2(left->rotation[3], left->rotation[4]));
-            lua_pushnumber(state, x); lua_pushnumber(state, y); lua_pushnumber(state, z);
-            return 3;
         }
         if (method == "components" || method == "GetComponents")
         {
@@ -13126,14 +13573,16 @@ int Environment::Impl::lValueMethod(lua_State* state)
         const UDim2 goal = checkUDim2(state, 2);
         const double alpha = luaL_checknumber(state, 3);
         const auto mix = [alpha](double from, double to) { return lerpFloat32(from, to, alpha); };
-        // The offsets are integers, so the interpolated value is truncated the
-        // same way the rest of this host truncates a UDim2 offset. Whether a
-        // real client rounds instead has not been measured.
+        // The offsets ROUND, half away from zero -- they used to truncate.
+        // Measured 336/336 (FIT1, 2026-10-16), ties included: 22 -> 169 at
+        // 0.4554 is 88.94 and a client answers 89 where truncation gave 88. A
+        // Luraph v15.1 build lerps a UDim2 into a Path2DControlPoint it measures.
+        const auto offset = [&mix](double from, double to) {
+            return static_cast<std::int32_t>(std::round(mix(from, to)));
+        };
         owner->pushValue(state, UDim2{
-            {mix(udim2Left->x.scale, goal.x.scale),
-             static_cast<std::int32_t>(mix(udim2Left->x.offset, goal.x.offset))},
-            {mix(udim2Left->y.scale, goal.y.scale),
-             static_cast<std::int32_t>(mix(udim2Left->y.offset, goal.y.offset))}});
+            {mix(udim2Left->x.scale, goal.x.scale), offset(udim2Left->x.offset, goal.x.offset)},
+            {mix(udim2Left->y.scale, goal.y.scale), offset(udim2Left->y.offset, goal.y.offset)}});
         return 1;
     }
 
@@ -13401,7 +13850,20 @@ int Environment::Impl::lValueDivideBy(lua_State* state, bool floored)
         return 1;
     }
     if (const auto* value = std::get_if<Vector2>(&left->value))
-    { owner->pushValue(state, Vector2{apply(value->x, divisor), apply(value->y, divisor)}); return 1; }
+    {
+        if (!floored)
+        {
+            // Vector2 / number is a float32 RECIPROCAL MULTIPLY on a client --
+            // 11/11 that way, 3/11 dividing (FIT1). Vector3 / number divides
+            // (16/16): the two types are implemented differently.
+            const float inverse = 1.0f / static_cast<float>(divisor);
+            owner->pushValue(state, Vector2{static_cast<float>(value->x) * inverse,
+                                            static_cast<float>(value->y) * inverse});
+            return 1;
+        }
+        owner->pushValue(state, Vector2{apply(value->x, divisor), apply(value->y, divisor)});
+        return 1;
+    }
     return raiseLuaError(state, "attempt to divide incompatible Roblox datatype");
 }
 
@@ -14035,6 +14497,157 @@ int Environment::Impl::lUDim2FromOffset(lua_State* state)
     return 1;
 }
 
+// *** CFrame.new(pos, at), CFrame.lookAt AND CFrame.lookAlong, BIT FOR BIT. ***
+// (2026-10-16, measured in Studio: CFLOOK1, CFTHRESH1, CFTHRESH2.) All three
+// are computed in float32, in this order of operations -- a fit that matched
+// every one of 12 captured frames to the last bit, signed zeros and the
+// degenerate fallbacks included, and the two threshold sweeps after it.
+//
+// CFrame.new(pos, at) is G3D's CoordinateFrame::lookAt: look = (at - pos).unit
+// and up = +Y; when |look . up| > .99 up is +X instead (+Y if that is parallel
+// too); up is made orthogonal to look and normalised; z = -look,
+// x = -(z x up).unit, y = z x x. This host used up x look, a REFLECTION
+// (det -1): CFrame.new(0, (0,0,-1)) had RightVector (-1,0,0) where a client
+// answers the identity.
+//
+// CFrame.lookAt / lookAlong are another routine: x = (look x up.unit).unit,
+// y = x x look, z = -look, with no orthogonalisation (so x.y is exactly 0 for
+// up = +Y, where CFrame.new leaves ~1e-10), and they fall back only when the
+// cross product all but vanishes: at sin = 1e-6 a client keeps +Y, at 3e-7 it
+// takes +X -- in float32 the dot product is already exactly 1 at both, so the
+// test is on the cross product. A zero `up` makes NaNs rather than a fallback.
+// lookAlong normalises its direction itself: lookAlong(A, B) is not
+// lookAt(A, A + B) to the bit.
+//
+// Both rejected every Vector3 here ("Vector3 expected, got Vector3": the
+// arguments are native vectors, not boxed values), and Luraph v15.1's runtime
+// calls lookAt as an environment probe -- on the failure it runs its endless
+// tamper loop.
+namespace
+{
+struct LookF3
+{
+    float x, y, z;
+};
+
+LookF3 lookF3(const Vector3& v)
+{
+    return {static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)};
+}
+
+LookF3 lookSub(LookF3 a, LookF3 b)
+{
+    const float x = a.x - b.x;
+    const float y = a.y - b.y;
+    const float z = a.z - b.z;
+    return {x, y, z};
+}
+
+LookF3 lookNeg(LookF3 a)
+{
+    return {-a.x, -a.y, -a.z};
+}
+
+LookF3 lookScale(LookF3 a, float k)
+{
+    const float x = a.x * k;
+    const float y = a.y * k;
+    const float z = a.z * k;
+    return {x, y, z};
+}
+
+float lookDot(LookF3 a, LookF3 b)
+{
+    const float xx = a.x * b.x;
+    const float yy = a.y * b.y;
+    const float zz = a.z * b.z;
+    const float xy = xx + yy;
+    return xy + zz;
+}
+
+LookF3 lookCross(LookF3 a, LookF3 b)
+{
+    const float x1 = a.y * b.z, x2 = a.z * b.y;
+    const float y1 = a.z * b.x, y2 = a.x * b.z;
+    const float z1 = a.x * b.y, z2 = a.y * b.x;
+    const float x = x1 - x2;
+    const float y = y1 - y2;
+    const float z = z1 - z2;
+    return {x, y, z};
+}
+
+// v * (1 / sqrt(v . v)): zero gives NaNs, as a client's does
+LookF3 lookUnit(LookF3 a)
+{
+    const float lengthSquared = lookDot(a, a);
+    const float root = std::sqrt(lengthSquared);
+    const float inverse = 1.0f / root;
+    return lookScale(a, inverse);
+}
+
+CFrame lookFrame(const Vector3& position, LookF3 x, LookF3 y, LookF3 z)
+{
+    CFrame frame;
+    frame.position = position;
+    frame.rotation = {x.x, y.x, z.x, x.y, y.y, z.y, x.z, y.z, z.z};
+    return frame;
+}
+
+// CFrame.new(position, target)
+CFrame g3dLookAt(const Vector3& position, const Vector3& target)
+{
+    LookF3 up = lookUnit({0.0f, 1.0f, 0.0f});
+    const LookF3 look = lookUnit(lookSub(lookF3(target), lookF3(position)));
+    if (std::fabs(lookDot(look, up)) > 0.99f)
+    {
+        up = {1.0f, 0.0f, 0.0f};
+        if (std::fabs(lookDot(look, up)) > 0.99f)
+            up = {0.0f, 1.0f, 0.0f};
+    }
+    up = lookSub(up, lookScale(look, lookDot(look, up)));
+    up = lookUnit(up);
+    const LookF3 z = lookNeg(look);
+    const LookF3 x = lookUnit(lookNeg(lookCross(z, up)));
+    const LookF3 y = lookCross(z, x);
+    return lookFrame(position, x, y, z);
+}
+
+// CFrame.lookAt(position, position + direction) and CFrame.lookAlong
+CFrame lookAlongUnit(const Vector3& position, LookF3 look, const Vector3& upVector)
+{
+    // between sin 3e-7 (falls back) and 1e-6 (does not), measured
+    constexpr float kParallel = 1e-13f;
+    LookF3 up = lookUnit(lookF3(upVector));
+    LookF3 side = lookCross(look, up);
+    if (lookDot(side, side) < kParallel)
+    {
+        up = {1.0f, 0.0f, 0.0f};
+        side = lookCross(look, up);
+        if (lookDot(side, side) < kParallel)
+        {
+            up = {0.0f, 1.0f, 0.0f};
+            side = lookCross(look, up);
+        }
+    }
+    const LookF3 x = lookUnit(side);
+    const LookF3 y = lookCross(x, look);
+    return lookFrame(position, x, y, lookNeg(look));
+}
+
+// lookAt/lookAlong's arguments: two Vector3s, then an optional Vector3 up --
+// absent is +Y, an explicit nil is a type error (measured)
+void readLookArguments(lua_State* state, Vector3& first, Vector3& second, Vector3& up)
+{
+    if (!tryVector3(state, 1, first))
+        raiseLuaTypeError(state, 1, "Vector3");
+    if (!tryVector3(state, 2, second))
+        raiseLuaTypeError(state, 2, "Vector3");
+    up = Vector3{0.0, 1.0, 0.0};
+    if (!lua_isnone(state, 3) && !tryVector3(state, 3, up))
+        raiseLuaTypeError(state, 3, "Vector3");
+}
+} // namespace
+
 int Environment::Impl::lCFrameNew(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
@@ -14056,17 +14669,7 @@ int Environment::Impl::lCFrameNew(lua_State* state)
             Vector3 targetValue;
             if (!tryVector3(state, 2, targetValue))
                 return raiseLuaTypeError(state, 2, "Vector3");
-            const Vector3* target = &targetValue;
-            const Vector3 look = unit(subtract(*target, *position));
-            Vector3 right = unit(cross(Vector3{0.0, 1.0, 0.0}, look));
-            if (magnitude(right) < 1e-8) right = Vector3{1.0, 0.0, 0.0};
-            const Vector3 up = unit(cross(look, right));
-            frame.position = *position;
-            frame.rotation = {
-                right.x, up.x, -look.x,
-                right.y, up.y, -look.y,
-                right.z, up.z, -look.z,
-            };
+            frame = g3dLookAt(*position, targetValue);
         }
         else
         {
@@ -14112,33 +14715,30 @@ int Environment::Impl::lCFrameAngles(lua_State* state)
 int Environment::Impl::lCFrameFromEulerAngles(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
-    owner->pushValue(state, cframeFromEuler(
-        luaL_checknumber(state, 1),
-        luaL_checknumber(state, 2),
-        luaL_checknumber(state, 3)
-    ));
+    const double x = luaL_checknumber(state, 1);
+    const double y = luaL_checknumber(state, 2);
+    const double z = luaL_checknumber(state, 3);
+    // The fourth argument is the RotationOrder. It used to be IGNORED, so all
+    // six orders built the XYZ frame; each order is its own product (FIT1).
+    std::string order = "XYZ";
+    if (ValueBox* orderBox = testBox<ValueBox>(state, 4, valueMetatableName("EnumItem")))
+    {
+        if (const auto* item = std::get_if<EnumValue>(&orderBox->value))
+            order = item->itemName;
+    }
+    CFrame frame;
+    frame.rotation = rotationFromEuler(order, x, y, z);
+    owner->pushValue(state, frame);
     return 1;
 }
 
 int Environment::Impl::lCFrameLookAt(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
-    ValueBox* positionBox = requireValueBox(state, 1, "Vector3");
-    ValueBox* targetBox = requireValueBox(state, 2, "Vector3");
-    const auto* position = std::get_if<Vector3>(&positionBox->value);
-    const auto* target = std::get_if<Vector3>(&targetBox->value);
-    if (!position || !target) return raiseLuaError(state, "CFrame.lookAt expects two Vector3 values");
-    const Vector3 look = unit(subtract(*target, *position));
-    Vector3 up{0.0, 1.0, 0.0};
-    if (ValueBox* upBox = testValueBox(state, 3))
-        if (const auto* customUp = std::get_if<Vector3>(&upBox->value)) up = *customUp;
-    Vector3 right = unit(cross(up, look));
-    if (magnitude(right) < 1e-8) right = Vector3{1.0, 0.0, 0.0};
-    up = unit(cross(look, right));
-    CFrame frame;
-    frame.position = *position;
-    frame.rotation = {right.x, up.x, -look.x, right.y, up.y, -look.y, right.z, up.z, -look.z};
-    owner->pushValue(state, frame);
+    Vector3 position, target, up;
+    readLookArguments(state, position, target, up);
+    const LookF3 look = lookUnit(lookSub(lookF3(target), lookF3(position)));
+    owner->pushValue(state, lookAlongUnit(position, look, up));
     return 1;
 }
 
@@ -14538,22 +15138,12 @@ int Environment::Impl::lCFrameFromRotationBetweenVectors(lua_State* state)
     };
     const Vector3 from = readVector(1);
     const Vector3 to = readVector(2);
-    const Vector3 axis{from.y * to.z - from.z * to.y,
-                       from.z * to.x - from.x * to.z,
-                       from.x * to.y - from.y * to.x};
-    const double fromLength = std::sqrt(from.x * from.x + from.y * from.y + from.z * from.z);
-    const double toLength = std::sqrt(to.x * to.x + to.y * to.y + to.z * to.z);
+    // A quaternion construction, not an axis-angle one: (1,0,0)->(0,1,0) is
+    // (-1.19e-07, -1.0000001, ...) on a client, which no axis-angle form gives.
+    // A zero vector answers NaN throughout, as a client does. See
+    // rbxf::fromRotationBetween for what is and is not fitted.
     CFrame result;
-    if (fromLength > 0.0 && toLength > 0.0)
-    {
-        double cosine = (from.x * to.x + from.y * to.y + from.z * to.z) / (fromLength * toLength);
-        cosine = std::max(-1.0, std::min(1.0, cosine));
-        const double axisLength = std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
-        if (axisLength > 0.0)
-            result.rotation = rotationFromAxisAngle(axis, std::acos(cosine));
-        else if (cosine < 0.0)
-            result.rotation = rotationFromAxisAngle(Vector3{0.0, 0.0, 1.0}, 3.14159265358979323846);
-    }
+    result.rotation = rbxf::store(rbxf::fromRotationBetween(rbxf::load(from), rbxf::load(to)));
     owner->pushValue(state, result);
     return 1;
 }
@@ -14561,17 +15151,10 @@ int Environment::Impl::lCFrameFromRotationBetweenVectors(lua_State* state)
 int Environment::Impl::lCFrameLookAlong(lua_State* state)
 {
     Impl* owner = upvalueOwner(state);
-    ValueBox* atBox = requireValueBox(state, 1, "Vector3");
-    ValueBox* dirBox = requireValueBox(state, 2, "Vector3");
-    const auto* at = std::get_if<Vector3>(&atBox->value);
-    const auto* direction = std::get_if<Vector3>(&dirBox->value);
-    if (!at) return raiseLuaTypeError(state, 1, "Vector3");
-    if (!direction) return raiseLuaTypeError(state, 2, "Vector3");
-    // lookAlong(at, dir) is lookAt(at, at + dir).
-    owner->pushValue(state, Vector3{at->x + direction->x, at->y + direction->y, at->z + direction->z});
-    lua_insert(state, 2);
-    lua_settop(state, lua_isnoneornil(state, 4) ? 2 : 3);
-    return lCFrameLookAt(state);
+    Vector3 position, direction, up;
+    readLookArguments(state, position, direction, up);
+    owner->pushValue(state, lookAlongUnit(position, lookUnit(lookF3(direction)), up));
+    return 1;
 }
 
 int Environment::Impl::lCFrameFromEulerAnglesYXZ(lua_State* state)
@@ -14581,11 +15164,11 @@ int Environment::Impl::lCFrameFromEulerAnglesYXZ(lua_State* state)
     const double rx = luaL_checknumber(state, 1);
     const double ry = luaL_checknumber(state, 2);
     const double rz = luaL_checknumber(state, 3);
-    const auto yaw = rotationFromAxisAngle(Vector3{0.0, 1.0, 0.0}, ry);
-    const auto pitch = rotationFromAxisAngle(Vector3{1.0, 0.0, 0.0}, rx);
-    const auto roll = rotationFromAxisAngle(Vector3{0.0, 0.0, 1.0}, rz);
+    // Ry * Rx * Rz in float32 (fromOrientation is this too). Built from three
+    // double axis-angle matrices it was one ULP out in most components -- and a
+    // Luraph v15.1 build packs these components into its key. 13/13, FIT1.
     CFrame result;
-    result.rotation = multiplyRotation(multiplyRotation(yaw, pitch), roll);
+    result.rotation = rotationFromEuler("YXZ", rx, ry, rz);
     owner->pushValue(state, result);
     return 1;
 }
@@ -14713,14 +15296,13 @@ int Environment::Impl::lVectorMethod(lua_State* state)
     const std::string name = nameText ? nameText : "";
     const Vector3 self = checkVector3(state, 1);
 
-    const auto magnitude = [](const Vector3& v) {
-        return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
-    };
     if (name == "Dot")
     {
         const Vector3 other = checkVectorArg(state, 2);
-        // Float32: Vector3 components are floats on a client and so is their dot.
-        lua_pushnumber(state, asFloat32(self.x * other.x + self.y * other.y + self.z * other.z));
+        // Float32 AT EVERY STEP, summed left to right. Summing in double and
+        // narrowing once is one ULP out on some pairs (0.90578764677 against a
+        // client's 0.90578770637); 17/17 this way (FIT1).
+        lua_pushnumber(state, rbxf::dot(rbxf::load(self), rbxf::load(other)));
         return 1;
     }
     if (name == "Cross")
@@ -14774,10 +15356,18 @@ int Environment::Impl::lVectorMethod(lua_State* state)
     if (name == "FuzzyEq")
     {
         const Vector3 other = checkVectorArg(state, 2);
-        const double epsilon = luaL_optnumber(state, 3, 1e-5);
-        lua_pushboolean(state, std::fabs(self.x - other.x) <= epsilon
-            && std::fabs(self.y - other.y) <= epsilon
-            && std::fabs(self.z - other.z) <= epsilon);
+        // Per component: equal, or within eps * (1 + |self|) -- RELATIVE, not
+        // the absolute eps this compared against (1200/1200, FIT2). Absent, the
+        // tolerance is 1e-5; an explicit nil is ZERO, not the default (only
+        // exact equality passes); and unlike Vector2 and CFrame there is no
+        // range check -- 2 and -1 are accepted (FIT2, FIT3).
+        float epsilon = 1e-5f;
+        if (lua_gettop(state) >= 3)
+            epsilon = lua_isnil(state, 3) ? 0.0f : static_cast<float>(luaL_checknumber(state, 3));
+        const rbxf::V3 a = rbxf::load(self);
+        const rbxf::V3 b = rbxf::load(other);
+        lua_pushboolean(state, rbxf::fuzzy(a.x, b.x, epsilon) && rbxf::fuzzy(a.y, b.y, epsilon)
+                                   && rbxf::fuzzy(a.z, b.z, epsilon));
         return 1;
     }
     if (name == "Angle")
@@ -14800,12 +15390,30 @@ int Environment::Impl::lVectorMethod(lua_State* state)
         // Cheapest regression case: (-2, -2, -0.25) against (1, 1, 0.1) answers
         // 3.1240265369415283; the cosine form gives 3.1240313053131104.
         // Measured, RBX_59, RBX_62, RBX_111 and RBX_112.
-        const Vector3 cross{asFloat32(asFloat32(self.y * o.z) - asFloat32(self.z * o.y)),
-                            asFloat32(asFloat32(self.z * o.x) - asFloat32(self.x * o.z)),
-                            asFloat32(asFloat32(self.x * o.y) - asFloat32(self.y * o.x))};
-        const double dot = asFloat32(asFloat32(asFloat32(self.x * o.x) + asFloat32(self.y * o.y))
-                                     + asFloat32(self.z * o.z));
-        lua_pushnumber(state, asFloat32(std::atan2(asFloat32(magnitude(cross)), dot)));
+        //
+        // Two more measured details (FIT1, FIT3, 2026-10-16):
+        //  - A ZERO CROSS PRODUCT ANSWERS 0 OR THE DOUBLE pi. Antiparallel pairs
+        //    give 3.141592653589793 -- math.pi, not float32 pi -- so a client
+        //    special-cases them; atan2f would give 3.1415927410125732.
+        //  - The optional AXIS signs the result: negative when cross . axis < 0.
+        //    It was ignored, so the "signed" form answered unsigned.
+        const rbxf::V3 a = rbxf::load(self);
+        const rbxf::V3 b = rbxf::load(o);
+        const rbxf::V3 cross = rbxf::cross(a, b);
+        const float dot = rbxf::dot(a, b);
+        const float sine = std::sqrt(rbxf::dot(cross, cross));
+        double angle = 0.0;
+        if (sine == 0.0f)
+            angle = dot < 0.0f ? 3.14159265358979323846 : 0.0;
+        else
+            angle = ::atan2f(sine, dot);
+        if (!lua_isnoneornil(state, 3))
+        {
+            const rbxf::V3 axis = rbxf::load(checkVectorArg(state, 3));
+            if (rbxf::dot(cross, axis) < 0.0f)
+                angle = -angle;
+        }
+        lua_pushnumber(state, angle);
         return 1;
     }
     if (name == "Max" || name == "Min")
@@ -17554,20 +18162,6 @@ int Environment::Impl::lEnumRootIndex(lua_State* state)
     Impl* owner = upvalueOwner(state);
     const std::string enumName = enumIndexKey(state, 2);
 
-    // `Enum` itself is part of the readonly base environment after
-    // luaL_sandbox, so the proxy cannot be cached back into it. Cache in the
-    // registry instead: handing out a fresh table per lookup made
-    // `Enum.Material == Enum.Material` false, and Roblox code compares enum
-    // types directly -- `item.EnumType == Enum.Material` is the usual form.
-    lua_getfield(state, LUA_REGISTRYINDEX, kEnumTypeCacheKey);
-    if (!lua_istable(state, -1))
-    {
-        lua_pop(state, 1);
-        lua_newtable(state);
-        lua_pushvalue(state, -1);
-        lua_setfield(state, LUA_REGISTRYINDEX, kEnumTypeCacheKey);
-    }
-
     // Enums:GetEnums() is a method on the root, not an enum type named
     // "GetEnums". Without this the generic path handed back a proxy and calling
     // it failed with "attempt to call a Enum value".
@@ -17590,10 +18184,36 @@ int Environment::Impl::lEnumRootIndex(lua_State* state)
     {
         const std::vector<std::string>& known = robloxenums::names();
         if (std::find(known.begin(), known.end(), enumName) == known.end())
-        {
-            lua_pop(state, 1); // the cache
             raiseEnumMemberError(state, enumName, "Enum");
-        }
+    }
+
+    pushEnumType(state, owner, enumName);
+    return 1;
+}
+
+// Pushes the enum type `enumName` (a known name) -- the one cached object, so
+// `item.EnumType == Enum.Material` holds. Plain C++ and a raw registry read,
+// no Lua-level call: EnumItem.EnumType comes here directly rather than
+// through `Enum.<name>`, because that nested __index cost a call frame a
+// client does not spend. Measured 2026-10-18 (probe LPHEDGE1): a client reads
+// EnumType one frame deeper than this host could, and Luraph v15.1 (390e) runs
+// its environment battery two frames from the 20,000-frame limit -- the read
+// overflowed here, the battery's key update never happened, and the payload
+// key came out wrong.
+void Environment::Impl::pushEnumType(lua_State* state, Impl* owner, const std::string& enumName)
+{
+    // `Enum` itself is part of the readonly base environment after
+    // luaL_sandbox, so the proxy cannot be cached back into it. Cache in the
+    // registry instead: handing out a fresh table per lookup made
+    // `Enum.Material == Enum.Material` false, and Roblox code compares enum
+    // types directly -- `item.EnumType == Enum.Material` is the usual form.
+    lua_getfield(state, LUA_REGISTRYINDEX, kEnumTypeCacheKey);
+    if (!lua_istable(state, -1))
+    {
+        lua_pop(state, 1);
+        lua_newtable(state);
+        lua_pushvalue(state, -1);
+        lua_setfield(state, LUA_REGISTRYINDEX, kEnumTypeCacheKey);
     }
 
     lua_getfield(state, -1, enumName.c_str());
@@ -17603,7 +18223,7 @@ int Environment::Impl::lEnumRootIndex(lua_State* state)
     if (!lua_isnil(state, -1))
     {
         lua_remove(state, -2); // the cache
-        return 1;
+        return;
     }
     lua_pop(state, 1);
 
@@ -17642,7 +18262,6 @@ int Environment::Impl::lEnumRootIndex(lua_State* state)
     lua_pushvalue(state, -1);
     lua_setfield(state, -3, enumName.c_str());
     lua_remove(state, -2); // the cache
-    return 1;
 }
 
 int Environment::Impl::lEnumItemIsA(lua_State* state)
@@ -18971,51 +19590,177 @@ int Environment::Impl::lUtf8NormalizeNFD(lua_State* state)
     return normalizeText(state, false);
 }
 
-// Roblox adds utf8.graphemes(s [, i [, j]]), an iterator over grapheme
-// clusters yielding each cluster's start and end byte offsets. Full UAX #29
-// segmentation needs Unicode tables this host does not carry, so clusters are
-// broken at every codepoint except combining marks and ZWJ sequences, which
-// stay attached to the character they modify. That is exact for Latin text and
-// for accented text, and conservative for emoji sequences.
+// Roblox adds utf8.graphemes(s [, i [, j]]), an iterator over extended
+// grapheme clusters yielding each cluster's start and end byte offsets. A client
+// segments by UAX #29 on Unicode 17.0.0 data -- it passes every case of 17.0's
+// GraphemeBreakTest.txt, joins Hangul syllables, emoji ZWJ sequences, flag
+// pairs and Indic conjuncts (GB9c), and breaks after a ZWJ before U+2701 and
+// the other assigned non-emoji symbols 17.0 dropped from Extended_Pictographic.
+// The tables are src/GraphemeBreakTable.hpp (tools/gen_grapheme_table.py).
+// Measured in Studio 2026-10-17 (GRX1017, GGX1017, GB17X1017, EPX1017,
+// IVX1017; tests/fixtures/client_maths/graphemes.lua). Until then this host
+// broke at every codepoint but combining marks and raised on bad UTF-8.
 namespace
 {
-// Decode one UTF-8 codepoint at `offset`. Returns its length, or 0 if invalid.
-std::size_t decodeCodepoint(const char* text, std::size_t length, std::size_t offset,
-                            std::uint32_t& codepoint)
-{
-    const auto byte = [&](std::size_t index) {
-        return static_cast<unsigned char>(text[index]);
-    };
-    const unsigned char lead = byte(offset);
-    std::size_t size = 0;
-    if (lead < 0x80) { codepoint = lead; return 1; }
-    else if ((lead & 0xE0) == 0xC0) { codepoint = lead & 0x1Fu; size = 2; }
-    else if ((lead & 0xF0) == 0xE0) { codepoint = lead & 0x0Fu; size = 3; }
-    else if ((lead & 0xF8) == 0xF0) { codepoint = lead & 0x07u; size = 4; }
-    else return 0;
+using GraphemeGcb = customluau::graphemebreak::Gcb;
+using GraphemeInCB = customluau::graphemebreak::InCB;
 
-    if (offset + size > length)
-        return 0;
-    for (std::size_t index = 1; index < size; ++index)
+struct GraphemeUnit
+{
+    std::size_t size = 1;
+    GraphemeGcb gcb = GraphemeGcb::Other;
+    bool pictographic = false;
+    GraphemeInCB incb = GraphemeInCB::None;
+};
+
+// One unit of the string at `offset`: a codepoint and its properties, or an
+// ill-formed run that a client treats as an ordinary character (Other: it takes
+// combining marks and follows a Prepend). A client's decoder does not raise. A
+// lead byte that cannot start a sequence (80-C1, F5-FF) is a unit of one byte;
+// a sequence stops at the first byte outside its allowed range and that byte
+// is part of the bad unit (E2 28 A1 is [E2 28][A1]; ED A0 80 is [ED A0][80]);
+// a sequence cut off by the end of the string is whatever it had read.
+GraphemeUnit graphemeUnitAt(const unsigned char* text, std::size_t length, std::size_t offset)
+{
+    GraphemeUnit unit;
+    const unsigned char lead = text[offset];
+    std::uint32_t codepoint = lead;
+    if (lead >= 0x80)
     {
-        const unsigned char continuation = byte(offset + index);
-        if ((continuation & 0xC0) != 0x80)
-            return 0;
-        codepoint = (codepoint << 6) | (continuation & 0x3Fu);
+        std::size_t need = 0;
+        unsigned char low = 0x80;
+        unsigned char high = 0xBF;
+        if (lead >= 0xC2 && lead <= 0xDF)
+        {
+            need = 1;
+            codepoint = lead & 0x1Fu;
+        }
+        else if (lead >= 0xE0 && lead <= 0xEF)
+        {
+            need = 2;
+            codepoint = lead & 0x0Fu;
+            if (lead == 0xE0)
+                low = 0xA0;
+            else if (lead == 0xED)
+                high = 0x9F;
+        }
+        else if (lead >= 0xF0 && lead <= 0xF4)
+        {
+            need = 3;
+            codepoint = lead & 0x07u;
+            if (lead == 0xF0)
+                low = 0x90;
+            else if (lead == 0xF4)
+                high = 0x8F;
+        }
+        else
+            return unit;
+
+        for (std::size_t index = 1; index <= need; ++index)
+        {
+            if (offset + index >= length)
+            {
+                unit.size = index;
+                return unit;
+            }
+            const unsigned char byte = text[offset + index];
+            if (byte < (index == 1 ? low : 0x80) || byte > (index == 1 ? high : 0xBF))
+            {
+                unit.size = index + 1;
+                return unit;
+            }
+            codepoint = (codepoint << 6) | (byte & 0x3Fu);
+        }
+        unit.size = need + 1;
     }
-    return size;
+
+    const auto& ranges = customluau::graphemebreak::kRanges;
+    const auto* found = std::upper_bound(std::begin(ranges), std::end(ranges), codepoint,
+                                         [](std::uint32_t value, const customluau::graphemebreak::Range& range) {
+                                             return value < range.first;
+                                         });
+    if (found != std::begin(ranges) && codepoint <= (found - 1)->last)
+    {
+        --found;
+        unit.gcb = found->gcb;
+        unit.pictographic = found->pictographic;
+        unit.incb = found->incb;
+    }
+    return unit;
 }
 
-// Codepoints that join to the preceding cluster rather than starting a new one.
-bool isClusterExtender(std::uint32_t codepoint)
+// The end (exclusive) of the cluster that starts at `start`, which must be a
+// cluster boundary: no rule looks back across one, so each cluster can be
+// segmented on its own.
+std::size_t graphemeClusterEnd(const unsigned char* text, std::size_t length, std::size_t start)
 {
-    return (codepoint >= 0x0300 && codepoint <= 0x036F) ||  // combining diacriticals
-           (codepoint >= 0x1AB0 && codepoint <= 0x1AFF) ||  // extended
-           (codepoint >= 0x1DC0 && codepoint <= 0x1DFF) ||  // supplement
-           (codepoint >= 0x20D0 && codepoint <= 0x20FF) ||  // for symbols
-           (codepoint >= 0xFE00 && codepoint <= 0xFE0F) ||  // variation selectors
-           (codepoint >= 0xFE20 && codepoint <= 0xFE2F) ||  // half marks
-           codepoint == 0x200D;                             // zero-width joiner
+    GraphemeUnit previous = graphemeUnitAt(text, length, start);
+    std::size_t offset = start + previous.size;
+
+    // GB11: ExtPict Extend* ZWJ x ExtPict. 1 = after ExtPict Extend*, 2 = after its ZWJ.
+    int emoji = previous.pictographic ? 1 : 0;
+    // GB12/13: regional indicators pair up; the count of them ending here.
+    int regional = previous.gcb == GraphemeGcb::Regional_Indicator ? 1 : 0;
+    // GB9c: Consonant [Extend Linker]* Linker [Extend Linker]* x Consonant.
+    // 1 = after a consonant and no linker yet, 2 = a linker seen since.
+    int conjunct = previous.incb == GraphemeInCB::Consonant ? 1 : 0;
+
+    while (offset < length)
+    {
+        const GraphemeUnit next = graphemeUnitAt(text, length, offset);
+        const GraphemeGcb a = previous.gcb;
+        const GraphemeGcb b = next.gcb;
+        bool join = false;
+        if (a == GraphemeGcb::CR && b == GraphemeGcb::LF)
+            join = true; // GB3
+        else if (a == GraphemeGcb::Control || a == GraphemeGcb::CR || a == GraphemeGcb::LF)
+            join = false; // GB4
+        else if (b == GraphemeGcb::Control || b == GraphemeGcb::CR || b == GraphemeGcb::LF)
+            join = false; // GB5
+        else if (a == GraphemeGcb::L &&
+                 (b == GraphemeGcb::L || b == GraphemeGcb::V || b == GraphemeGcb::LV || b == GraphemeGcb::LVT))
+            join = true; // GB6
+        else if ((a == GraphemeGcb::LV || a == GraphemeGcb::V) && (b == GraphemeGcb::V || b == GraphemeGcb::T))
+            join = true; // GB7
+        else if ((a == GraphemeGcb::LVT || a == GraphemeGcb::T) && b == GraphemeGcb::T)
+            join = true; // GB8
+        else if (b == GraphemeGcb::Extend || b == GraphemeGcb::ZWJ)
+            join = true; // GB9
+        else if (b == GraphemeGcb::SpacingMark)
+            join = true; // GB9a
+        else if (a == GraphemeGcb::Prepend)
+            join = true; // GB9b
+        else if (conjunct == 2 && next.incb == GraphemeInCB::Consonant)
+            join = true; // GB9c
+        else if (emoji == 2 && next.pictographic)
+            join = true; // GB11
+        else if (a == GraphemeGcb::Regional_Indicator && b == GraphemeGcb::Regional_Indicator && regional % 2 == 1)
+            join = true; // GB12/13
+        if (!join)
+            break; // GB999
+
+        if (next.pictographic)
+            emoji = 1;
+        else if (emoji == 1 && b == GraphemeGcb::Extend)
+            emoji = 1;
+        else if (emoji == 1 && b == GraphemeGcb::ZWJ)
+            emoji = 2;
+        else
+            emoji = 0;
+        regional = b == GraphemeGcb::Regional_Indicator ? regional + 1 : 0;
+        if (next.incb == GraphemeInCB::Consonant)
+            conjunct = 1;
+        else if (conjunct != 0 && next.incb == GraphemeInCB::Linker)
+            conjunct = 2;
+        else if (conjunct != 0 && next.incb == GraphemeInCB::Extend)
+            ; // keeps what it had
+        else
+            conjunct = 0;
+
+        previous = next;
+        offset += next.size;
+    }
+    return offset;
 }
 } // namespace
 
@@ -19023,47 +19768,25 @@ int Environment::Impl::lUtf8GraphemesIterator(lua_State* state)
 {
     std::size_t length = 0;
     const char* text = lua_tolstring(state, lua_upvalueindex(1), &length);
+    // The last byte a cluster may START at (1-based): a cluster that starts at
+    // or before it is yielded whole, however far past it it runs.
     const std::size_t last = static_cast<std::size_t>(lua_tointeger(state, lua_upvalueindex(2)));
 
     // Upvalue 3 is a one-slot table holding the cursor, because a C closure
     // cannot otherwise carry state across calls of a generic for loop.
     lua_rawgeti(state, lua_upvalueindex(3), 1);
-    std::size_t offset = static_cast<std::size_t>(lua_tointeger(state, -1));
+    const std::size_t offset = static_cast<std::size_t>(lua_tointeger(state, -1));
     lua_pop(state, 1);
 
-    if (!text || offset >= last)
+    if (!text || offset >= length || offset + 1 > last)
         return 0;
 
-    const std::size_t start = offset;
-    std::uint32_t codepoint = 0;
-    std::size_t size = decodeCodepoint(text, last, offset, codepoint);
-    if (size == 0)
-        return raiseLuaError(state, "invalid UTF-8 code");
-    offset += size;
-
-    // Absorb any marks that belong to the cluster just started.
-    while (offset < last)
-    {
-        std::uint32_t next = 0;
-        const std::size_t nextSize = decodeCodepoint(text, last, offset, next);
-        if (nextSize == 0 || !isClusterExtender(next))
-            break;
-        offset += nextSize;
-        // A joiner binds the following codepoint into the same cluster too.
-        if (next == 0x200D && offset < last)
-        {
-            std::uint32_t joined = 0;
-            const std::size_t joinedSize = decodeCodepoint(text, last, offset, joined);
-            if (joinedSize != 0)
-                offset += joinedSize;
-        }
-    }
-
-    lua_pushinteger(state, static_cast<lua_Integer>(offset));
+    const std::size_t end = graphemeClusterEnd(reinterpret_cast<const unsigned char*>(text), length, offset);
+    lua_pushinteger(state, static_cast<lua_Integer>(end));
     lua_rawseti(state, lua_upvalueindex(3), 1);
 
-    lua_pushinteger(state, static_cast<lua_Integer>(start + 1));
-    lua_pushinteger(state, static_cast<lua_Integer>(offset));
+    lua_pushinteger(state, static_cast<lua_Integer>(offset + 1));
+    lua_pushinteger(state, static_cast<lua_Integer>(end));
     return 2;
 }
 
@@ -19071,17 +19794,62 @@ int Environment::Impl::lUtf8Graphemes(lua_State* state)
 {
     std::size_t length = 0;
     const char* text = luaL_checklstring(state, 1, &length);
-    const lua_Integer first = luaL_optinteger(state, 2, 1);
-    const lua_Integer last = luaL_optinteger(state, 3, static_cast<lua_Integer>(length));
-    if (first < 1 || static_cast<std::size_t>(last) > length || first > last + 1)
-        return raiseLuaError(state, "initial position out of bounds");
+    const auto size = static_cast<lua_Integer>(length);
+    lua_Integer first = luaL_optinteger(state, 2, 1);
+    lua_Integer last = luaL_optinteger(state, 3, size);
+
+    // A client's bounds, measured over every i and j in -9..9 on two strings
+    // (GGX1017): a negative position counts from the end and one that lands
+    // before the string makes the iterator empty; 0 means 1; j past the end is
+    // the end; the iterator starts at the cluster that CONTAINS byte i (so
+    // "d" then U+034D, from byte 2 to 3, yields 1-3) and yields every cluster that
+    // starts at or before j. Nothing here raises: an iterator that yields
+    // nothing comes back instead.
+    bool empty = false;
+    if (first < 0)
+    {
+        first = size + first + 1;
+        empty = empty || first < 1;
+    }
+    else if (first == 0)
+        first = 1;
+    if (last < 0)
+    {
+        last = size + last + 1;
+        empty = empty || last < 1;
+    }
+    else if (last == 0)
+        last = 1;
+    if (last > size)
+        last = size;
+    empty = empty || first > size || first > last;
+
+    std::size_t cursor = length;
+    if (!empty)
+    {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(text);
+        for (std::size_t start = 0; start < length;)
+        {
+            const std::size_t end = graphemeClusterEnd(bytes, length, start);
+            if (end >= static_cast<std::size_t>(first))
+            {
+                cursor = start;
+                break;
+            }
+            start = end;
+        }
+    }
 
     lua_pushlstring(state, text, length);
-    lua_pushinteger(state, last);
+    lua_pushinteger(state, empty ? 0 : last);
     lua_createtable(state, 1, 0);
-    lua_pushinteger(state, first - 1);
+    lua_pushinteger(state, static_cast<lua_Integer>(cursor));
     lua_rawseti(state, -2, 1);
-    lua_pushcclosure(state, &lUtf8GraphemesIterator, "graphemes", 3);
+    // The ITERATOR has no debug name on a client: debug.info(it, "n") is ""
+    // there, as it is for utf8.codes' and pairs' iterators. It answered
+    // "graphemes", the name of the function that made it -- and a Luraph v15.1
+    // build calls exactly this iterator. Measured 2026-10-16 (ITERX1016).
+    lua_pushcclosure(state, &lUtf8GraphemesIterator, nullptr, 3);
     return 1;
 }
 

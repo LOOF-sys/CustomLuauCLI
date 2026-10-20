@@ -1,0 +1,14 @@
+IT| pairs==next false info <C>,-1,,0,true
+IT| pairs again same true
+IT| ipairs iter <C>,-1,,0,true same true
+IT| gmatch <C>,-1,,0,true same false
+IT| wrap <C>,-1,,0,true
+IT| next <C>,-1,next,0,true
+IT| utf8.codes <C>,-1,,0,true
+IT| graphemes <C>,-1,,0,true
+IT| select1 pairs 3 nil
+IT| ipairs n 3 0
+IT| rawset ret true
+IT| rawget nil
+IT| next(t) 0.7979324001207337
+IT| getfenv(0)==getfenv() true getfenv(1) true

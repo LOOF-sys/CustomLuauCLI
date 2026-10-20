@@ -1,0 +1,1943 @@
+FIT|v3x1_1_1|false
+FIT|v3xyz1_1_1|false
+FIT|v2x1_1_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_1_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr1_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_1_2|true
+FIT|v3xyz1_1_2|true
+FIT|v2x1_1_2|true
+FIT|cfx1_1_2|true
+FIT|cfr1_2|true
+FIT|v3x1_1_3|true
+FIT|v3xyz1_1_3|true
+FIT|v2x1_1_3|true
+FIT|cfx1_1_3|true
+FIT|cfr1_3|true
+FIT|v3x1_1_4|true
+FIT|v3xyz1_1_4|true
+FIT|v2x1_1_4|true
+FIT|cfx1_1_4|true
+FIT|cfr1_4|true
+FIT|v3x1_1_5|true
+FIT|v3xyz1_1_5|true
+FIT|v2x1_1_5|true
+FIT|cfx1_1_5|true
+FIT|cfr1_5|true
+FIT|v3x1_1_6|true
+FIT|v3xyz1_1_6|true
+FIT|v2x1_1_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_1_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr1_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_1_7|true
+FIT|v3xyz1_1_7|true
+FIT|v2x1_1_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_1_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr1_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_2_1|false
+FIT|v3xyz1_2_1|false
+FIT|v2x1_2_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_2_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr2_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_2_2|true
+FIT|v3xyz1_2_2|true
+FIT|v2x1_2_2|true
+FIT|cfx1_2_2|true
+FIT|cfr2_2|true
+FIT|v3x1_2_3|true
+FIT|v3xyz1_2_3|true
+FIT|v2x1_2_3|true
+FIT|cfx1_2_3|true
+FIT|cfr2_3|true
+FIT|v3x1_2_4|true
+FIT|v3xyz1_2_4|true
+FIT|v2x1_2_4|true
+FIT|cfx1_2_4|true
+FIT|cfr2_4|true
+FIT|v3x1_2_5|true
+FIT|v3xyz1_2_5|true
+FIT|v2x1_2_5|true
+FIT|cfx1_2_5|true
+FIT|cfr2_5|true
+FIT|v3x1_2_6|true
+FIT|v3xyz1_2_6|true
+FIT|v2x1_2_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_2_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr2_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_2_7|true
+FIT|v3xyz1_2_7|true
+FIT|v2x1_2_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_2_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr2_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_3_1|false
+FIT|v3xyz1_3_1|false
+FIT|v2x1_3_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_3_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr3_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_3_2|false
+FIT|v3xyz1_3_2|false
+FIT|v2x1_3_2|false
+FIT|cfx1_3_2|false
+FIT|cfr3_2|false
+FIT|v3x1_3_3|true
+FIT|v3xyz1_3_3|true
+FIT|v2x1_3_3|true
+FIT|cfx1_3_3|true
+FIT|cfr3_3|true
+FIT|v3x1_3_4|true
+FIT|v3xyz1_3_4|true
+FIT|v2x1_3_4|true
+FIT|cfx1_3_4|true
+FIT|cfr3_4|true
+FIT|v3x1_3_5|true
+FIT|v3xyz1_3_5|true
+FIT|v2x1_3_5|true
+FIT|cfx1_3_5|true
+FIT|cfr3_5|true
+FIT|v3x1_3_6|true
+FIT|v3xyz1_3_6|true
+FIT|v2x1_3_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_3_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr3_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_3_7|true
+FIT|v3xyz1_3_7|true
+FIT|v2x1_3_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_3_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr3_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_4_1|false
+FIT|v3xyz1_4_1|false
+FIT|v2x1_4_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_4_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr4_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_4_2|false
+FIT|v3xyz1_4_2|false
+FIT|v2x1_4_2|false
+FIT|cfx1_4_2|false
+FIT|cfr4_2|false
+FIT|v3x1_4_3|true
+FIT|v3xyz1_4_3|true
+FIT|v2x1_4_3|true
+FIT|cfx1_4_3|true
+FIT|cfr4_3|true
+FIT|v3x1_4_4|true
+FIT|v3xyz1_4_4|true
+FIT|v2x1_4_4|true
+FIT|cfx1_4_4|true
+FIT|cfr4_4|true
+FIT|v3x1_4_5|true
+FIT|v3xyz1_4_5|true
+FIT|v2x1_4_5|true
+FIT|cfx1_4_5|true
+FIT|cfr4_5|true
+FIT|v3x1_4_6|true
+FIT|v3xyz1_4_6|true
+FIT|v2x1_4_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_4_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr4_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_4_7|true
+FIT|v3xyz1_4_7|true
+FIT|v2x1_4_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_4_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr4_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_5_1|false
+FIT|v3xyz1_5_1|false
+FIT|v2x1_5_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_5_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr5_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_5_2|false
+FIT|v3xyz1_5_2|false
+FIT|v2x1_5_2|false
+FIT|cfx1_5_2|false
+FIT|cfr5_2|false
+FIT|v3x1_5_3|true
+FIT|v3xyz1_5_3|true
+FIT|v2x1_5_3|true
+FIT|cfx1_5_3|true
+FIT|cfr5_3|true
+FIT|v3x1_5_4|true
+FIT|v3xyz1_5_4|true
+FIT|v2x1_5_4|true
+FIT|cfx1_5_4|true
+FIT|cfr5_4|true
+FIT|v3x1_5_5|true
+FIT|v3xyz1_5_5|true
+FIT|v2x1_5_5|true
+FIT|cfx1_5_5|true
+FIT|cfr5_5|true
+FIT|v3x1_5_6|true
+FIT|v3xyz1_5_6|true
+FIT|v2x1_5_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_5_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr5_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_5_7|true
+FIT|v3xyz1_5_7|true
+FIT|v2x1_5_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_5_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr5_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_6_1|false
+FIT|v3xyz1_6_1|false
+FIT|v2x1_6_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_6_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr6_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_6_2|false
+FIT|v3xyz1_6_2|false
+FIT|v2x1_6_2|false
+FIT|cfx1_6_2|false
+FIT|cfr6_2|false
+FIT|v3x1_6_3|false
+FIT|v3xyz1_6_3|false
+FIT|v2x1_6_3|false
+FIT|cfx1_6_3|false
+FIT|cfr6_3|false
+FIT|v3x1_6_4|true
+FIT|v3xyz1_6_4|true
+FIT|v2x1_6_4|true
+FIT|cfx1_6_4|true
+FIT|cfr6_4|true
+FIT|v3x1_6_5|true
+FIT|v3xyz1_6_5|true
+FIT|v2x1_6_5|true
+FIT|cfx1_6_5|true
+FIT|cfr6_5|true
+FIT|v3x1_6_6|true
+FIT|v3xyz1_6_6|true
+FIT|v2x1_6_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_6_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr6_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_6_7|true
+FIT|v3xyz1_6_7|true
+FIT|v2x1_6_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_6_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr6_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_7_1|false
+FIT|v3xyz1_7_1|false
+FIT|v2x1_7_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_7_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr7_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_7_2|false
+FIT|v3xyz1_7_2|false
+FIT|v2x1_7_2|false
+FIT|cfx1_7_2|false
+FIT|cfr7_2|false
+FIT|v3x1_7_3|false
+FIT|v3xyz1_7_3|false
+FIT|v2x1_7_3|false
+FIT|cfx1_7_3|false
+FIT|cfr7_3|false
+FIT|v3x1_7_4|true
+FIT|v3xyz1_7_4|true
+FIT|v2x1_7_4|true
+FIT|cfx1_7_4|true
+FIT|cfr7_4|true
+FIT|v3x1_7_5|true
+FIT|v3xyz1_7_5|true
+FIT|v2x1_7_5|true
+FIT|cfx1_7_5|true
+FIT|cfr7_5|true
+FIT|v3x1_7_6|true
+FIT|v3xyz1_7_6|true
+FIT|v2x1_7_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_7_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr7_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_7_7|true
+FIT|v3xyz1_7_7|true
+FIT|v2x1_7_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_7_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr7_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_8_1|false
+FIT|v3xyz1_8_1|false
+FIT|v2x1_8_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_8_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr8_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_8_2|false
+FIT|v3xyz1_8_2|false
+FIT|v2x1_8_2|false
+FIT|cfx1_8_2|false
+FIT|cfr8_2|false
+FIT|v3x1_8_3|false
+FIT|v3xyz1_8_3|false
+FIT|v2x1_8_3|false
+FIT|cfx1_8_3|false
+FIT|cfr8_3|false
+FIT|v3x1_8_4|false
+FIT|v3xyz1_8_4|false
+FIT|v2x1_8_4|false
+FIT|cfx1_8_4|false
+FIT|cfr8_4|false
+FIT|v3x1_8_5|true
+FIT|v3xyz1_8_5|true
+FIT|v2x1_8_5|true
+FIT|cfx1_8_5|true
+FIT|cfr8_5|true
+FIT|v3x1_8_6|true
+FIT|v3xyz1_8_6|true
+FIT|v2x1_8_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_8_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr8_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_8_7|true
+FIT|v3xyz1_8_7|true
+FIT|v2x1_8_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_8_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr8_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_9_1|false
+FIT|v3xyz1_9_1|false
+FIT|v2x1_9_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_9_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr9_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_9_2|false
+FIT|v3xyz1_9_2|false
+FIT|v2x1_9_2|false
+FIT|cfx1_9_2|false
+FIT|cfr9_2|false
+FIT|v3x1_9_3|false
+FIT|v3xyz1_9_3|false
+FIT|v2x1_9_3|false
+FIT|cfx1_9_3|false
+FIT|cfr9_3|false
+FIT|v3x1_9_4|false
+FIT|v3xyz1_9_4|false
+FIT|v2x1_9_4|false
+FIT|cfx1_9_4|false
+FIT|cfr9_4|false
+FIT|v3x1_9_5|false
+FIT|v3xyz1_9_5|false
+FIT|v2x1_9_5|false
+FIT|cfx1_9_5|false
+FIT|cfr9_5|false
+FIT|v3x1_9_6|true
+FIT|v3xyz1_9_6|true
+FIT|v2x1_9_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_9_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr9_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_9_7|true
+FIT|v3xyz1_9_7|true
+FIT|v2x1_9_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_9_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr9_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_10_1|false
+FIT|v3xyz1_10_1|false
+FIT|v2x1_10_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_10_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr10_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_10_2|false
+FIT|v3xyz1_10_2|false
+FIT|v2x1_10_2|false
+FIT|cfx1_10_2|false
+FIT|cfr10_2|false
+FIT|v3x1_10_3|false
+FIT|v3xyz1_10_3|false
+FIT|v2x1_10_3|false
+FIT|cfx1_10_3|false
+FIT|cfr10_3|false
+FIT|v3x1_10_4|false
+FIT|v3xyz1_10_4|false
+FIT|v2x1_10_4|false
+FIT|cfx1_10_4|false
+FIT|cfr10_4|false
+FIT|v3x1_10_5|false
+FIT|v3xyz1_10_5|false
+FIT|v2x1_10_5|false
+FIT|cfx1_10_5|false
+FIT|cfr10_5|false
+FIT|v3x1_10_6|false
+FIT|v3xyz1_10_6|false
+FIT|v2x1_10_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_10_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr10_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_10_7|true
+FIT|v3xyz1_10_7|true
+FIT|v2x1_10_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_10_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr10_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_11_1|false
+FIT|v3xyz1_11_1|false
+FIT|v2x1_11_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_11_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr11_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_11_2|false
+FIT|v3xyz1_11_2|false
+FIT|v2x1_11_2|false
+FIT|cfx1_11_2|false
+FIT|cfr11_2|false
+FIT|v3x1_11_3|false
+FIT|v3xyz1_11_3|false
+FIT|v2x1_11_3|false
+FIT|cfx1_11_3|false
+FIT|cfr11_3|false
+FIT|v3x1_11_4|false
+FIT|v3xyz1_11_4|false
+FIT|v2x1_11_4|false
+FIT|cfx1_11_4|false
+FIT|cfr11_4|false
+FIT|v3x1_11_5|false
+FIT|v3xyz1_11_5|false
+FIT|v2x1_11_5|false
+FIT|cfx1_11_5|false
+FIT|cfr11_5|false
+FIT|v3x1_11_6|false
+FIT|v3xyz1_11_6|false
+FIT|v2x1_11_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_11_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr11_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_11_7|true
+FIT|v3xyz1_11_7|true
+FIT|v2x1_11_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_11_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr11_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_12_1|false
+FIT|v3xyz1_12_1|false
+FIT|v2x1_12_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx1_12_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfr12_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x1_12_2|false
+FIT|v3xyz1_12_2|false
+FIT|v2x1_12_2|false
+FIT|cfx1_12_2|false
+FIT|cfr12_2|false
+FIT|v3x1_12_3|false
+FIT|v3xyz1_12_3|false
+FIT|v2x1_12_3|false
+FIT|cfx1_12_3|false
+FIT|cfr12_3|false
+FIT|v3x1_12_4|false
+FIT|v3xyz1_12_4|false
+FIT|v2x1_12_4|false
+FIT|cfx1_12_4|false
+FIT|cfr12_4|false
+FIT|v3x1_12_5|false
+FIT|v3xyz1_12_5|false
+FIT|v2x1_12_5|false
+FIT|cfx1_12_5|false
+FIT|cfr12_5|false
+FIT|v3x1_12_6|false
+FIT|v3xyz1_12_6|false
+FIT|v2x1_12_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_12_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr12_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x1_12_7|false
+FIT|v3xyz1_12_7|false
+FIT|v2x1_12_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx1_12_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfr12_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_1_1|false
+FIT|v3xyz2_1_1|false
+FIT|v2x2_1_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_1_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_1_2|true
+FIT|v3xyz2_1_2|true
+FIT|v2x2_1_2|true
+FIT|cfx2_1_2|true
+FIT|v3x2_1_3|true
+FIT|v3xyz2_1_3|true
+FIT|v2x2_1_3|true
+FIT|cfx2_1_3|true
+FIT|v3x2_1_4|true
+FIT|v3xyz2_1_4|true
+FIT|v2x2_1_4|true
+FIT|cfx2_1_4|true
+FIT|v3x2_1_5|true
+FIT|v3xyz2_1_5|true
+FIT|v2x2_1_5|true
+FIT|cfx2_1_5|true
+FIT|v3x2_1_6|true
+FIT|v3xyz2_1_6|true
+FIT|v2x2_1_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_1_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_1_7|true
+FIT|v3xyz2_1_7|true
+FIT|v2x2_1_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_1_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_2_1|false
+FIT|v3xyz2_2_1|false
+FIT|v2x2_2_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_2_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_2_2|true
+FIT|v3xyz2_2_2|true
+FIT|v2x2_2_2|true
+FIT|cfx2_2_2|true
+FIT|v3x2_2_3|true
+FIT|v3xyz2_2_3|true
+FIT|v2x2_2_3|true
+FIT|cfx2_2_3|true
+FIT|v3x2_2_4|true
+FIT|v3xyz2_2_4|true
+FIT|v2x2_2_4|true
+FIT|cfx2_2_4|true
+FIT|v3x2_2_5|true
+FIT|v3xyz2_2_5|true
+FIT|v2x2_2_5|true
+FIT|cfx2_2_5|true
+FIT|v3x2_2_6|true
+FIT|v3xyz2_2_6|true
+FIT|v2x2_2_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_2_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_2_7|true
+FIT|v3xyz2_2_7|true
+FIT|v2x2_2_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_2_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_3_1|false
+FIT|v3xyz2_3_1|false
+FIT|v2x2_3_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_3_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_3_2|false
+FIT|v3xyz2_3_2|false
+FIT|v2x2_3_2|false
+FIT|cfx2_3_2|false
+FIT|v3x2_3_3|true
+FIT|v3xyz2_3_3|true
+FIT|v2x2_3_3|true
+FIT|cfx2_3_3|true
+FIT|v3x2_3_4|true
+FIT|v3xyz2_3_4|true
+FIT|v2x2_3_4|true
+FIT|cfx2_3_4|true
+FIT|v3x2_3_5|true
+FIT|v3xyz2_3_5|true
+FIT|v2x2_3_5|true
+FIT|cfx2_3_5|true
+FIT|v3x2_3_6|true
+FIT|v3xyz2_3_6|true
+FIT|v2x2_3_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_3_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_3_7|true
+FIT|v3xyz2_3_7|true
+FIT|v2x2_3_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_3_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_4_1|false
+FIT|v3xyz2_4_1|false
+FIT|v2x2_4_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_4_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_4_2|false
+FIT|v3xyz2_4_2|false
+FIT|v2x2_4_2|false
+FIT|cfx2_4_2|false
+FIT|v3x2_4_3|true
+FIT|v3xyz2_4_3|true
+FIT|v2x2_4_3|true
+FIT|cfx2_4_3|true
+FIT|v3x2_4_4|true
+FIT|v3xyz2_4_4|true
+FIT|v2x2_4_4|true
+FIT|cfx2_4_4|true
+FIT|v3x2_4_5|true
+FIT|v3xyz2_4_5|true
+FIT|v2x2_4_5|true
+FIT|cfx2_4_5|true
+FIT|v3x2_4_6|true
+FIT|v3xyz2_4_6|true
+FIT|v2x2_4_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_4_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_4_7|true
+FIT|v3xyz2_4_7|true
+FIT|v2x2_4_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_4_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_5_1|false
+FIT|v3xyz2_5_1|false
+FIT|v2x2_5_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_5_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_5_2|false
+FIT|v3xyz2_5_2|false
+FIT|v2x2_5_2|false
+FIT|cfx2_5_2|false
+FIT|v3x2_5_3|true
+FIT|v3xyz2_5_3|true
+FIT|v2x2_5_3|true
+FIT|cfx2_5_3|true
+FIT|v3x2_5_4|true
+FIT|v3xyz2_5_4|true
+FIT|v2x2_5_4|true
+FIT|cfx2_5_4|true
+FIT|v3x2_5_5|true
+FIT|v3xyz2_5_5|true
+FIT|v2x2_5_5|true
+FIT|cfx2_5_5|true
+FIT|v3x2_5_6|true
+FIT|v3xyz2_5_6|true
+FIT|v2x2_5_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_5_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_5_7|true
+FIT|v3xyz2_5_7|true
+FIT|v2x2_5_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_5_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_6_1|false
+FIT|v3xyz2_6_1|false
+FIT|v2x2_6_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_6_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_6_2|false
+FIT|v3xyz2_6_2|false
+FIT|v2x2_6_2|false
+FIT|cfx2_6_2|false
+FIT|v3x2_6_3|false
+FIT|v3xyz2_6_3|false
+FIT|v2x2_6_3|false
+FIT|cfx2_6_3|false
+FIT|v3x2_6_4|true
+FIT|v3xyz2_6_4|true
+FIT|v2x2_6_4|true
+FIT|cfx2_6_4|true
+FIT|v3x2_6_5|true
+FIT|v3xyz2_6_5|true
+FIT|v2x2_6_5|true
+FIT|cfx2_6_5|true
+FIT|v3x2_6_6|true
+FIT|v3xyz2_6_6|true
+FIT|v2x2_6_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_6_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_6_7|true
+FIT|v3xyz2_6_7|true
+FIT|v2x2_6_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_6_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_7_1|false
+FIT|v3xyz2_7_1|false
+FIT|v2x2_7_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_7_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_7_2|false
+FIT|v3xyz2_7_2|false
+FIT|v2x2_7_2|false
+FIT|cfx2_7_2|false
+FIT|v3x2_7_3|false
+FIT|v3xyz2_7_3|false
+FIT|v2x2_7_3|false
+FIT|cfx2_7_3|false
+FIT|v3x2_7_4|true
+FIT|v3xyz2_7_4|true
+FIT|v2x2_7_4|true
+FIT|cfx2_7_4|true
+FIT|v3x2_7_5|true
+FIT|v3xyz2_7_5|true
+FIT|v2x2_7_5|true
+FIT|cfx2_7_5|true
+FIT|v3x2_7_6|true
+FIT|v3xyz2_7_6|true
+FIT|v2x2_7_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_7_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_7_7|true
+FIT|v3xyz2_7_7|true
+FIT|v2x2_7_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_7_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_8_1|false
+FIT|v3xyz2_8_1|false
+FIT|v2x2_8_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_8_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_8_2|false
+FIT|v3xyz2_8_2|false
+FIT|v2x2_8_2|false
+FIT|cfx2_8_2|false
+FIT|v3x2_8_3|false
+FIT|v3xyz2_8_3|false
+FIT|v2x2_8_3|false
+FIT|cfx2_8_3|false
+FIT|v3x2_8_4|false
+FIT|v3xyz2_8_4|false
+FIT|v2x2_8_4|false
+FIT|cfx2_8_4|false
+FIT|v3x2_8_5|true
+FIT|v3xyz2_8_5|true
+FIT|v2x2_8_5|true
+FIT|cfx2_8_5|true
+FIT|v3x2_8_6|true
+FIT|v3xyz2_8_6|true
+FIT|v2x2_8_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_8_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_8_7|true
+FIT|v3xyz2_8_7|true
+FIT|v2x2_8_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_8_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_9_1|false
+FIT|v3xyz2_9_1|false
+FIT|v2x2_9_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_9_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_9_2|false
+FIT|v3xyz2_9_2|false
+FIT|v2x2_9_2|false
+FIT|cfx2_9_2|false
+FIT|v3x2_9_3|false
+FIT|v3xyz2_9_3|false
+FIT|v2x2_9_3|false
+FIT|cfx2_9_3|false
+FIT|v3x2_9_4|false
+FIT|v3xyz2_9_4|false
+FIT|v2x2_9_4|false
+FIT|cfx2_9_4|false
+FIT|v3x2_9_5|false
+FIT|v3xyz2_9_5|false
+FIT|v2x2_9_5|false
+FIT|cfx2_9_5|false
+FIT|v3x2_9_6|true
+FIT|v3xyz2_9_6|true
+FIT|v2x2_9_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_9_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_9_7|true
+FIT|v3xyz2_9_7|true
+FIT|v2x2_9_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_9_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_10_1|false
+FIT|v3xyz2_10_1|false
+FIT|v2x2_10_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_10_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_10_2|false
+FIT|v3xyz2_10_2|false
+FIT|v2x2_10_2|false
+FIT|cfx2_10_2|false
+FIT|v3x2_10_3|false
+FIT|v3xyz2_10_3|false
+FIT|v2x2_10_3|false
+FIT|cfx2_10_3|false
+FIT|v3x2_10_4|false
+FIT|v3xyz2_10_4|false
+FIT|v2x2_10_4|false
+FIT|cfx2_10_4|false
+FIT|v3x2_10_5|false
+FIT|v3xyz2_10_5|false
+FIT|v2x2_10_5|false
+FIT|cfx2_10_5|false
+FIT|v3x2_10_6|true
+FIT|v3xyz2_10_6|true
+FIT|v2x2_10_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_10_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_10_7|true
+FIT|v3xyz2_10_7|true
+FIT|v2x2_10_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_10_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_11_1|false
+FIT|v3xyz2_11_1|false
+FIT|v2x2_11_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_11_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_11_2|false
+FIT|v3xyz2_11_2|false
+FIT|v2x2_11_2|false
+FIT|cfx2_11_2|false
+FIT|v3x2_11_3|false
+FIT|v3xyz2_11_3|false
+FIT|v2x2_11_3|false
+FIT|cfx2_11_3|false
+FIT|v3x2_11_4|false
+FIT|v3xyz2_11_4|false
+FIT|v2x2_11_4|false
+FIT|cfx2_11_4|false
+FIT|v3x2_11_5|false
+FIT|v3xyz2_11_5|false
+FIT|v2x2_11_5|false
+FIT|cfx2_11_5|false
+FIT|v3x2_11_6|false
+FIT|v3xyz2_11_6|false
+FIT|v2x2_11_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_11_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_11_7|true
+FIT|v3xyz2_11_7|true
+FIT|v2x2_11_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_11_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_12_1|false
+FIT|v3xyz2_12_1|false
+FIT|v2x2_12_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx2_12_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x2_12_2|false
+FIT|v3xyz2_12_2|false
+FIT|v2x2_12_2|false
+FIT|cfx2_12_2|false
+FIT|v3x2_12_3|false
+FIT|v3xyz2_12_3|false
+FIT|v2x2_12_3|false
+FIT|cfx2_12_3|false
+FIT|v3x2_12_4|false
+FIT|v3xyz2_12_4|false
+FIT|v2x2_12_4|false
+FIT|cfx2_12_4|false
+FIT|v3x2_12_5|false
+FIT|v3xyz2_12_5|false
+FIT|v2x2_12_5|false
+FIT|cfx2_12_5|false
+FIT|v3x2_12_6|false
+FIT|v3xyz2_12_6|false
+FIT|v2x2_12_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_12_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x2_12_7|false
+FIT|v3xyz2_12_7|false
+FIT|v2x2_12_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx2_12_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_1_1|false
+FIT|v3xyz3_1_1|false
+FIT|v2x3_1_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_1_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_1_2|true
+FIT|v3xyz3_1_2|true
+FIT|v2x3_1_2|true
+FIT|cfx3_1_2|true
+FIT|v3x3_1_3|true
+FIT|v3xyz3_1_3|true
+FIT|v2x3_1_3|true
+FIT|cfx3_1_3|true
+FIT|v3x3_1_4|true
+FIT|v3xyz3_1_4|true
+FIT|v2x3_1_4|true
+FIT|cfx3_1_4|true
+FIT|v3x3_1_5|true
+FIT|v3xyz3_1_5|true
+FIT|v2x3_1_5|true
+FIT|cfx3_1_5|true
+FIT|v3x3_1_6|true
+FIT|v3xyz3_1_6|true
+FIT|v2x3_1_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_1_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_1_7|true
+FIT|v3xyz3_1_7|true
+FIT|v2x3_1_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_1_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_2_1|false
+FIT|v3xyz3_2_1|false
+FIT|v2x3_2_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_2_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_2_2|true
+FIT|v3xyz3_2_2|true
+FIT|v2x3_2_2|true
+FIT|cfx3_2_2|true
+FIT|v3x3_2_3|true
+FIT|v3xyz3_2_3|true
+FIT|v2x3_2_3|true
+FIT|cfx3_2_3|true
+FIT|v3x3_2_4|true
+FIT|v3xyz3_2_4|true
+FIT|v2x3_2_4|true
+FIT|cfx3_2_4|true
+FIT|v3x3_2_5|true
+FIT|v3xyz3_2_5|true
+FIT|v2x3_2_5|true
+FIT|cfx3_2_5|true
+FIT|v3x3_2_6|true
+FIT|v3xyz3_2_6|true
+FIT|v2x3_2_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_2_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_2_7|true
+FIT|v3xyz3_2_7|true
+FIT|v2x3_2_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_2_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_3_1|false
+FIT|v3xyz3_3_1|false
+FIT|v2x3_3_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_3_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_3_2|true
+FIT|v3xyz3_3_2|true
+FIT|v2x3_3_2|true
+FIT|cfx3_3_2|true
+FIT|v3x3_3_3|true
+FIT|v3xyz3_3_3|true
+FIT|v2x3_3_3|true
+FIT|cfx3_3_3|true
+FIT|v3x3_3_4|true
+FIT|v3xyz3_3_4|true
+FIT|v2x3_3_4|true
+FIT|cfx3_3_4|true
+FIT|v3x3_3_5|true
+FIT|v3xyz3_3_5|true
+FIT|v2x3_3_5|true
+FIT|cfx3_3_5|true
+FIT|v3x3_3_6|true
+FIT|v3xyz3_3_6|true
+FIT|v2x3_3_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_3_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_3_7|true
+FIT|v3xyz3_3_7|true
+FIT|v2x3_3_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_3_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_4_1|false
+FIT|v3xyz3_4_1|false
+FIT|v2x3_4_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_4_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_4_2|true
+FIT|v3xyz3_4_2|true
+FIT|v2x3_4_2|true
+FIT|cfx3_4_2|true
+FIT|v3x3_4_3|true
+FIT|v3xyz3_4_3|true
+FIT|v2x3_4_3|true
+FIT|cfx3_4_3|true
+FIT|v3x3_4_4|true
+FIT|v3xyz3_4_4|true
+FIT|v2x3_4_4|true
+FIT|cfx3_4_4|true
+FIT|v3x3_4_5|true
+FIT|v3xyz3_4_5|true
+FIT|v2x3_4_5|true
+FIT|cfx3_4_5|true
+FIT|v3x3_4_6|true
+FIT|v3xyz3_4_6|true
+FIT|v2x3_4_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_4_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_4_7|true
+FIT|v3xyz3_4_7|true
+FIT|v2x3_4_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_4_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_5_1|false
+FIT|v3xyz3_5_1|false
+FIT|v2x3_5_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_5_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_5_2|false
+FIT|v3xyz3_5_2|false
+FIT|v2x3_5_2|false
+FIT|cfx3_5_2|false
+FIT|v3x3_5_3|true
+FIT|v3xyz3_5_3|true
+FIT|v2x3_5_3|true
+FIT|cfx3_5_3|true
+FIT|v3x3_5_4|true
+FIT|v3xyz3_5_4|true
+FIT|v2x3_5_4|true
+FIT|cfx3_5_4|true
+FIT|v3x3_5_5|true
+FIT|v3xyz3_5_5|true
+FIT|v2x3_5_5|true
+FIT|cfx3_5_5|true
+FIT|v3x3_5_6|true
+FIT|v3xyz3_5_6|true
+FIT|v2x3_5_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_5_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_5_7|true
+FIT|v3xyz3_5_7|true
+FIT|v2x3_5_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_5_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_6_1|false
+FIT|v3xyz3_6_1|false
+FIT|v2x3_6_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_6_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_6_2|false
+FIT|v3xyz3_6_2|false
+FIT|v2x3_6_2|false
+FIT|cfx3_6_2|false
+FIT|v3x3_6_3|true
+FIT|v3xyz3_6_3|true
+FIT|v2x3_6_3|true
+FIT|cfx3_6_3|true
+FIT|v3x3_6_4|true
+FIT|v3xyz3_6_4|true
+FIT|v2x3_6_4|true
+FIT|cfx3_6_4|true
+FIT|v3x3_6_5|true
+FIT|v3xyz3_6_5|true
+FIT|v2x3_6_5|true
+FIT|cfx3_6_5|true
+FIT|v3x3_6_6|true
+FIT|v3xyz3_6_6|true
+FIT|v2x3_6_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_6_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_6_7|true
+FIT|v3xyz3_6_7|true
+FIT|v2x3_6_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_6_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_7_1|false
+FIT|v3xyz3_7_1|false
+FIT|v2x3_7_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_7_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_7_2|false
+FIT|v3xyz3_7_2|false
+FIT|v2x3_7_2|false
+FIT|cfx3_7_2|false
+FIT|v3x3_7_3|false
+FIT|v3xyz3_7_3|false
+FIT|v2x3_7_3|false
+FIT|cfx3_7_3|false
+FIT|v3x3_7_4|true
+FIT|v3xyz3_7_4|true
+FIT|v2x3_7_4|true
+FIT|cfx3_7_4|true
+FIT|v3x3_7_5|true
+FIT|v3xyz3_7_5|true
+FIT|v2x3_7_5|true
+FIT|cfx3_7_5|true
+FIT|v3x3_7_6|true
+FIT|v3xyz3_7_6|true
+FIT|v2x3_7_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_7_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_7_7|true
+FIT|v3xyz3_7_7|true
+FIT|v2x3_7_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_7_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_8_1|false
+FIT|v3xyz3_8_1|false
+FIT|v2x3_8_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_8_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_8_2|false
+FIT|v3xyz3_8_2|false
+FIT|v2x3_8_2|false
+FIT|cfx3_8_2|false
+FIT|v3x3_8_3|false
+FIT|v3xyz3_8_3|false
+FIT|v2x3_8_3|false
+FIT|cfx3_8_3|false
+FIT|v3x3_8_4|true
+FIT|v3xyz3_8_4|true
+FIT|v2x3_8_4|true
+FIT|cfx3_8_4|true
+FIT|v3x3_8_5|true
+FIT|v3xyz3_8_5|true
+FIT|v2x3_8_5|true
+FIT|cfx3_8_5|true
+FIT|v3x3_8_6|true
+FIT|v3xyz3_8_6|true
+FIT|v2x3_8_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_8_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_8_7|true
+FIT|v3xyz3_8_7|true
+FIT|v2x3_8_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_8_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_9_1|false
+FIT|v3xyz3_9_1|false
+FIT|v2x3_9_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_9_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_9_2|false
+FIT|v3xyz3_9_2|false
+FIT|v2x3_9_2|false
+FIT|cfx3_9_2|false
+FIT|v3x3_9_3|false
+FIT|v3xyz3_9_3|false
+FIT|v2x3_9_3|false
+FIT|cfx3_9_3|false
+FIT|v3x3_9_4|true
+FIT|v3xyz3_9_4|true
+FIT|v2x3_9_4|true
+FIT|cfx3_9_4|true
+FIT|v3x3_9_5|true
+FIT|v3xyz3_9_5|true
+FIT|v2x3_9_5|true
+FIT|cfx3_9_5|true
+FIT|v3x3_9_6|true
+FIT|v3xyz3_9_6|true
+FIT|v2x3_9_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_9_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_9_7|true
+FIT|v3xyz3_9_7|true
+FIT|v2x3_9_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_9_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_10_1|false
+FIT|v3xyz3_10_1|false
+FIT|v2x3_10_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_10_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_10_2|false
+FIT|v3xyz3_10_2|false
+FIT|v2x3_10_2|false
+FIT|cfx3_10_2|false
+FIT|v3x3_10_3|false
+FIT|v3xyz3_10_3|false
+FIT|v2x3_10_3|false
+FIT|cfx3_10_3|false
+FIT|v3x3_10_4|false
+FIT|v3xyz3_10_4|false
+FIT|v2x3_10_4|false
+FIT|cfx3_10_4|false
+FIT|v3x3_10_5|true
+FIT|v3xyz3_10_5|true
+FIT|v2x3_10_5|true
+FIT|cfx3_10_5|true
+FIT|v3x3_10_6|true
+FIT|v3xyz3_10_6|true
+FIT|v2x3_10_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_10_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_10_7|true
+FIT|v3xyz3_10_7|true
+FIT|v2x3_10_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_10_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_11_1|false
+FIT|v3xyz3_11_1|false
+FIT|v2x3_11_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_11_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_11_2|false
+FIT|v3xyz3_11_2|false
+FIT|v2x3_11_2|false
+FIT|cfx3_11_2|false
+FIT|v3x3_11_3|false
+FIT|v3xyz3_11_3|false
+FIT|v2x3_11_3|false
+FIT|cfx3_11_3|false
+FIT|v3x3_11_4|false
+FIT|v3xyz3_11_4|false
+FIT|v2x3_11_4|false
+FIT|cfx3_11_4|false
+FIT|v3x3_11_5|false
+FIT|v3xyz3_11_5|false
+FIT|v2x3_11_5|false
+FIT|cfx3_11_5|false
+FIT|v3x3_11_6|true
+FIT|v3xyz3_11_6|true
+FIT|v2x3_11_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_11_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_11_7|true
+FIT|v3xyz3_11_7|true
+FIT|v2x3_11_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_11_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_12_1|false
+FIT|v3xyz3_12_1|false
+FIT|v2x3_12_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx3_12_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x3_12_2|false
+FIT|v3xyz3_12_2|false
+FIT|v2x3_12_2|false
+FIT|cfx3_12_2|false
+FIT|v3x3_12_3|false
+FIT|v3xyz3_12_3|false
+FIT|v2x3_12_3|false
+FIT|cfx3_12_3|false
+FIT|v3x3_12_4|false
+FIT|v3xyz3_12_4|false
+FIT|v2x3_12_4|false
+FIT|cfx3_12_4|false
+FIT|v3x3_12_5|false
+FIT|v3xyz3_12_5|false
+FIT|v2x3_12_5|false
+FIT|cfx3_12_5|false
+FIT|v3x3_12_6|true
+FIT|v3xyz3_12_6|true
+FIT|v2x3_12_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_12_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x3_12_7|true
+FIT|v3xyz3_12_7|true
+FIT|v2x3_12_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx3_12_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_1_1|true
+FIT|v3xyz4_1_1|true
+FIT|v2x4_1_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_1_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_1_2|true
+FIT|v3xyz4_1_2|true
+FIT|v2x4_1_2|true
+FIT|cfx4_1_2|true
+FIT|v3x4_1_3|true
+FIT|v3xyz4_1_3|true
+FIT|v2x4_1_3|true
+FIT|cfx4_1_3|true
+FIT|v3x4_1_4|true
+FIT|v3xyz4_1_4|true
+FIT|v2x4_1_4|true
+FIT|cfx4_1_4|true
+FIT|v3x4_1_5|true
+FIT|v3xyz4_1_5|true
+FIT|v2x4_1_5|true
+FIT|cfx4_1_5|true
+FIT|v3x4_1_6|true
+FIT|v3xyz4_1_6|true
+FIT|v2x4_1_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_1_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_1_7|true
+FIT|v3xyz4_1_7|true
+FIT|v2x4_1_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_1_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_2_1|false
+FIT|v3xyz4_2_1|false
+FIT|v2x4_2_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_2_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_2_2|true
+FIT|v3xyz4_2_2|true
+FIT|v2x4_2_2|true
+FIT|cfx4_2_2|true
+FIT|v3x4_2_3|true
+FIT|v3xyz4_2_3|true
+FIT|v2x4_2_3|true
+FIT|cfx4_2_3|true
+FIT|v3x4_2_4|true
+FIT|v3xyz4_2_4|true
+FIT|v2x4_2_4|true
+FIT|cfx4_2_4|true
+FIT|v3x4_2_5|true
+FIT|v3xyz4_2_5|true
+FIT|v2x4_2_5|true
+FIT|cfx4_2_5|true
+FIT|v3x4_2_6|true
+FIT|v3xyz4_2_6|true
+FIT|v2x4_2_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_2_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_2_7|true
+FIT|v3xyz4_2_7|true
+FIT|v2x4_2_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_2_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_3_1|false
+FIT|v3xyz4_3_1|false
+FIT|v2x4_3_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_3_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_3_2|true
+FIT|v3xyz4_3_2|true
+FIT|v2x4_3_2|true
+FIT|cfx4_3_2|true
+FIT|v3x4_3_3|true
+FIT|v3xyz4_3_3|true
+FIT|v2x4_3_3|true
+FIT|cfx4_3_3|true
+FIT|v3x4_3_4|true
+FIT|v3xyz4_3_4|true
+FIT|v2x4_3_4|true
+FIT|cfx4_3_4|true
+FIT|v3x4_3_5|true
+FIT|v3xyz4_3_5|true
+FIT|v2x4_3_5|true
+FIT|cfx4_3_5|true
+FIT|v3x4_3_6|true
+FIT|v3xyz4_3_6|true
+FIT|v2x4_3_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_3_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_3_7|true
+FIT|v3xyz4_3_7|true
+FIT|v2x4_3_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_3_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_4_1|false
+FIT|v3xyz4_4_1|false
+FIT|v2x4_4_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_4_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_4_2|true
+FIT|v3xyz4_4_2|true
+FIT|v2x4_4_2|true
+FIT|cfx4_4_2|true
+FIT|v3x4_4_3|true
+FIT|v3xyz4_4_3|true
+FIT|v2x4_4_3|true
+FIT|cfx4_4_3|true
+FIT|v3x4_4_4|true
+FIT|v3xyz4_4_4|true
+FIT|v2x4_4_4|true
+FIT|cfx4_4_4|true
+FIT|v3x4_4_5|true
+FIT|v3xyz4_4_5|true
+FIT|v2x4_4_5|true
+FIT|cfx4_4_5|true
+FIT|v3x4_4_6|true
+FIT|v3xyz4_4_6|true
+FIT|v2x4_4_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_4_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_4_7|true
+FIT|v3xyz4_4_7|true
+FIT|v2x4_4_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_4_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_5_1|false
+FIT|v3xyz4_5_1|false
+FIT|v2x4_5_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_5_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_5_2|true
+FIT|v3xyz4_5_2|true
+FIT|v2x4_5_2|true
+FIT|cfx4_5_2|true
+FIT|v3x4_5_3|true
+FIT|v3xyz4_5_3|true
+FIT|v2x4_5_3|true
+FIT|cfx4_5_3|true
+FIT|v3x4_5_4|true
+FIT|v3xyz4_5_4|true
+FIT|v2x4_5_4|true
+FIT|cfx4_5_4|true
+FIT|v3x4_5_5|true
+FIT|v3xyz4_5_5|true
+FIT|v2x4_5_5|true
+FIT|cfx4_5_5|true
+FIT|v3x4_5_6|true
+FIT|v3xyz4_5_6|true
+FIT|v2x4_5_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_5_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_5_7|true
+FIT|v3xyz4_5_7|true
+FIT|v2x4_5_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_5_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_6_1|false
+FIT|v3xyz4_6_1|false
+FIT|v2x4_6_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_6_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_6_2|false
+FIT|v3xyz4_6_2|false
+FIT|v2x4_6_2|false
+FIT|cfx4_6_2|false
+FIT|v3x4_6_3|true
+FIT|v3xyz4_6_3|true
+FIT|v2x4_6_3|true
+FIT|cfx4_6_3|true
+FIT|v3x4_6_4|true
+FIT|v3xyz4_6_4|true
+FIT|v2x4_6_4|true
+FIT|cfx4_6_4|true
+FIT|v3x4_6_5|true
+FIT|v3xyz4_6_5|true
+FIT|v2x4_6_5|true
+FIT|cfx4_6_5|true
+FIT|v3x4_6_6|true
+FIT|v3xyz4_6_6|true
+FIT|v2x4_6_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_6_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_6_7|true
+FIT|v3xyz4_6_7|true
+FIT|v2x4_6_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_6_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_7_1|false
+FIT|v3xyz4_7_1|false
+FIT|v2x4_7_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_7_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_7_2|false
+FIT|v3xyz4_7_2|false
+FIT|v2x4_7_2|false
+FIT|cfx4_7_2|false
+FIT|v3x4_7_3|true
+FIT|v3xyz4_7_3|true
+FIT|v2x4_7_3|true
+FIT|cfx4_7_3|true
+FIT|v3x4_7_4|true
+FIT|v3xyz4_7_4|true
+FIT|v2x4_7_4|true
+FIT|cfx4_7_4|true
+FIT|v3x4_7_5|true
+FIT|v3xyz4_7_5|true
+FIT|v2x4_7_5|true
+FIT|cfx4_7_5|true
+FIT|v3x4_7_6|true
+FIT|v3xyz4_7_6|true
+FIT|v2x4_7_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_7_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_7_7|true
+FIT|v3xyz4_7_7|true
+FIT|v2x4_7_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_7_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_8_1|false
+FIT|v3xyz4_8_1|false
+FIT|v2x4_8_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_8_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_8_2|false
+FIT|v3xyz4_8_2|false
+FIT|v2x4_8_2|false
+FIT|cfx4_8_2|false
+FIT|v3x4_8_3|true
+FIT|v3xyz4_8_3|true
+FIT|v2x4_8_3|true
+FIT|cfx4_8_3|true
+FIT|v3x4_8_4|true
+FIT|v3xyz4_8_4|true
+FIT|v2x4_8_4|true
+FIT|cfx4_8_4|true
+FIT|v3x4_8_5|true
+FIT|v3xyz4_8_5|true
+FIT|v2x4_8_5|true
+FIT|cfx4_8_5|true
+FIT|v3x4_8_6|true
+FIT|v3xyz4_8_6|true
+FIT|v2x4_8_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_8_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_8_7|true
+FIT|v3xyz4_8_7|true
+FIT|v2x4_8_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_8_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_9_1|false
+FIT|v3xyz4_9_1|false
+FIT|v2x4_9_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_9_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_9_2|false
+FIT|v3xyz4_9_2|false
+FIT|v2x4_9_2|false
+FIT|cfx4_9_2|false
+FIT|v3x4_9_3|false
+FIT|v3xyz4_9_3|false
+FIT|v2x4_9_3|false
+FIT|cfx4_9_3|false
+FIT|v3x4_9_4|true
+FIT|v3xyz4_9_4|true
+FIT|v2x4_9_4|true
+FIT|cfx4_9_4|true
+FIT|v3x4_9_5|true
+FIT|v3xyz4_9_5|true
+FIT|v2x4_9_5|true
+FIT|cfx4_9_5|true
+FIT|v3x4_9_6|true
+FIT|v3xyz4_9_6|true
+FIT|v2x4_9_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_9_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_9_7|true
+FIT|v3xyz4_9_7|true
+FIT|v2x4_9_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_9_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_10_1|false
+FIT|v3xyz4_10_1|false
+FIT|v2x4_10_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_10_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_10_2|false
+FIT|v3xyz4_10_2|false
+FIT|v2x4_10_2|false
+FIT|cfx4_10_2|false
+FIT|v3x4_10_3|false
+FIT|v3xyz4_10_3|false
+FIT|v2x4_10_3|false
+FIT|cfx4_10_3|false
+FIT|v3x4_10_4|true
+FIT|v3xyz4_10_4|true
+FIT|v2x4_10_4|true
+FIT|cfx4_10_4|true
+FIT|v3x4_10_5|true
+FIT|v3xyz4_10_5|true
+FIT|v2x4_10_5|true
+FIT|cfx4_10_5|true
+FIT|v3x4_10_6|true
+FIT|v3xyz4_10_6|true
+FIT|v2x4_10_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_10_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_10_7|true
+FIT|v3xyz4_10_7|true
+FIT|v2x4_10_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_10_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_11_1|false
+FIT|v3xyz4_11_1|false
+FIT|v2x4_11_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_11_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_11_2|false
+FIT|v3xyz4_11_2|false
+FIT|v2x4_11_2|false
+FIT|cfx4_11_2|false
+FIT|v3x4_11_3|false
+FIT|v3xyz4_11_3|false
+FIT|v2x4_11_3|false
+FIT|cfx4_11_3|false
+FIT|v3x4_11_4|true
+FIT|v3xyz4_11_4|true
+FIT|v2x4_11_4|true
+FIT|cfx4_11_4|true
+FIT|v3x4_11_5|true
+FIT|v3xyz4_11_5|true
+FIT|v2x4_11_5|true
+FIT|cfx4_11_5|true
+FIT|v3x4_11_6|true
+FIT|v3xyz4_11_6|true
+FIT|v2x4_11_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_11_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_11_7|true
+FIT|v3xyz4_11_7|true
+FIT|v2x4_11_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_11_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_12_1|false
+FIT|v3xyz4_12_1|false
+FIT|v2x4_12_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx4_12_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x4_12_2|false
+FIT|v3xyz4_12_2|false
+FIT|v2x4_12_2|false
+FIT|cfx4_12_2|false
+FIT|v3x4_12_3|false
+FIT|v3xyz4_12_3|false
+FIT|v2x4_12_3|false
+FIT|cfx4_12_3|false
+FIT|v3x4_12_4|true
+FIT|v3xyz4_12_4|true
+FIT|v2x4_12_4|true
+FIT|cfx4_12_4|true
+FIT|v3x4_12_5|true
+FIT|v3xyz4_12_5|true
+FIT|v2x4_12_5|true
+FIT|cfx4_12_5|true
+FIT|v3x4_12_6|true
+FIT|v3xyz4_12_6|true
+FIT|v2x4_12_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_12_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x4_12_7|true
+FIT|v3xyz4_12_7|true
+FIT|v2x4_12_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx4_12_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_1_1|true
+FIT|v3xyz5_1_1|true
+FIT|v2x5_1_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_1_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_1_2|true
+FIT|v3xyz5_1_2|true
+FIT|v2x5_1_2|true
+FIT|cfx5_1_2|true
+FIT|v3x5_1_3|true
+FIT|v3xyz5_1_3|true
+FIT|v2x5_1_3|true
+FIT|cfx5_1_3|true
+FIT|v3x5_1_4|true
+FIT|v3xyz5_1_4|true
+FIT|v2x5_1_4|true
+FIT|cfx5_1_4|true
+FIT|v3x5_1_5|true
+FIT|v3xyz5_1_5|true
+FIT|v2x5_1_5|true
+FIT|cfx5_1_5|true
+FIT|v3x5_1_6|true
+FIT|v3xyz5_1_6|true
+FIT|v2x5_1_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_1_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_1_7|true
+FIT|v3xyz5_1_7|true
+FIT|v2x5_1_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_1_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_2_1|true
+FIT|v3xyz5_2_1|true
+FIT|v2x5_2_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_2_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_2_2|true
+FIT|v3xyz5_2_2|true
+FIT|v2x5_2_2|true
+FIT|cfx5_2_2|true
+FIT|v3x5_2_3|true
+FIT|v3xyz5_2_3|true
+FIT|v2x5_2_3|true
+FIT|cfx5_2_3|true
+FIT|v3x5_2_4|true
+FIT|v3xyz5_2_4|true
+FIT|v2x5_2_4|true
+FIT|cfx5_2_4|true
+FIT|v3x5_2_5|true
+FIT|v3xyz5_2_5|true
+FIT|v2x5_2_5|true
+FIT|cfx5_2_5|true
+FIT|v3x5_2_6|true
+FIT|v3xyz5_2_6|true
+FIT|v2x5_2_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_2_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_2_7|true
+FIT|v3xyz5_2_7|true
+FIT|v2x5_2_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_2_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_3_1|true
+FIT|v3xyz5_3_1|true
+FIT|v2x5_3_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_3_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_3_2|true
+FIT|v3xyz5_3_2|true
+FIT|v2x5_3_2|true
+FIT|cfx5_3_2|true
+FIT|v3x5_3_3|true
+FIT|v3xyz5_3_3|true
+FIT|v2x5_3_3|true
+FIT|cfx5_3_3|true
+FIT|v3x5_3_4|true
+FIT|v3xyz5_3_4|true
+FIT|v2x5_3_4|true
+FIT|cfx5_3_4|true
+FIT|v3x5_3_5|true
+FIT|v3xyz5_3_5|true
+FIT|v2x5_3_5|true
+FIT|cfx5_3_5|true
+FIT|v3x5_3_6|true
+FIT|v3xyz5_3_6|true
+FIT|v2x5_3_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_3_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_3_7|true
+FIT|v3xyz5_3_7|true
+FIT|v2x5_3_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_3_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_4_1|false
+FIT|v3xyz5_4_1|false
+FIT|v2x5_4_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_4_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_4_2|true
+FIT|v3xyz5_4_2|true
+FIT|v2x5_4_2|true
+FIT|cfx5_4_2|true
+FIT|v3x5_4_3|true
+FIT|v3xyz5_4_3|true
+FIT|v2x5_4_3|true
+FIT|cfx5_4_3|true
+FIT|v3x5_4_4|true
+FIT|v3xyz5_4_4|true
+FIT|v2x5_4_4|true
+FIT|cfx5_4_4|true
+FIT|v3x5_4_5|true
+FIT|v3xyz5_4_5|true
+FIT|v2x5_4_5|true
+FIT|cfx5_4_5|true
+FIT|v3x5_4_6|true
+FIT|v3xyz5_4_6|true
+FIT|v2x5_4_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_4_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_4_7|true
+FIT|v3xyz5_4_7|true
+FIT|v2x5_4_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_4_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_5_1|false
+FIT|v3xyz5_5_1|false
+FIT|v2x5_5_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_5_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_5_2|true
+FIT|v3xyz5_5_2|true
+FIT|v2x5_5_2|true
+FIT|cfx5_5_2|true
+FIT|v3x5_5_3|true
+FIT|v3xyz5_5_3|true
+FIT|v2x5_5_3|true
+FIT|cfx5_5_3|true
+FIT|v3x5_5_4|true
+FIT|v3xyz5_5_4|true
+FIT|v2x5_5_4|true
+FIT|cfx5_5_4|true
+FIT|v3x5_5_5|true
+FIT|v3xyz5_5_5|true
+FIT|v2x5_5_5|true
+FIT|cfx5_5_5|true
+FIT|v3x5_5_6|true
+FIT|v3xyz5_5_6|true
+FIT|v2x5_5_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_5_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_5_7|true
+FIT|v3xyz5_5_7|true
+FIT|v2x5_5_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_5_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_6_1|false
+FIT|v3xyz5_6_1|false
+FIT|v2x5_6_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_6_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_6_2|true
+FIT|v3xyz5_6_2|true
+FIT|v2x5_6_2|true
+FIT|cfx5_6_2|true
+FIT|v3x5_6_3|true
+FIT|v3xyz5_6_3|true
+FIT|v2x5_6_3|true
+FIT|cfx5_6_3|true
+FIT|v3x5_6_4|true
+FIT|v3xyz5_6_4|true
+FIT|v2x5_6_4|true
+FIT|cfx5_6_4|true
+FIT|v3x5_6_5|true
+FIT|v3xyz5_6_5|true
+FIT|v2x5_6_5|true
+FIT|cfx5_6_5|true
+FIT|v3x5_6_6|true
+FIT|v3xyz5_6_6|true
+FIT|v2x5_6_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_6_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_6_7|true
+FIT|v3xyz5_6_7|true
+FIT|v2x5_6_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_6_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_7_1|false
+FIT|v3xyz5_7_1|false
+FIT|v2x5_7_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_7_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_7_2|false
+FIT|v3xyz5_7_2|false
+FIT|v2x5_7_2|false
+FIT|cfx5_7_2|false
+FIT|v3x5_7_3|true
+FIT|v3xyz5_7_3|true
+FIT|v2x5_7_3|true
+FIT|cfx5_7_3|true
+FIT|v3x5_7_4|true
+FIT|v3xyz5_7_4|true
+FIT|v2x5_7_4|true
+FIT|cfx5_7_4|true
+FIT|v3x5_7_5|true
+FIT|v3xyz5_7_5|true
+FIT|v2x5_7_5|true
+FIT|cfx5_7_5|true
+FIT|v3x5_7_6|true
+FIT|v3xyz5_7_6|true
+FIT|v2x5_7_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_7_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_7_7|true
+FIT|v3xyz5_7_7|true
+FIT|v2x5_7_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_7_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_8_1|false
+FIT|v3xyz5_8_1|false
+FIT|v2x5_8_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_8_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_8_2|false
+FIT|v3xyz5_8_2|false
+FIT|v2x5_8_2|false
+FIT|cfx5_8_2|false
+FIT|v3x5_8_3|true
+FIT|v3xyz5_8_3|true
+FIT|v2x5_8_3|true
+FIT|cfx5_8_3|true
+FIT|v3x5_8_4|true
+FIT|v3xyz5_8_4|true
+FIT|v2x5_8_4|true
+FIT|cfx5_8_4|true
+FIT|v3x5_8_5|true
+FIT|v3xyz5_8_5|true
+FIT|v2x5_8_5|true
+FIT|cfx5_8_5|true
+FIT|v3x5_8_6|true
+FIT|v3xyz5_8_6|true
+FIT|v2x5_8_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_8_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_8_7|true
+FIT|v3xyz5_8_7|true
+FIT|v2x5_8_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_8_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_9_1|false
+FIT|v3xyz5_9_1|false
+FIT|v2x5_9_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_9_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_9_2|false
+FIT|v3xyz5_9_2|false
+FIT|v2x5_9_2|false
+FIT|cfx5_9_2|false
+FIT|v3x5_9_3|true
+FIT|v3xyz5_9_3|true
+FIT|v2x5_9_3|true
+FIT|cfx5_9_3|true
+FIT|v3x5_9_4|true
+FIT|v3xyz5_9_4|true
+FIT|v2x5_9_4|true
+FIT|cfx5_9_4|true
+FIT|v3x5_9_5|true
+FIT|v3xyz5_9_5|true
+FIT|v2x5_9_5|true
+FIT|cfx5_9_5|true
+FIT|v3x5_9_6|true
+FIT|v3xyz5_9_6|true
+FIT|v2x5_9_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_9_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_9_7|true
+FIT|v3xyz5_9_7|true
+FIT|v2x5_9_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_9_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_10_1|false
+FIT|v3xyz5_10_1|false
+FIT|v2x5_10_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_10_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_10_2|false
+FIT|v3xyz5_10_2|false
+FIT|v2x5_10_2|false
+FIT|cfx5_10_2|false
+FIT|v3x5_10_3|true
+FIT|v3xyz5_10_3|true
+FIT|v2x5_10_3|true
+FIT|cfx5_10_3|true
+FIT|v3x5_10_4|true
+FIT|v3xyz5_10_4|true
+FIT|v2x5_10_4|true
+FIT|cfx5_10_4|true
+FIT|v3x5_10_5|true
+FIT|v3xyz5_10_5|true
+FIT|v2x5_10_5|true
+FIT|cfx5_10_5|true
+FIT|v3x5_10_6|true
+FIT|v3xyz5_10_6|true
+FIT|v2x5_10_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_10_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_10_7|true
+FIT|v3xyz5_10_7|true
+FIT|v2x5_10_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_10_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_11_1|false
+FIT|v3xyz5_11_1|false
+FIT|v2x5_11_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_11_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_11_2|false
+FIT|v3xyz5_11_2|false
+FIT|v2x5_11_2|false
+FIT|cfx5_11_2|false
+FIT|v3x5_11_3|false
+FIT|v3xyz5_11_3|false
+FIT|v2x5_11_3|false
+FIT|cfx5_11_3|false
+FIT|v3x5_11_4|true
+FIT|v3xyz5_11_4|true
+FIT|v2x5_11_4|true
+FIT|cfx5_11_4|true
+FIT|v3x5_11_5|true
+FIT|v3xyz5_11_5|true
+FIT|v2x5_11_5|true
+FIT|cfx5_11_5|true
+FIT|v3x5_11_6|true
+FIT|v3xyz5_11_6|true
+FIT|v2x5_11_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_11_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_11_7|true
+FIT|v3xyz5_11_7|true
+FIT|v2x5_11_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_11_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_12_1|false
+FIT|v3xyz5_12_1|false
+FIT|v2x5_12_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|cfx5_12_1|ERR invalid argument #3 to 'FuzzyEq' (number expected, got nil)
+FIT|v3x5_12_2|false
+FIT|v3xyz5_12_2|false
+FIT|v2x5_12_2|false
+FIT|cfx5_12_2|false
+FIT|v3x5_12_3|false
+FIT|v3xyz5_12_3|false
+FIT|v2x5_12_3|false
+FIT|cfx5_12_3|false
+FIT|v3x5_12_4|true
+FIT|v3xyz5_12_4|true
+FIT|v2x5_12_4|true
+FIT|cfx5_12_4|true
+FIT|v3x5_12_5|true
+FIT|v3xyz5_12_5|true
+FIT|v2x5_12_5|true
+FIT|cfx5_12_5|true
+FIT|v3x5_12_6|true
+FIT|v3xyz5_12_6|true
+FIT|v2x5_12_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_12_6|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3x5_12_7|true
+FIT|v3xyz5_12_7|true
+FIT|v2x5_12_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfx5_12_7|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v2eps0|true
+FIT|cfeps0|true
+FIT|v3eps0|true
+FIT|v2eps-1|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfeps-1|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3eps-1|true
+FIT|v2eps0.1|true
+FIT|cfeps0.1|true
+FIT|v3eps0.1|true
+FIT|v2eps0.10000000149011612|true
+FIT|cfeps0.10000000149011612|true
+FIT|v3eps0.10000000149011612|true
+FIT|v2eps0.1000001|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|cfeps0.1000001|ERR The eps value provided to FuzzyEq should be a small positive value <= 0.1
+FIT|v3eps0.1000001|true
+FIT|v2eps1e-30|true
+FIT|cfeps1e-30|true
+FIT|v3eps1e-30|true
+FIT|asin1|-0#-1.5260715484619141#-0
+FIT|acos1|0,0,0#3.0968677997589111
+FIT|asin2|-0#-1.4655280113220215#-0
+FIT|acos2|0,0,0#3.0363242626190186
+FIT|asin3|-0#-1.4551267623901367#-0
+FIT|acos3|0,0,0#3.0259230136871338
+FIT|asin4|-0#-1.4292569160461426#-0
+FIT|acos4|0,0,0#3.0000531673431396
+FIT|asin5|-0#-1.4157222509384155#-0
+FIT|acos5|0,0,0#2.9865186214447021
+FIT|asin6|-0#-1.3704615831375122#-0
+FIT|acos6|0,0,0#2.9412579536437988
+FIT|asin7|-0#-1.2532358169555664#-0
+FIT|acos7|0,0,0#2.8240323066711426
+FIT|asin8|-0#-1.1777288913726807#-0
+FIT|acos8|0,0,0#2.7485251426696777
+FIT|asin9|-0#-1.1557075977325439#-0
+FIT|acos9|0,0,0#2.726503849029541
+FIT|asin10|-0#-1.1197694540023804#-0
+FIT|acos10|0,0,0#2.690565824508667
+FIT|asin11|-0#-0.96338814496994019#-0
+FIT|acos11|0,0,0#2.534184455871582
+FIT|asin12|-0#-0.94638586044311523#-0
+FIT|acos12|0,0,0#2.5171821117401123
+FIT|asin13|-0#-0.91175252199172974#-0
+FIT|acos13|0,0,0#2.4825489521026611
+FIT|asin14|-0#-0.84806209802627563#-0
+FIT|acos14|0,0,0#2.418858528137207
+FIT|asin15|-0#-0.81327950954437256#-0
+FIT|acos15|0,0,0#2.3840758800506592
+FIT|asin16|-0#-0.81042271852493286#-0
+FIT|acos16|0,0,0#2.3812189102172852
+FIT|asin17|-0#-0.78539824485778809#-0
+FIT|acos17|0,0,0#2.3561944961547852
+FIT|asin18|-0#-0.70013678073883057#-0
+FIT|acos18|0,0,0#2.2709331512451172
+FIT|asin19|-0#-0.62047767639160156#-0
+FIT|acos19|0,0,0#2.1912739276885986
+FIT|asin20|-0#-0.6011204719543457#-0
+FIT|acos20|0,0,0#2.1719167232513428
+FIT|asin21|-0#-0.54766541719436646#-0
+FIT|acos21|0,0,0#2.1184616088867188
+FIT|asin22|-0#-0.52359879016876221#-0
+FIT|acos22|0,0,0#2.0943951606750488
+FIT|asin23|-0#-0.44923064112663269#-0
+FIT|acos23|0,0,0#2.0200269222259521
+FIT|asin24|-0#-0.41653022170066833#-0
+FIT|acos24|0,0,0#1.9873266220092773
+FIT|asin25|-0#-0.38598924875259399#-0
+FIT|acos25|0,0,0#1.9567855596542358
+FIT|asin26|-0#-0.37967079877853394#-0
+FIT|acos26|0,0,0#1.9504671096801758
+FIT|asin27|-0#-0.34252044558525085#-0
+FIT|acos27|0,0,0#1.9133167266845703
+FIT|asin28|-0#-0.32704296708106995#-0
+FIT|acos28|0,0,0#1.8978393077850342
+FIT|asin29|-0#-0.30469265580177307#-0
+FIT|acos29|0,0,0#1.8754889965057373
+FIT|asin30|-0#-0.26786848902702332#-0
+FIT|acos30|0,0,0#1.8386647701263428
+FIT|asin31|-0#0.16217844188213348#-0
+FIT|acos31|0,0,0#1.4086178541183472
+FIT|asin32|-0#0.30469265580177307#-0
+FIT|acos32|0,0,0#1.2661036252975464
+FIT|asin33|-0#0.31998947262763977#-0
+FIT|acos33|0,0,0#1.2508068084716797
+FIT|asin34|-0#0.34913522005081177#-0
+FIT|acos34|0,0,0#1.2216610908508301
+FIT|asin35|-0#0.51865237951278687#-0
+FIT|acos35|0,0,0#1.052143931388855
+FIT|asin36|-0#0.52359879016876221#-0
+FIT|acos36|0,0,0#1.0471975803375244
+FIT|asin37|-0#0.5287787914276123#-0
+FIT|acos37|0,0,0#1.0420175790786743
+FIT|asin38|-0#0.54522812366485596#-0
+FIT|acos38|0,0,0#1.0255682468414307
+FIT|asin39|-0#0.64018189907073975#-0
+FIT|acos39|0,0,0#0.93061447143554688
+FIT|asin40|-0#0.6435011625289917#-0
+FIT|acos40|0,0,0#0.92729520797729492
+FIT|asin41|-0#0.78539824485778809#-0
+FIT|acos41|0,0,0#0.78539806604385376
+FIT|asin42|-0#0.8222811222076416#-0
+FIT|acos42|0,0,0#0.74851524829864502
+FIT|asin43|-0#0.84806209802627563#-0
+FIT|acos43|0,0,0#0.72273427248001099
+FIT|asin44|-0#0.99083542823791504#-0
+FIT|acos44|0,0,0#0.57996088266372681
+FIT|asin45|-0#1.1197694540023804#-0
+FIT|acos45|0,0,0#0.45102685689926147
+FIT|asin46|-0#1.2183561325073242#-0
+FIT|acos46|0,0,0#0.35244017839431763
+FIT|asin47|-0#1.2532358169555664#-0
+FIT|acos47|0,0,0#0.31756028532981873
+FIT|asin48|-0#1.3704615831375122#-0
+FIT|acos48|0,0,0#0.20033474266529083
+FIT|asin49|-0#1.4292569160461426#-0
+FIT|acos49|0,0,0#0.14153940975666046
+FIT|asin50|-0#1.4655280113220215#-0
+FIT|acos50|0,0,0#0.10526839643716812
+FIT|asin51|-0#1.5260715484619141#-0
+FIT|acos51|0,0,0#0.044723466038703918
+FIT|ab1|2.4036080877091166
+FIT|abcf1|0,0,0,0.90090608596801758,0.28024247288703918,0.33140969276428223,-0.19673871994018555,0.94432497024536133,-0.26371240615844727,-0.38686186075210571,0.17237898707389832,0.90588259696960449#0,0,0,0.38429400324821472,0.39988178014755249,-0.83211338520050049,-0.0025341212749481201,-0.90086519718170166,-0.43409156799316406,-0.92320728302001953,0.16892749071121216,-0.34518373012542725
+FIT|ab2|2.8942042465705717
+FIT|abcf2|0,0,0,0.23693153262138367,0.064889430999755859,-0.96935689449310303,0.63645321130752563,0.74348241090774536,0.20533198118209839,0.73402369022369385,-0.66559994220733643,0.13485532999038696#0,0,0,0.0051759155467152596,0.0072530154138803482,0.99996030330657959,-0.97502791881561279,-0.22198247909545898,0.006656968966126442,0.22202196717262268,-0.97502362728118896,0.0059229298494756222
+FIT|abcf3|0,0,0,0.053218167275190353,-0.33808311820030212,-0.93961036205291748,0.12881028652191162,0.93540686368942261,-0.32927501201629639,0.99024027585983276,-0.10350805521011353,0.09332922101020813#0,0,0,0.52263689041137695,-0.32490286231040955,-0.78821873664855957,-0.77279382944107056,0.20991611480712891,-0.59893643856048584,0.36005598306655884,0.92215687036514282,-0.14137303829193115
+FIT|ab4|1.4761096711289583
+FIT|abcf4|0,0,0,-0.67857378721237183,-0.58971422910690308,-0.43792083859443665,0.42898058891296387,0.16578477621078491,-0.88797014951705933,0.5962492823600769,-0.79041284322738647,0.14047876000404358#0,0,0,-0.58944380283355713,-0.1991024911403656,0.78288835287094116,-0.28959786891937256,-0.85264790058135986,-0.43488448858261108,0.75411474704742432,-0.483062744140625,0.44492840766906738
+FIT|ab5|3.0519960427995438
+FIT|abcf5|0,0,0,-0.54274612665176392,-0.16065005958080292,0.82438957691192627,0.83577704429626465,-0.20040184259414673,0.51119059324264526,0.083086401224136353,0.96645259857177734,0.2430349588394165#0,0,0,0.49882644414901733,0.092044726014137268,-0.8618004322052002,0.31172612309455872,-0.9468567967414856,0.079303793609142303,-0.80870211124420166,-0.3082045316696167,-0.50100994110107422
+FIT|ab6|2.9914976649024467
+FIT|abcf6|0,0,0,-0.0093831047415733337,-0.01620493084192276,0.9998246431350708,0.29598754644393921,0.95501726865768433,0.018256472423672676,-0.95514565706253052,0.2961069643497467,-0.0041645695455372334#0,0,0,0.19483946263790131,0.13021543622016907,-0.97215300798416138,-0.085589021444320679,-0.98511028289794922,-0.14910478889942169,-0.97709369659423828,0.11225715279579163,-0.18079334497451782
+FIT|ab7|1.5374962575005697
+FIT|abcf7|0,0,0,0.69128161668777466,0.49364805221557617,0.52767539024353027,-0.60904026031494141,0.0050781965255737305,0.79312306642532349,0.38884401321411133,-0.86964690685272217,0.30416202545166016#0,0,0,-0.41492986679077148,-0.17227527499198914,0.89339488744735718,-0.90187066793441772,0.20765942335128784,-0.37882295250892639,-0.12026000022888184,-0.96291160583496094,-0.24153409898281097
+FIT|ab8|2.5849320861691956
+FIT|abcf8|0,0,0,-0.52185404300689697,0.59979814291000366,0.606556236743927,-0.39554393291473389,-0.80013805627822876,0.45091474056243896,0.75578653812408447,-0.0046079456806182861,0.65480178594589233#0,0,0,-0.23603168129920959,-0.37628814578056335,-0.89593321084976196,0.92985540628433228,-0.35524272918701172,-0.095767959952354431,-0.28223741054534912,-0.85569256544113159,0.43374210596084595
+FIT|ab9|2.4479394962534662
+FIT|abcf9|0,0,0,0.2497640997171402,0.28917971253395081,-0.92411738634109497,0.60043948888778687,0.70247328281402588,0.3821043074131012,0.75966459512710571,-0.65031254291534424,0.0018176728626713157#0,0,0,0.31773743033409119,-0.94157296419143677,0.11172862350940704,-0.25780075788497925,0.027608014643192291,0.96580362319946289,-0.91245919466018677,-0.3356756865978241,-0.23396611213684082
+FIT|ab10|1.3606973488318059
+FIT|abcf10|0,0,0,-0.58449608087539673,-0.72768527269363403,0.35894078016281128,0.8112415075302124,-0.53274017572402954,0.24098767340183258,0.015858978033065796,0.43204402923583984,0.90171307325363159#0,0,0,-0.043936904519796371,0.086100898683071136,0.99531710147857666,0.4802587628364563,-0.87178951501846313,0.09661538153886795,0.8760257363319397,0.4822547435760498,-0.0030469764024019241
+FIT|ab11|2.1682427652237961
+FIT|abcf11|0,0,0,-0.091511823236942291,-0.10770339518785477,-0.98996239900588989,-0.95073318481445312,-0.28624948859214783,0.11902812868356705,-0.29619604349136353,0.95208251476287842,-0.076201975345611572#0,0,0,0.77778089046478271,-0.096749112010002136,-0.62104469537734985,0.42097020149230957,-0.65353906154632568,0.62902373075485229,-0.46673443913459778,-0.75068396329879761,-0.46758165955543518
+FIT|ab12|3.0306778283225091
+FIT|abcf12|0,0,0,0.047698516398668289,0.17410169541835785,0.98357176780700684,-0.14208421111106873,-0.97349697351455688,0.17920875549316406,0.98870474100112915,-0.1482979953289032,-0.021697256714105606#0,0,0,-0.04336296021938324,0.070654958486557007,-0.99655783176422119,-0.73786449432373047,-0.67476546764373779,-0.015733696520328522,-0.67355453968048096,0.7346423864364624,0.081393614411354065
+FIT|ab13|0.46497993120288356
+FIT|abcf13|0,0,0,-0.10906010121107101,0.21563397347927094,0.97036480903625488,-0.81831204891204834,0.53472417593002319,-0.21079690754413605,-0.56433254480361938,-0.81705081462860107,0.11813881248235703#0,0,0,-0.36701244115829468,-0.061270806938409805,0.92819595336914062,-0.6484527587890625,0.73226946592330933,-0.2080632746219635,-0.66694140434265137,-0.67825305461883545,-0.30848324298858643
+FIT|ab14|2.5465736201721842
+FIT|abcf14|0,0,0,-0.70212793350219727,-0.1756502091884613,-0.69004589319229126,0.67804884910583496,-0.46082216501235962,-0.57261919975280762,-0.21740773320198059,-0.86993670463562012,0.44265556335449219#0,0,0,-0.88156610727310181,-0.12619715929031372,-0.45487967133522034,-0.44969367980957031,-0.06859232485294342,0.89054518938064575,-0.14358551800251007,0.98963087797164917,0.0037185992114245892
+FIT|ab15|2.2107050308574907
+FIT|abcf15|0,0,0,0.83288997411727905,0.45264509320259094,-0.31844419240951538,0.42369693517684937,-0.15133024752140045,0.89307337999343872,0.35605508089065552,-0.87875568866729736,-0.31782576441764832#0,0,0,-0.097681097686290741,-0.92410475015640259,-0.36944389343261719,-0.46246224641799927,-0.28655827045440674,0.83905482292175293,-0.88124173879623413,0.25281363725662231,-0.39937227964401245
+FIT|ab16|2.9082932379418347
+FIT|abcf16|0,0,0,0.36929461359977722,-0.28185024857521057,-0.88554048538208008,-0.78353291749954224,0.41794678568840027,-0.45977896451950073,0.49969759583473206,0.86364400386810303,-0.066493459045886993#0,0,0,0.30721718072891235,0.7981378436088562,-0.51826012134552002,0.92823094129562378,-0.13127666711807251,0.34807154536247253,0.20977365970611572,-0.58799862861633301,-0.78118664026260376
+FIT|ab17|2.7634727145917473
+FIT|abcf17|0,0,0,-0.50671684741973877,0.44558823108673096,0.73803061246871948,-0.084124565124511719,0.8264307975769043,-0.55671834945678711,-0.85799837112426758,-0.34418505430221558,-0.38128146529197693#0,0,0,0.57490259408950806,-0.1123119592666626,0.81047701835632324,0.422284334897995,-0.80769377946853638,-0.41146886348724365,0.70083010196685791,0.57880634069442749,-0.41691768169403076
+FIT|ab18|2.5862613179368226
+FIT|abcf18|0,0,0,-0.47829973697662354,0.2237074226140976,-0.84922569990158081,-0.79633891582489014,0.29719445109367371,0.52680140733718872,0.37023460865020752,0.92824047803878784,0.035998888313770294#0,0,0,0.074379079043865204,0.32578375935554504,0.94251400232315063,-0.92350471019744873,-0.33414527773857117,0.18837760388851166,0.37630698084831238,-0.88442742824554443,0.27600941061973572
+FIT|ab19|0.29758416480111483
+FIT|abcf19|0,0,0,0.16175112128257751,-0.022294852882623672,0.98657971620559692,0.49027532339096069,0.8694489598274231,-0.060733415186405182,-0.85642671585083008,0.49351942539215088,0.15156497061252594#0,0,0,-0.1213512122631073,0.00080401112791150808,0.99260932207107544,0.56465846300125122,0.82248824834823608,0.068365968763828278,-0.81635451316833496,0.56878161430358887,-0.10026393085718155
+FIT|ab20|2.9545935338742768
+FIT|abcf20|0,0,0,0.044106006622314453,0.80927324295043945,0.58577424287796021,-0.37999343872070312,-0.52868354320526123,0.75901162624359131,0.92393702268600464,-0.25606733560562134,0.28420042991638184#0,0,0,-0.31935980916023254,0.60369199514389038,-0.73045551776885986,0.75083434581756592,-0.30907872319221497,-0.58371067047119141,-0.57814973592758179,-0.73486483097076416,-0.35456538200378418
+FIT|abz1|0
+FIT|abzcf1|0,0,0,1,-0,0,0,1,-0,0,0,1
+FIT|abz2|0
+FIT|abzcf2|0,0,0,1,-9.9999997473787516e-05,0,9.9999997473787516e-05,1,-0,0,0,1
+FIT|abz3|0.010000871339745558
+FIT|abzcf3|0,0,0,0.99994999170303345,-0.0099998330697417259,0,0.0099998330697417259,0.99994999170303345,-0,0,0,1
+FIT|abz4|0.50000002469944416
+FIT|abzcf4|0,0,0,0.87758255004882812,-0.47942554950714111,0,0.47942554950714111,0.87758255004882812,-0,0,0,1
+FIT|abz5|1.0000000347686513
+FIT|abzcf5|0,0,0,0.54030227661132812,-0.84147095680236816,0,0.84147095680236816,0.54030227661132812,-0,0,0,1
+FIT|abz6|2.0000000088841454
+FIT|abzcf6|0,0,0,-0.41614684462547302,-0.9092974066734314,0,0.9092974066734314,-0.41614684462547302,-0,0,0,1
+FIT|abz7|3.0000000194944447
+FIT|abzcf7|0,0,0,-0.98999249935150146,-0.14112000167369843,0,0.14112000167369843,-0.98999249935150146,-0,0,0,1
+FIT|abz8|3.0999996712674691
+FIT|abzcf8|0,0,0,-0.99913513660430908,-0.041580758988857269,0,0.041580758988857269,-0.99913513660430908,-0,0,0,1
+FIT|abz9|3.1415926535897931
+FIT|abzcf9|0,0,0,-1,-2.5351816930196946e-06,0,2.5351816930196946e-06,-1,-0,0,0,1
+FIT|abz10|3.1415926535897931
+FIT|abzcf10|0,0,0,-1,8.7422776573475858e-08,0,-8.7422776573475858e-08,-1,-0,0,-0,1

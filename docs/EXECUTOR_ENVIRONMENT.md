@@ -80,8 +80,8 @@ under `--roblox`.
 
 | routine | functionality | use in debugging |
 |---|---|---|
-| `hookfunction(f, hook)`, `replaceclosure(f, hook)` | **REAL.** Replaces `f` **in place** (every reference to it runs `hook`) and returns a copy that still runs the original. A Lua `f` is pointed at a shared trampoline prototype; a C `f`'s entry point is swapped. A frame of `f` that is running when it is hooked finishes as the original; only later calls run `hook`. Hooking a function the debugger hooked stacks on top of it. | The script's own hooks. For **your** hooks use `xdebug.hookfunc` (below), which the script cannot detect. |
-| `restorefunction(f)`, `restoreclosure(f)` | **REAL.** Undoes a hook; returns `nil` whether or not one was there. A guest cannot undo the debugger's hook. | — |
+| `hookfunction(f, hook)`, `replaceclosure(f, hook)` | **REAL.** Replaces `f` **in place** (every reference to it runs `hook`) and returns a copy that still runs the original. A Lua `f` is pointed at a shared trampoline prototype; a C `f`'s entry point is swapped. A frame of `f` that is running when it is hooked -- or a C `f` suspended in a yield, e.g. a coroutine inside `pcall` when `pcall` is hooked -- finishes as the original; only later calls run `hook`. Hooking a function the debugger hooked stacks on top of it. The hook record belongs to the closure, not its address: a hooked function that is collected takes its record with it. | The script's own hooks. For **your** hooks use `xdebug.hookfunc` (below), which the script cannot detect. |
+| `restorefunction(f)`, `restoreclosure(f)` | **REAL.** Undoes a hook; returns `nil` whether or not one was there. A guest cannot undo the debugger's hook. Only a function that is still hooked, by that record, is written back (security, 2026-10-19: a closure at a collected target's address used to get the dead one's prototype). | — |
 | `hookmetamethod(object, name, f)` | **REAL.** Swaps `getrawmetatable(object)[name]` and returns the old value. | The script hooking `__namecall`/`__index` on `game` — a common anti-tamper and a common feature. |
 | `newcclosure(f)` | **REAL.** A C closure forwarding to `f`; `iscclosure` is true for it. | Scripts wrap hooks in it so they look native. |
 | `clonefunction(f)` | **REAL.** A distinct copy (`~= f`) sharing `f`'s code — and its environment; a C clone keeps the same native pointer, so the env log still names it. A hooked `f`'s clone keeps the hook. | — |
@@ -98,7 +98,7 @@ Each alias is a separate function object (`replaceclosure ~= hookfunction`,
 | routine | functionality | use in debugging |
 |---|---|---|
 | `getrawmetatable(v)` | **REAL.** The metatable, ignoring `__metatable` (`getrawmetatable(game).__metatable` is `"The metatable is locked"`). | The way to `game`'s `__index`/`__newindex`/`__namecall` — `xdebug.hookfunc(getrawmetatable(game).__newindex, ...)` sees every property write. |
-| `setrawmetatable(v, mt)` | **REAL.** Sets it, ignoring `__metatable`. | — |
+| `setrawmetatable(v, mt)` | **REAL.** Sets it, ignoring `__metatable`. A userdata cannot be given a host type's metatable it does not already have (`setrawmetatable cannot give a userdata another type's metatable`): the host reads a userdata's payload as the type its metatable names. | — |
 | `isreadonly(t)` | **REAL.** Luau's readonly flag; `false` for non-tables. | Libraries are frozen; a script freezes its own tables. |
 | `setreadonly(t, on)` | **REAL.** Sets/clears it. | Unfreeze a table to patch it (from the debugger, `xdebug.getfenv()` already writes through frozen tables). |
 
@@ -119,14 +119,14 @@ the call-depth limit exactly where stock does).
 | `debug.getlocals(level\|f)` | **REAL.** The frame's local *values*, positionally, plus `n`, plus each keyed by name (`l.n`, `l[1]`, `l.x`). A finished function: `{ n = 0 }`. | Read a VM frame's state in one call. |
 | `debug.setlocal(level\|f, i, v)` | **REAL.** Writes a named local; returns its name. Not visible to code the optimiser already reasoned about at `-O2`. | Under `symbolic`, writing a symbolized register this way is a concrete event ([C-sym](DEBUGGER.md#the-debug-library-is-not-a-way-around-it)). |
 | `debug.getstack(level\|f [, i])` | **REAL.** Raw register slots, named or not. | The VM's unnamed temporaries. |
-| `debug.setstack(level\|f, i, v)` | **REAL.** Writes a register slot. | — |
+| `debug.setstack(level\|f, i, v)` | **REAL.** Writes a register slot of a Lua frame (`debug.setstack level is not a Lua function` for a C function's frame, whose slots C code reads back unchecked). | — |
 | `debug.getupvalue(f, i)`, `debug.getupvalues(f)` | **REAL.** Upvalue *values* (not `name, value`). | A VM closure's upvalues are its instruction tables, constant pools and environment. Under `symbolic`, a symbolized upvalue read this way carries its symbol. |
-| `debug.setupvalue(f, i, v)` | **REAL.** Writes one; a constant upvalue `-O2` folded into the code is unaffected. | Under `symbolic`, writing a symbolized upvalue this way is a concrete event ([C-sym](DEBUGGER.md#the-debug-library-is-not-a-way-around-it)). |
+| `debug.setupvalue(f, i, v)` | **REAL.** Writes one of a Lua function's; a constant upvalue `-O2` folded into the code is unaffected. A C function's are refused (`debug.setupvalue expects a Lua function`). | Under `symbolic`, writing a symbolized upvalue this way is a concrete event ([C-sym](DEBUGGER.md#the-debug-library-is-not-a-way-around-it)). |
 | `debug.getconstant(f, i)`, `debug.getconstants(f)` | **REAL.** The prototype's constants. | Fingerprint a function by its constants; find a VM's opcode strings. |
-| `debug.setconstant(f, i, v)` | **REAL.** Rewrites one (`"konst"` → `"changed"` takes effect). | — |
+| `debug.setconstant(f, i, v)` | **REAL.** Rewrites one (`"konst"` → `"changed"` takes effect). The value must be of the constant's own type (`debug.setconstant expects a string for constant 1, got number`), and a function constant cannot be replaced: the VM trusts a constant's type unchecked. | — |
 | `debug.getproto(f, i)`, `debug.getprotos(f)` | **REAL.** Child prototypes, as functions. | Walk a chunk's nested functions. |
 | `debug.setproto(f, i, p)` | **REAL, `--unsafe` only** (always allowed in a debugger handler). Replaces a child prototype; refuses a different upvalue count. | — |
-| `debug.getregistry()` | **REAL.** A stable view of the registry without the debugger's entries; writes carry through. | — |
+| `debug.getregistry()` | **REAL.** A stable view of the registry without the debugger's entries; writes carry through -- except to the host's own entries (a light-userdata key or value, a `__customluau*` / `CustomLuau.*` key), which keep their values. | — |
 | `debug.gethook()`, `debug.sethook([f, mask, count])` | **REAL.** Lua-5.1-style hooks over the single-step callback; starts at the next interpreter entry. | Prefer the debugger: it covers the first instruction and the script cannot see it. |
 
 ## Instances and signals

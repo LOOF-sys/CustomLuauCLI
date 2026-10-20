@@ -888,6 +888,20 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/executor_unc_runtime.cmake"
     )
 
+    # What the guest can do to hookfunction's records and the debug surface
+    # around it (security, 2026-10-19): records tied to their closure, not its
+    # address; a hooked C function's suspended frames; setconstant keeps a
+    # constant's type; setstack/setupvalue stay out of C frames and functions;
+    # getregistry edits leave the host's entries alone.
+    add_test(
+        NAME custom-luau-executor-hook-security-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/executor_hook_security.lua"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/executor-hook-security-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/executor_hook_security_runtime.cmake"
+    )
+
     # The smoke script covers core Luau, the DataModel, the scheduler, the
     # services and the UNC surface. Plain mode runs the core sections only, so
     # a break there is not misreported as an environment problem.
@@ -1197,6 +1211,29 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_firesignal_runtime.cmake"
     )
 
+    # --envdump-members logs property reads/writes on host objects, with their
+    # values; --envdump-exact writes numbers round-trippably; and a thread
+    # closed while it waited is not resumed by the scheduler.
+    add_test(
+        NAME custom-luau-envdump-members-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/envdump-members-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/envdump_members_runtime.cmake"
+    )
+
+    # A hook body's writefile is the debugger's even when the hooked function
+    # ran on a guest coroutine: real file, on disk, invisible to the guest.
+    add_test(
+        NAME custom-luau-debugger-hookwrite-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DGUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_hookwrite_guest.lua"
+            "-DSETUP=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/debugger_hookwrite_setup.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-hookwrite-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_hookwrite_runtime.cmake"
+    )
+
     add_test(
         NAME custom-luau-debugger-firesignal-nesting-runtime
         COMMAND "${CMAKE_COMMAND}"
@@ -1432,6 +1469,29 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_errmon_frames_runtime.cmake"
     )
 
+    # One set of registrations for every thread: connected once on the main
+    # thread, they fire inside coroutines, generators and scheduler tasks.
+    add_test(
+        NAME custom-luau-debugger-threads-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-threads-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_threads_runtime.cmake"
+    )
+
+    # A stop whose callback reallocates the stopped thread's stack: the step
+    # hook must not read the old stack afterwards (the callee of a CALL, a table
+    # access's value and table).
+    add_test(
+        NAME custom-luau-debugger-stackmove-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debugger-stackmove-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/debugger_stackmove_runtime.cmake"
+    )
+
     add_test(
         NAME custom-luau-symbolic-pcallmove-runtime
         COMMAND "${CMAKE_COMMAND}"
@@ -1522,6 +1582,20 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/enum_identity.luau"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/enum-identity-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/enum_identity_runtime.cmake"
+    )
+
+    # How close to the 20,000-frame limit host operations still work, against a
+    # Studio server Script. A host operation that spends a call frame a client
+    # does not fails one level early -- EnumItem.EnumType did, and Luraph v15.1
+    # runs its environment battery two frames from the limit, so every v15.1
+    # sample decrypted garbage.
+    add_test(
+        NAME custom-luau-frame-edge-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/frame_edge.luau"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/frame-edge-runtime-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/frame_edge_runtime.cmake"
     )
 
     # Datatype properties that must be FLOAT32, with the exact Studio values.
@@ -2021,6 +2095,20 @@ if(BUILD_TESTING AND CUSTOM_LUAU_BUILD_TESTS)
             "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
             "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/color3-tohsv-runtime-test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/color3_tohsv_runtime.cmake"
+    )
+
+    # The client's maths, bit for bit: CFrame in float32 with the UCRT's float
+    # trig, every Euler order, FuzzyEq's relative rule, Vector2/Vector3,
+    # UDim2:Lerp's rounding -- plus the library sweep, instance probes, Hangul
+    # normalisation and library key order a Luraph v15.1 build fingerprints.
+    # Every expected line is a Studio capture (2026-10-16).
+    add_test(
+        NAME custom-luau-client-maths-runtime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DEXECUTABLE=$<TARGET_FILE:custom-luau>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/client-maths-runtime-test"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/client_maths"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/client_maths_runtime.cmake"
     )
 
     # InstanceHandle was a missing global; its two constructor refusals use

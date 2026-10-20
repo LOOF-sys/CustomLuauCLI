@@ -212,9 +212,9 @@ When it fires:
   zero again, `"clock"` measures from the moment it fired (so the handler's own
   time counts toward the next period). A timer keeps firing until
   `xdebug.disconnect(registration)`.
-- **Across every thread.** Unlike every other registration, a timer does not
-  belong to the thread that registered it: every guest thread's instructions
-  count toward it, and it fires on whichever thread is running. Registering one
+- **Across every thread.** Like every registration (see [Threads](#threads)),
+  a timer is every thread's: every guest thread's instructions count toward one
+  shared period, and it fires on whichever thread is running. Registering one
   turns single-stepping on for every thread, since it is checked from the step
   hook.
 
@@ -475,14 +475,45 @@ xdebug.connect("watch", function(context) audit(context) context.step() end, "cf
 
 ## Threads
 
-The debugger is per-thread. The setup script runs once, on the main thread, and
-the registrations it creates live in that thread's session; a coroutine the
-guest spawns starts clean. Two exceptions: a [timer](#timers) counts and fires
-on every thread, and the [symbolic engine](#symbolic-execution-the-symbolic-table) runs on every thread
-— each with an engine state and an output table of its own, so `symbolic.decompile(LX)` returns one program
-per thread (see [Output](#output)). Two coroutines are two separate executions, and a
-registration follows the thread it was created on. (Extending a registration to
-cover coroutines the guest spawns is a planned refinement.)
+**One set of registrations, every thread.** (owner, 2026-10-18) Everything
+`xdebug.connect` registers applies on every thread the guest runs — the main
+thread, every coroutine (`coroutine.create`/`resume`, `coroutine.wrap`
+generators, coroutines nested in coroutines), every scheduler task
+(`task.spawn`, `task.defer`, `task.delay`, signal handlers) — exactly as on the
+thread that registered it, from each thread's first instruction. Nothing is
+registered again per thread, and an event inside a coroutine cannot be missed.
+The same as the [symbolic engine](#symbolic-execution-the-symbolic-table),
+whose callbacks are likewise one set across threads; there each thread also has
+an engine state and an output table of its own, so `symbolic.decompile(LX)`
+returns one program per thread (see [Output](#output)).
+
+A callback that wants one thread only says so itself: a stop runs on the
+thread it stopped, so `context.thread` and `coroutine.running()` are that
+thread.
+
+```lua
+local MAIN = coroutine.running()        -- the setup runs on the main thread
+xdebug.connect("operation", function(context)
+    if context.thread ~= MAIN then      -- or coroutine.running() ~= MAIN
+        print("add inside a coroutine or task", context.line)
+    end
+    context.resume()
+end, "add")
+```
+
+What *is* per thread is execution state: the line a thread is on (`"line"`
+stops fire per line change of that thread), a `context.step()` a stop asked
+for (the next line of the thread that asked), the call a thread is stopped in
+(`skip`, `args`), and `exit()` (it unwinds the thread that stopped). A watch
+that bound to a **local variable** is the one registration tied to a thread:
+a local is a frame of one thread's stack, so it is watched on that stack.
+
+A registration connected from inside a handler — on whichever thread — is
+live on every thread from the next event; one disconnected from any thread is
+gone from all of them. The debugger's own code is never reported, wherever it
+runs: a handler that creates and resumes a coroutine of its own runs debugger
+code on that coroutine, and nothing it does there is an event.
+(`tests/debugger_threads_runtime.cmake`)
 
 ## The script's environment, hooks, and ordering
 
@@ -743,6 +774,8 @@ operation that failed, not just the message:
 | field | meaning |
 |---|---|
 | `context.error` | the error message |
+| `context.protected` | `true` for an error a protected call is about to catch -- a `pcall`, or the `coroutine.resume` of a coroutine it ends; `false` for the one that ends the run |
+| `context.threadended` | `true` when the error ends a coroutine (nothing inside it caught it); absent otherwise |
 | `context.cause` | the object the operation was applied to |
 | `context.parameters` | the operands, an array with `n` |
 | `context.operation` | `settable`, `gettable`, `call`, `namecall`, `arith`, `unary` |
@@ -762,6 +795,20 @@ alongside.
 
 Errors raised inside a debugger callback are not caught -- otherwise a mistake
 in the callback would re-enter it.
+
+**An error that ends a coroutine.** (owner, 2026-10-18) Nothing inside the
+coroutine caught it, so the coroutine dies and its resumer gets `false, error`
+(or, through `coroutine.wrap`, has it raised again). It stops the monitor on
+the dying coroutine, frames still in place, with `context.threadended = true`
+and `context.protected = true`: `coroutine.resume` runs a coroutine in
+protected mode and is what catches it, and the run goes on — so a handler
+waiting for the run's end (`protected == false`) is not fooled by it. That holds for a coroutine whose body is a C
+function too (`coroutine.create(error)`), which never runs a Lua instruction.
+Luau hands its error hook only errors a `pcall` on the raising thread is about
+to swallow, so these never reached the monitor before; a patched copy of its
+`ldo.cpp` hands them over. Through `coroutine.wrap` the same error is raised
+again in the caller, and that raise is reported in its own right if a `pcall`
+there catches it.
 
 **Every error the guest raises, none the host does.** (owner, 2026-10-12) That
 includes an error raised where the thread could not yield -- in a metamethod:
@@ -1058,14 +1105,17 @@ arguments mean:
 | `"monitor"` | `"calls"` (+ functions), `"globals"` (+ mode, names) or `"error"` | see [connect and disconnect](#connect-and-disconnect) |
 | `"timer"` | `"clock"` or `"count"`, then the milliseconds or the instruction count | every period, on the instruction running then, after all its other events — see [Timers](#timers) |
 
-**Internals.** Registrations belong to the *thread* that registered them (its
-debugger session) — except timers, which count and fire on every thread. The callback is held in the debugger's private reference
-table; a watch on a name that does not exist yet is retried when the line
-changes; every kind except buffer/Instance watches and `monitor error` makes the
-VM single-step, and the debugger's step hook decodes each instruction against
-the thread's registrations. When one matches, the handler runs on the same
-thread, with a freshly built [context](#the-context), before the instruction
-executes. Returns an opaque userdata handle whose metatable is locked
+**Internals.** Registrations are one set, every thread's (see
+[Threads](#threads)); only execution state — the line, a pending step, the
+call stopped in — is kept per thread. The callback is held in the debugger's
+private reference table and runs in the one callback environment, whichever
+thread it fires on; a watch on a name that does not exist yet is retried when
+the line changes; every kind except buffer/Instance watches and `monitor
+error` makes the VM single-step — every guest thread, existing ones included —
+and the debugger's step hook decodes each instruction against the
+registrations. When one matches, the handler runs on the thread executing the
+instruction, with a freshly built [context](#the-context), before the
+instruction executes. Returns an opaque userdata handle whose metatable is locked
 (`__metatable` is `"The metatable is locked"`).
 
 Argument errors are specific: `xdebug.connect: unknown kind '<k>'`,
@@ -1089,11 +1139,13 @@ dispatch mode the guest has no API to read.
 
 **Purpose.** Drop a registration.
 
-**Internals.** Finds the registration by id in the thread's session, releases
+**Internals.** Finds the registration by id among the registrations (every
+thread's: any thread can drop any), releases
 its callback and parameter references; `true` when found, `false` when already
 gone. Safe to call twice, and from inside any handler, the registration's own
-included. A handler runs in the middle of the debugger's walk of the thread's
-registrations, so there the registration is only marked dead — it never fires
+included. A handler runs in the middle of the debugger's walk of the
+registrations — and one handler's guest code can open another walk on another
+thread inside it — so there the registration is only marked dead — it never fires
 again — and is removed when the walk ends. A registration a handler
 **connects** is live from the next event, not the one being dispatched. (Until
 2026-10-13 the claim above was not true — D2: disconnect erased the
@@ -1636,7 +1688,7 @@ Built afresh for each stop (in the debugger's memory category):
 | `globals`, `registry`, `traceback` | the thread's globals table, the **real** registry, a traceback string |
 | `key`, `value`, `old`, `target` | watch stops: the member, the value written (writable: assigning it rewrites the pending store), the previous value, the table |
 | `callee`, `calleename`, `calleepath`, `args`, `namecall`, `builtin`, `dispatchedby` | call stops: the function, its name (`new`) and path (`Instance.new`), the arguments (`args.n`; editable, written back before the call), whether written `obj:m()`, whether an inline builtin, which `pcall`/`xpcall` dispatched it |
-| `error`, `protected`, `ok`, `cause`, `parameters`, `operation`, `pc`, `opcode` | error stops: see [Errors](#errors-connectmonitor-cb-error) |
+| `error`, `protected`, `ok`, `threadended`, `cause`, `parameters`, `operation`, `pc`, `opcode` | error stops: see [Errors](#errors-connectmonitor-cb-error) |
 | `jcc` | `"jcc"`/`"symjcc"` operation stops: `{ pc, target, fallthrough, taken, symbolic }` |
 | `mode`, `amount`, `elapsed`, `instructions` | timer stops: `"clock"`/`"count"`, the period, milliseconds and guest instructions since the timer last fired — see [Timers](#timers) |
 | `getlocals`, `setlocal`, `resume`, `step`, `skip`, `exit`, `fexit` | the methods above |
@@ -1650,7 +1702,11 @@ seen through the guest's. What differs from what the guest gets is listed in
 [EXECUTOR_ENVIRONMENT.md](EXECUTOR_ENVIRONMENT.md#what-differs-inside-the-debugger):
 `debug.*` behave as stock Luau (the hook frames and the real hooked prototype are
 visible to you), the file routines use real files under `./workspace`, and
-`debug.setproto` needs no `--unsafe`.
+`debug.setproto` needs no `--unsafe`. Whose files a call reaches is decided by
+the running closure, not the thread: a hook body is the debugger's code even
+when the hooked function was called on a guest coroutine, so its `writefile`
+lands on disk and the guest cannot see it (it used to land in the guest's
+in-memory filesystem there; `tests/debugger_hookwrite_runtime.cmake`).
 
 ## The `debug` library additions
 
@@ -2409,7 +2465,7 @@ build and a Lua call on top of that, for every one of those instructions.
 ```lua
 symbolic.profile(true)
 xdebug.connect("monitor", function(context)
-    if context.protected == false then
+    if context.protected == false then    -- the run's end
         local report = symbolic.profiled(10)
         for _, p in report.protos do      -- functions, by instructions run
             print(p.proto, p.instructions, p.tableops, p.fingerprint.sizecode)
@@ -2456,7 +2512,8 @@ callback runs once, after the scheduler has run everything it had; that is
 where to write the listing. Every `monitor error` registration also gets one
 final stop with `context.protected == false`: `context.ok` is `true` for a
 clean end, and otherwise `context.error` holds the message (an error a `pcall`
-will catch stops with `protected == true`). A sample that never ends on its own — a server loop, an anti-tamper
+will catch stops with `protected == true`, and so does an error that ends a
+coroutine, with `context.threadended == true`). A sample that never ends on its own — a server loop, an anti-tamper
 spin, a VM stuck in a fixed point — is ended by a **timer**:
 
 ```lua

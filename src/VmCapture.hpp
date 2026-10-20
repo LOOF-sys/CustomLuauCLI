@@ -234,6 +234,12 @@ struct CaptureConfig
     // addresses do not. Comparing two canonical logs with plain `diff` then
     // answers "did this transformation change behaviour" directly.
     bool envLogCanonical = false;
+    // --envdump-members: also log every member read and write on a host object
+    // (userdata or vector) -- property reads, which the call log never sees.
+    bool envLogMembers = false;
+    // --envdump-exact: log numbers in %.17g (round-trips a double) so a logged
+    // call can be replayed bit-exactly; %.14g otherwise, for readability.
+    bool envLogExact = false;
     // Ring-buffer the innermost Lua closure's Nth upvalue at every
     // interrupt. Negative disables it.
     int traceUpvalue = -1;

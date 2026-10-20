@@ -376,7 +376,6 @@ struct ExecutorEnvironment::Impl
     // Hooked closure -> hook function, and the shared zero-upvalue proto every
     // hooked Lua closure is pointed at.
     static constexpr const char* kHookTableKey = "__customluau_hook_table";
-    static constexpr const char* kOwnerKey = "__customluau_executor_owner";
     // The executor half, parked where the debugger can find it even when
     // the guest environment does not chain through it.
     static constexpr const char* kGenvKey = "__customluau_executor_genv";
@@ -396,6 +395,10 @@ struct ExecutorEnvironment::Impl
     // original closure -> the target hooked over it (concealed hooks only).
     static constexpr const char* kOriginalTargetsKey = "CustomLuau.Executor.HookOriginals";
     int trampolineRef = LUA_NOREF;
+    // The same trampoline in the host's private ref store: what hookfunction
+    // uses (the registry slot above is the guest's to edit through
+    // debug.getregistry), and what keeps trampolineProto alive.
+    int trampolinePrivateRef = LUA_NOREF;
     // The private environment hooked Lua closures run their trampoline in.
     int hookEnvRef = LUA_NOREF;
     // The stock getfenv/setfenv the stealth versions delegate to.
@@ -473,6 +476,9 @@ struct ExecutorEnvironment::Impl
         // hook"), and restorefunction then removed the debugger's hook too.
         std::shared_ptr<HookRecord> below;
         int belowHookRef = LUA_NOREF;
+        // Which closure this record is for, by IDENTITY: hookTargetsRef's
+        // weak table maps the serial to it. See liveRecord.
+        int serial = 0;
     };
 
     static void pushHookOriginal(lua_State* state, const HookRecord& record)
@@ -523,11 +529,160 @@ struct ExecutorEnvironment::Impl
         return false;
     }
 
-    [[nodiscard]] HookRecord* hookRecordFor(lua_State* state, int index)
+    // *** A HOOK RECORD IS FOR ONE CLOSURE, NOT ONE ADDRESS. *** (security,
+    // 2026-10-19) hookRecords is keyed by the target's address, and the hook
+    // table that keeps a target reachable has weak keys -- so a hooked closure
+    // the guest dropped was collected while its record lived on, and the next
+    // closure the allocator put at that address WAS that record's target:
+    // restorefunction on it wrote the dead closure's prototype into it. Same
+    // size class, more upvalues in the prototype than slots in the closure
+    // (32 + 16n bytes: 15 and 16 upvalues share the 288-byte class), so the
+    // guest read and wrote an upvalue past the closure's own -- memory the
+    // collector never scans. Measured before the fix. Each record now names
+    // its closure in a weak table only the host can reach; a record whose
+    // closure is gone is released, wherever it is met.
+    int hookTargetsRef = LUA_NOREF;
+    int nextHookSerial = 0;
+
+    void pushHookTargets(lua_State* state)
+    {
+        if (hookTargetsRef == LUA_NOREF)
+        {
+            DebuggerAllocationScope allocation(state);
+            lua_newtable(state);
+            lua_newtable(state);
+            lua_pushliteral(state, "v");
+            lua_setfield(state, -2, "__mode");
+            lua_setmetatable(state, -2);
+            hookTargetsRef = debuggerRef(state, -1);
+            lua_pop(state, 1);
+        }
+        debuggerGetRef(state, hookTargetsRef);
+    }
+
+    // Names the closure at `index` as `record`'s target.
+    void rememberHookTarget(lua_State* state, HookRecord& record, int index)
+    {
+        index = lua_absindex(state, index);
+        record.serial = ++nextHookSerial;
+        pushHookTargets(state);
+        lua_pushvalue(state, index);
+        lua_rawseti(state, -2, record.serial);
+        lua_pop(state, 1);
+    }
+
+    // Whether `record` is for the very closure at `index` (and it is alive).
+    bool hookTargetIs(lua_State* state, const HookRecord& record, int index)
+    {
+        if (record.serial == 0)
+            return false;
+        index = lua_absindex(state, index);
+        pushHookTargets(state);
+        lua_rawgeti(state, -1, record.serial);
+        const bool same = lua_rawequal(state, -1, index) != 0;
+        lua_pop(state, 2);
+        return same;
+    }
+
+    bool hookTargetAlive(lua_State* state, const HookRecord& record)
+    {
+        if (record.serial == 0)
+            return false;
+        pushHookTargets(state);
+        lua_rawgeti(state, -1, record.serial);
+        const bool alive = !lua_isnil(state, -1);
+        lua_pop(state, 2);
+        return alive;
+    }
+
+    // Release what a record holds: its original (and every clone record
+    // borrowing that ref -- they would otherwise read a slot handed to
+    // something else), the hook beneath, and that one's record in turn.
+    // A record's own original, released -- and every clone record borrowing
+    // the same ref dropped with it, before the slot can be handed out again.
+    void releaseOwnedOriginal(lua_State* state, HookRecord& record)
+    {
+        if (!record.ownsOriginal || record.originalRef == LUA_NOREF)
+            return;
+        const int ref = record.originalRef;
+        const bool privateRef = record.privateRef;
+        releaseHookOriginal(state, record);
+        record.originalRef = LUA_NOREF;
+        for (auto it = hookRecords.begin(); it != hookRecords.end();)
+        {
+            if (&it->second != &record && !it->second.ownsOriginal && it->second.originalRef == ref
+                && it->second.privateRef == privateRef)
+                it = hookRecords.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    void releaseHookRecord(lua_State* state, HookRecord& record)
+    {
+        releaseOwnedOriginal(state, record);
+        record.originalRef = LUA_NOREF;
+        if (record.belowHookRef != LUA_NOREF)
+        {
+            if (record.privateRef)
+                debuggerUnref(state, record.belowHookRef);
+            else
+                lua_unref(state, record.belowHookRef);
+            record.belowHookRef = LUA_NOREF;
+        }
+        if (record.below)
+        {
+            releaseHookRecord(state, *record.below);
+            record.below.reset();
+        }
+        if (record.serial != 0)
+        {
+            pushHookTargets(state);
+            lua_pushnil(state);
+            lua_rawseti(state, -2, record.serial);
+            lua_pop(state, 1);
+            record.serial = 0;
+        }
+    }
+
+    // The record for the closure at `index`, or end(): a record left behind
+    // by a collected closure at the same address is released and dropped.
+    std::unordered_map<const void*, HookRecord>::iterator liveRecord(lua_State* state, int index)
     {
         if (!lua_isfunction(state, index))
-            return nullptr;
+            return hookRecords.end();
         const auto found = hookRecords.find(lua_topointer(state, index));
+        if (found == hookRecords.end())
+            return found;
+        if (hookTargetIs(state, found->second, index))
+            return found;
+        HookRecord stale = std::move(found->second);
+        hookRecords.erase(found);
+        releaseHookRecord(state, stale);
+        return hookRecords.end();
+    }
+
+    // Every record whose closure has been collected, released.
+    void purgeStaleHookRecords(lua_State* state)
+    {
+        std::vector<const void*> dead;
+        for (const auto& [key, record] : hookRecords)
+            if (!hookTargetAlive(state, record))
+                dead.push_back(key);
+        for (const void* key : dead)
+        {
+            const auto found = hookRecords.find(key);
+            if (found == hookRecords.end())
+                continue; // dropped as a borrower of an earlier one
+            HookRecord stale = std::move(found->second);
+            hookRecords.erase(found);
+            releaseHookRecord(state, stale);
+        }
+    }
+
+    [[nodiscard]] HookRecord* hookRecordFor(lua_State* state, int index)
+    {
+        const auto found = liveRecord(state, index);
         return found == hookRecords.end() ? nullptr : &found->second;
     }
 
@@ -600,6 +755,7 @@ struct ExecutorEnvironment::Impl
 
     ~Impl()
     {
+        owners().erase(globalState->global);
         if (robloxEnvironmentRef != LUA_NOREF)
             lua_unref(globalState, robloxEnvironmentRef);
         if (genvRef != LUA_NOREF)
@@ -614,14 +770,25 @@ struct ExecutorEnvironment::Impl
     // which left each of them with one upvalue where a genuine Luau builtin
     // has none -- a difference a script can measure without calling anything,
     // and one that showed on debug.info and debug.traceback, which are stock
-    // functions the executor replaces. It lives in the registry instead, which
-    // a sandboxed script cannot reach.
+    // functions the executor replaces.
+    //
+    // *** NOT IN THE REGISTRY EITHER. *** (security, 2026-10-19) It then lived
+    // under a registry key -- but debug.getregistry() writes the guest's edits
+    // back into the real registry, and debug.getupvalue on a Roblox-environment
+    // closure hands the guest that environment's own Impl pointer as a light
+    // userdata. Storing one under the key made every executor function treat
+    // one C++ type as another. The pointer now lives on the host's side only,
+    // keyed by the Lua state it belongs to: nothing a script can touch.
+    static std::unordered_map<const global_State*, Impl*>& owners()
+    {
+        static std::unordered_map<const global_State*, Impl*> map;
+        return map;
+    }
+
     static Impl* owner(lua_State* state)
     {
-        lua_getfield(state, LUA_REGISTRYINDEX, kOwnerKey);
-        Impl* self = static_cast<Impl*>(lua_tolightuserdata(state, -1));
-        lua_pop(state, 1);
-        return self;
+        const auto found = owners().find(state->global);
+        return found == owners().end() ? nullptr : found->second;
     }
 
     void pushClosure(lua_State* state, lua_CFunction function, const char* debugName)
@@ -892,6 +1059,7 @@ struct ExecutorEnvironment::Impl
                 if (cl && !cl->isC)
                     trampolineProto = cl->l.p;
                 trampolineRef = lua_ref(state, -1);
+                trampolinePrivateRef = debuggerRef(state, -1);
             }
             lua_pop(state, 1);
         }
@@ -1743,9 +1911,9 @@ struct ExecutorEnvironment::Impl
 
     void install()
     {
-        // Published before any closure is pushed: owner() reads it from here.
-        lua_pushlightuserdata(globalState, this);
-        lua_setfield(globalState, LUA_REGISTRYINDEX, kOwnerKey);
+        // Published before any closure is pushed: owner() reads it from here
+        // (host-side only; see owners()).
+        owners()[globalState->global] = this;
 
         const std::unordered_set<std::string> baseNames = globalNames();
         createRobloxEnvironment();
@@ -2019,7 +2187,7 @@ struct ExecutorEnvironment::Impl
 
         if (!self)
             return;
-        const auto found = self->hookRecords.find(lua_topointer(state, source));
+        const auto found = self->liveRecord(state, source);
         if (found == self->hookRecords.end())
             return;
         // *** SHARE the owner's ref; do not mint one per clone. *** Minting
@@ -2046,6 +2214,9 @@ struct ExecutorEnvironment::Impl
         // unwinding it would release refs it never owned.
         record.below.reset();
         record.belowHookRef = LUA_NOREF;
+        // A record a collected closure left at the clone's address goes first.
+        (void)self->liveRecord(state, -1);
+        self->rememberHookTarget(state, record, -1);
         self->hookRecords[lua_topointer(state, -1)] = record;
     }
 
@@ -2278,10 +2449,17 @@ struct ExecutorEnvironment::Impl
             return raiseLuaError(state, "hookfunction expects two functions");
 
         Impl* self = owner(state);
+        if (!self)
+            return raiseLuaError(state, "hookfunction is unavailable");
         Closure* target = const_cast<Closure*>(
             static_cast<const Closure*>(lua_topointer(state, 1)));
         if (!target)
             return raiseLuaError(state, "hookfunction could not read the target");
+        // Records of collected closures go now (they would otherwise only go
+        // when something meets them), and one at the target's own address
+        // that is not the target's goes before anything reads it.
+        self->purgeStaleHookRecords(state);
+        (void)self->liveRecord(state, 1);
 
         // The reference handed back must be a distinct object that still runs
         // the original body.
@@ -2292,7 +2470,18 @@ struct ExecutorEnvironment::Impl
             // itself would make the returned "original" call the hook, because
             // it is the very object about to be swapped -- that recursed until
             // the stack gave out.
+            //
+            // *** AND THE SAME CONTINUATION. *** (security, 2026-10-19) A frame
+            // of the target suspended in a yield -- a coroutine inside a pcall
+            // when pcall is hooked -- resumes through its closure's c.cont, and
+            // hooking cleared the target's: resuming called a null pointer.
+            // Live frames are moved onto this reference below (as a Lua
+            // target's are), so the reference must carry the continuation they
+            // will resume through. The target keeps none: its trampoline frames
+            // must not be yieldable, or a yield in the hook would resume
+            // through the ORIGINAL's continuation on the trampoline's frame.
             const lua_CFunction original = target->c.f;
+            const lua_Continuation originalCont = target->c.cont;
             const int upvalues = target->nupvalues;
             for (int i = 1; i <= upvalues; ++i)
             {
@@ -2301,7 +2490,7 @@ struct ExecutorEnvironment::Impl
                     lua_pushnil(state);
                 }
             }
-            lua_pushcclosure(state, original, target->c.debugname, upvalues);
+            lua_pushcclosurek(state, original, target->c.debugname, upvalues, originalCont);
         }
         else
         {
@@ -2330,12 +2519,9 @@ struct ExecutorEnvironment::Impl
             belowHookRef = privateRefs ? debuggerRef(state, -1) : lua_ref(state, -1);
             lua_pop(state, 2);
             inheritHookEntry(state, 1);  // the reference is on top, as it expects
-            if (self)
-            {
-                const auto existing = self->hookRecords.find(lua_topointer(state, 1));
-                if (existing != self->hookRecords.end())
-                    below = std::make_shared<HookRecord>(existing->second);
-            }
+            const auto existing = self->liveRecord(state, 1);
+            if (existing != self->hookRecords.end())
+                below = std::make_shared<HookRecord>(existing->second);
         }
         else
         {
@@ -2359,16 +2545,32 @@ struct ExecutorEnvironment::Impl
 
         if (target->isC)
         {
+            // Live frames of the target (running, or suspended in a yield)
+            // finish in the reference, which keeps the continuation they
+            // resume through.
+            redirectLiveFrames(state, target,
+                const_cast<Closure*>(static_cast<const Closure*>(lua_topointer(state, refIndex))));
             target->c.f = &lCHookTrampoline;
             target->c.cont = nullptr;
         }
         else
         {
-            lua_getref(state, self->trampolineRef);
-            const Closure* trampoline =
-                static_cast<const Closure*>(lua_topointer(state, -1));
-            lua_pop(state, 1);
-            if (!trampoline || trampoline->isC)
+            // *** THE TRAMPOLINE FROM THE HOST'S OWN REF, AND CHECKED. ***
+            // (security, 2026-10-19) It was fetched through a registry ref and
+            // cast to a closure unchecked -- and debug.getregistry() writes the
+            // guest's edits into the registry, so a table put in that slot had
+            // its bytes installed as the target's prototype. The private ref
+            // also keeps the trampoline (and so trampolineProto) alive whatever
+            // the guest does to the registry.
+            const Closure* trampoline = nullptr;
+            if (self->trampolinePrivateRef != LUA_NOREF)
+            {
+                debuggerGetRef(state, self->trampolinePrivateRef);
+                if (lua_isfunction(state, -1) && !lua_iscfunction(state, -1))
+                    trampoline = static_cast<const Closure*>(lua_topointer(state, -1));
+                lua_pop(state, 1);
+            }
+            if (!trampoline || trampoline->l.p != self->trampolineProto || trampoline->l.p->nups != 0)
                 return raiseLuaError(state, "hookfunction trampoline is unavailable");
             redirectLiveFrames(state, target,
                 const_cast<Closure*>(static_cast<const Closure*>(lua_topointer(state, refIndex))));
@@ -2411,6 +2613,7 @@ struct ExecutorEnvironment::Impl
                 }
                 lua_pop(state, 1);
             }
+            self->rememberHookTarget(state, record, 1);
             self->hookRecords[lua_topointer(state, 1)] = record;
         }
 
@@ -2444,8 +2647,9 @@ struct ExecutorEnvironment::Impl
             return 1;
         }
 
-        const void* key = lua_topointer(state, 1);
-        const auto found = self->hookRecords.find(key);
+        // By identity: a record a collected closure left at this address is not
+        // this closure's (see liveRecord).
+        const auto found = self->liveRecord(state, 1);
         if (found == self->hookRecords.end())
         {
             lua_pushnil(state);
@@ -2478,8 +2682,8 @@ struct ExecutorEnvironment::Impl
                 debuggerUnref(state, top.belowHookRef);
             else
                 lua_unref(state, top.belowHookRef);
-            if (top.ownsOriginal)
-                releaseHookOriginal(state, top);
+            top.belowHookRef = LUA_NOREF;
+            self->releaseOwnedOriginal(state, top);
             const HookRecord restored = *top.below;
             found->second = restored;
             lua_pushnil(state);
@@ -2489,10 +2693,24 @@ struct ExecutorEnvironment::Impl
         Closure* target = const_cast<Closure*>(
             static_cast<const Closure*>(lua_topointer(state, 1)));
         pushHookOriginal(state, found->second);
-        const Closure* original =
-            static_cast<const Closure*>(lua_topointer(state, -1));
+        // *** NOTHING IS WRITTEN INTO THE TARGET ON TRUST. *** (security,
+        // 2026-10-19) The original comes back through a ref -- a registry slot
+        // for a guest's hook, which debug.getregistry() lets the guest edit --
+        // and was cast to a closure unchecked. It must be a function of the
+        // target's kind with the target's upvalue count, its prototype must fit
+        // those slots, and the target must still be in the state hooking left
+        // it in. Anything else is not restored (and the record is dropped).
+        const Closure* original = lua_isfunction(state, -1)
+            ? static_cast<const Closure*>(lua_topointer(state, -1))
+            : nullptr;
+        const bool consistent = target && original && target->isC == original->isC
+            && target->nupvalues == original->nupvalues
+            && (target->isC
+                    ? target->c.f == &lCHookTrampoline
+                    : (self->trampolineProto && target->l.p == self->trampolineProto && original->l.p
+                          && original->l.p->nups <= target->nupvalues));
 
-        if (target && original && target->isC == original->isC)
+        if (consistent)
         {
             if (target->isC)
             {
@@ -2529,10 +2747,11 @@ struct ExecutorEnvironment::Impl
         }
         lua_pop(state, 1);
 
-        // Only the record that MINTED the ref may release it; a clone borrowed it.
-        if (found->second.ownsOriginal)
-            releaseHookOriginal(state, found->second);
+        // Only the record that MINTED the ref may release it; a clone borrowed
+        // it (and loses its record with it -- see releaseOwnedOriginal).
+        HookRecord done = std::move(found->second);
         self->hookRecords.erase(found);
+        self->releaseHookRecord(state, done);
 
         // Forget it as a hook closure too, so a stack walk stops hiding it.
         lua_getfield(state, LUA_REGISTRYINDEX, kHookTableKey);
@@ -3528,6 +3747,25 @@ struct ExecutorEnvironment::Impl
             || debuggerOwnsValue(state, value, trampolineProto);
     }
 
+    // *** THE HOST'S REGISTRY ENTRIES ARE NOT WRITTEN THROUGH. *** (security,
+    // 2026-10-19) The view carries the guest's edits into the real registry,
+    // and host code reads some entries back as the C++ values it stored: a
+    // light userdata (a pointer) as key or value, or one of the host's own
+    // named slots. Those keep their values whatever the guest does to its view.
+    static bool hostRegistryEntry(lua_State* state, int key, int value)
+    {
+        key = lua_absindex(state, key);
+        value = lua_absindex(state, value);
+        if (lua_type(state, key) == LUA_TLIGHTUSERDATA || lua_type(state, value) == LUA_TLIGHTUSERDATA)
+            return true;
+        if (lua_type(state, key) != LUA_TSTRING)
+            return false;
+        size_t length = 0;
+        const char* name = lua_tolstring(state, key, &length);
+        const std::string_view text(name, length);
+        return text.rfind("__customluau", 0) == 0 || text.rfind("CustomLuau.", 0) == 0;
+    }
+
     void pushRegistryView(lua_State* state)
     {
         if (registryViewRef == LUA_NOREF)
@@ -3560,7 +3798,8 @@ struct ExecutorEnvironment::Impl
             {
                 lua_pushvalue(state, -2);
                 lua_rawget(state, LUA_REGISTRYINDEX);
-                const bool protectedEntry = debuggerOwnsValue(state, -1, trampolineProto);
+                const bool protectedEntry = debuggerOwnsValue(state, -1, trampolineProto)
+                    || hostRegistryEntry(state, -3, -1);
                 lua_pop(state, 1);
                 if (!protectedEntry)
                 {
@@ -3582,7 +3821,8 @@ struct ExecutorEnvironment::Impl
             {
                 lua_pushvalue(state, -2);
                 lua_rawget(state, LUA_REGISTRYINDEX);
-                const bool protectedEntry = debuggerOwnsValue(state, -1, trampolineProto);
+                const bool protectedEntry = debuggerOwnsValue(state, -1, trampolineProto)
+                    || hostRegistryEntry(state, -3, -1);
                 lua_pop(state, 1);
                 if (!protectedEntry)
                 {
@@ -3669,9 +3909,28 @@ struct ExecutorEnvironment::Impl
         // about the function, so this answers for the original.
         Proto* proto = luaProto(state, self ? self->resolveConcealed(state, 1) : 1);
         const int index = luaL_checkinteger(state, 2);
-        if (!proto || index <= 0 || index > proto->sizek)
+        // The trampoline every hooked Lua function shares is not the guest's to
+        // edit: one write there redirects every hook's dispatch, the
+        // debugger's included. It answers as a function with no such constant.
+        if (!proto || index <= 0 || index > proto->sizek || (self && proto == self->trampolineProto))
             return raiseLuaError(state, "constant index is out of range");
+        luaL_checkany(state, 3);
         TValue* value = state->base + 2;
+        // *** A CONSTANT KEEPS ITS TYPE. *** (security, 2026-10-19) The VM
+        // trusts a constant's type from the instruction that reads it, without
+        // checking: DUPCLOSURE takes clvalue(k), DUPTABLE clones hvalue(k),
+        // NAMECALL and GETTABLEKS read the key through tsvalue(k). Any value at
+        // all used to be accepted, so a number written over one of those became
+        // a pointer the VM followed. A value of the constant's own type is
+        // what the instructions can take -- and not even that for a closure
+        // constant: DUPCLOSURE also walks the CAPTUREs after it by the
+        // closure's upvalue count, so another function can over-read.
+        const TValue* current = &proto->k[index - 1];
+        if (ttisfunction(current))
+            return raiseLuaError(state, "debug.setconstant cannot replace a function constant");
+        if (ttype(current) != ttype(value))
+            return raiseLuaError(state, "debug.setconstant expects a %s for constant %d, got %s",
+                lua_typename(state, ttype(current)), index, luaL_typename(state, 3));
         setobj(state, &proto->k[index - 1], value);
         luaC_barrier(state, proto, value);
         return 0;
@@ -3687,8 +3946,20 @@ struct ExecutorEnvironment::Impl
             return raiseLuaError(state, lua_isfunction(state, 1)
                 ? "debug.setstack function is not on the call stack"
                 : "debug.setstack level is out of range");
+        // *** A LUA FRAME, AND THE GUEST'S. *** (security, 2026-10-19) Any frame
+        // used to be writable, a C function's included -- and C code reads back
+        // what it put on its own stack without checking its type again
+        // (table.sort type-checks its table once, then indexes it raw on every
+        // comparison). A comparator could put any value there for the C code
+        // to treat as a table. Only a Lua function's registers are values the
+        // VM checks as it uses them; the debugger's own frames are not the
+        // guest's to write either.
+        const Closure* frameFunction = ttisfunction(ci->func) ? clvalue(ci->func) : nullptr;
+        if (!frameFunction || frameFunction->isC || !frameFunction->l.p
+            || frameFunction->l.p->memcat == kDebuggerMemoryCategory)
+            return raiseLuaError(state, "debug.setstack level is not a Lua function");
         const int count = static_cast<int>(ci->top - ci->base);
-        if (index <= 0 || index > count)
+        if (index <= 0 || index > count || index > frameFunction->l.p->maxstacksize)
             return raiseLuaError(state, "debug.setstack index is out of range");
         // Writing into a live frame's register. The stack is a GC root, so the
         // store needs no barrier.
@@ -3700,6 +3971,12 @@ struct ExecutorEnvironment::Impl
     {
         if (!lua_isfunction(state, 1))
             return raiseLuaError(state, "debug.setupvalue expects a function");
+        // *** NOT A C FUNCTION'S. *** (security, 2026-10-19) A host C function
+        // reads its upvalues as the C++ values it put there (an owner pointer,
+        // a name), without checking again; the guest could replace them with
+        // anything -- including a pointer it read out of another closure.
+        if (lua_iscfunction(state, 1))
+            return raiseLuaError(state, "debug.setupvalue expects a Lua function");
         const int index = luaL_checkinteger(state, 2);
         luaL_checkany(state, 3);
         lua_pushvalue(state, 3);
@@ -4100,10 +4377,47 @@ struct ExecutorEnvironment::Impl
         return 1;
     }
 
+    // Whether the table at `index` is a host type's metatable: one registered
+    // under a type name (luaL_newmetatable), which is how the host recognises
+    // its own userdata (RobloxEnvironment's hasMetatable / testBox).
+    static bool isHostTypeMetatable(lua_State* state, int index)
+    {
+        index = lua_absindex(state, index);
+        lua_pushnil(state);
+        while (lua_next(state, LUA_REGISTRYINDEX) != 0)
+        {
+            if (lua_type(state, -2) == LUA_TSTRING && lua_rawequal(state, -1, index))
+            {
+                lua_pop(state, 2);
+                return true;
+            }
+            lua_pop(state, 1);
+        }
+        return false;
+    }
+
     static int lSetRawMetatable(lua_State* state)
     {
         if (!lua_istable(state, 2) && !lua_isnil(state, 2))
             return raiseLuaError(state, "setrawmetatable expects a table or nil metatable");
+        // *** NO USERDATA TAKES ON ANOTHER TYPE. *** (security, 2026-10-19) The
+        // host tells its userdata apart by metatable alone and then reads the
+        // payload as that type's C++ object. Handing a userdata a host type's
+        // metatable -- a Vector3 box, or a payload-less newproxy(), given the
+        // Instance metatable -- made the host read it as an Instance. Taking a
+        // host metatable away is harmless (the host stops recognising the
+        // object); giving one is refused unless it is already the object's.
+        if (lua_type(state, 1) == LUA_TUSERDATA && lua_istable(state, 2) && isHostTypeMetatable(state, 2))
+        {
+            bool alreadyIts = false;
+            if (lua_getmetatable(state, 1))
+            {
+                alreadyIts = lua_rawequal(state, -1, 2) != 0;
+                lua_pop(state, 1);
+            }
+            if (!alreadyIts)
+                return raiseLuaError(state, "setrawmetatable cannot give a userdata another type's metatable");
+        }
         lua_pushvalue(state, 2);
         lua_setmetatable(state, 1);
         lua_pushvalue(state, 1);

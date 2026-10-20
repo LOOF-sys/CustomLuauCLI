@@ -217,15 +217,21 @@ void runRepl(LuauRuntime& runtime)
 // tiny float, and the buffer library is upstream Luau, so the fix belongs in
 // the FP environment rather than in a patched dependency.
 //
-// Set once, before any script runs. Both bits matter: FTZ flushes a result that
-// would be subnormal, DAZ treats a subnormal operand as zero on the way in.
+// Set once, before any script runs. FTZ ONLY: a result that would be subnormal
+// becomes zero, but a subnormal OPERAND is still read as itself. Measured in a
+// Studio server Script (probe LPHM_2153_1, 2026-10-17): 2.2250738585072014e-308/4
+// and 1e-300*1e-10 give zero, yet buffer.readf32 of the bit pattern 1 is
+// 1.401298464324817e-45 and > 0, `5e-324 > 0` is true and math.sqrt of the
+// smallest double subnormal is 2.2227587494850775e-162. DAZ was set here too
+// on the assumption that both bits go together; it made every subnormal operand
+// read as zero (buffer.readf32, string.unpack "f", comparisons, math.sqrt).
 void matchRobloxFloatingPointMode()
 {
 #if defined(_MM_SET_FLUSH_ZERO_MODE)
     _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
 #endif
 #if defined(_MM_SET_DENORMALS_ZERO_MODE)
-    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_OFF);
 #endif
 }
 

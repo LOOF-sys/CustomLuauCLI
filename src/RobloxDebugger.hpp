@@ -60,7 +60,11 @@ public:
     // the one that ENDS THE RUN. Only the first used to fire, so a debugger
     // script had no way to learn the run had finished -- which is the one thing
     // it needs in order to print a summary.
-    void onError(lua_State* state, const char* message, bool protectedCall = true);
+    // threadEnded: the error ENDS a coroutine -- nothing inside it caught it
+    // (src/luau_patch/CustomLuauHost.h custom_luau_threaderror). Reported with
+    // ctx.protected = true -- the resume that ran it catches it -- and
+    // ctx.threadended = true.
+    void onError(lua_State* state, const char* message, bool protectedCall = true, bool threadEnded = false);
     void setCatching(bool enabled);
     [[nodiscard]] bool catching() const;
 

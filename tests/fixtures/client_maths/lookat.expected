@@ -1,0 +1,42 @@
+CFLOOK| new(0, (0,0,-1)) = 0 0 0 1 0 -0 -0 1 -0 -0 0 1
+CFLOOK| new(0, (0,0,1)) = 0 0 0 -1 0 -0 -0 1 -0 -0 0 -1
+CFLOOK| new((1,2,3), (4,6,3)) = 1 2 3 -0 -0.800000012 -0.600000024 -0 0.600000024 -0.800000012 1 0 -0
+CFLOOK| new(A, B) = 0.356631577 0.68247205 0.27446869 -0.999513149 -0.00303490344 -0.0310537629 -2.32830644e-10 0.995258391 -0.0972671956 0.0312017128 -0.0972198397 -0.994773746
+CFLOOK| new(0, (0,5,0)) = 0 0 0 -0 1 -0 -0 0 -1 -1 0 -0
+CFLOOK| new(0, (0,-5,0)) = 0 0 0 -0 1 -0 -0 0 1 1 0 -0
+CFLOOK| lookAt(0, (0,0,-1)) = 0 0 0 1 0 -0 -0 1 -0 0 0 1
+CFLOOK| lookAt((1,2,3), (4,6,3)) = 1 2 3 0 -0.800000012 -0.600000024 0 0.600000024 -0.800000012 1 0 -0
+CFLOOK| lookAt(A, B, Y) = 0.356631577 0.68247205 0.27446869 -0.999513149 -0.0030349032 -0.0310537629 0 0.995258391 -0.0972671956 0.0312017128 -0.0972198397 -0.994773746
+CFLOOK| lookAt(A, B) = 0.356631577 0.68247205 0.27446869 -0.999513149 -0.0030349032 -0.0310537629 0 0.995258391 -0.0972671956 0.0312017128 -0.0972198397 -0.994773746
+CFLOOK| lookAt(A, B, X) = 0.356631577 0.68247205 0.27446869 0 0.999517679 -0.0310537629 0.995253682 -0.00302196969 -0.0972671956 -0.0973141193 -0.0309063718 -0.994773746
+CFLOOK| lookAt(A, B, 2Y) = 0.356631577 0.68247205 0.27446869 -0.999513149 -0.0030349032 -0.0310537629 0 0.995258391 -0.0972671956 0.0312017128 -0.0972198397 -0.994773746
+CFLOOK| lookAt(0, (0,5,0)) = 0 0 0 0 1 -0 0 -0 -1 -1 0 -0
+CFLOOK| lookAt(0, (0,-5,0)) = 0 0 0 -0 1 -0 0 0 1 1 0 -0
+CFLOOK| lookAt(same) = 1 1 1 -nan(ind) -nan(ind) nan -nan(ind) -nan(ind) nan -nan(ind) -nan(ind) nan
+CFLOOK| lookAt(0, (3,0,0), zero up) = 0 0 0 -nan(ind) -nan(ind) -1 -nan(ind) -nan(ind) -0 -nan(ind) -nan(ind) -0
+CFLOOK| lookAlong(0, (0,0,-1)) = 0 0 0 1 0 -0 -0 1 -0 0 0 1
+CFLOOK| lookAlong(A, B-A, Y) = 0.356631577 0.68247205 0.27446869 -0.999513149 -0.0030349032 -0.0310537629 0 0.995258391 -0.0972671956 0.0312017128 -0.0972198397 -0.994773746
+CFLOOK| lookAlong(A, B) = 0.356631577 0.68247205 0.27446869 -0.944933057 -0.178987116 -0.2739802 0 0.837184846 -0.54692018 0.327263683 -0.516802967 -0.791083634
+CFLOOK| lookAlong(0, (0,2,0)) = 0 0 0 0 1 -0 0 -0 -1 -1 0 -0
+CFLOOK| lookAlong(0, zero) = 0 0 0 -nan(ind) -nan(ind) nan -nan(ind) -nan(ind) nan -nan(ind) -nan(ind) nan
+CFLOOK| lookAlong(0, (5,0,0), X) = 0 0 0 0 0 -1 0 1 -0 1 0 -0
+CFLOOK| lookAt() ERR ServerScriptService.lookat:49: missing argument #1 to 'lookAt' (Vector3 expected)
+CFLOOK| lookAt(nil) ERR ServerScriptService.lookat:50: invalid argument #1 to 'lookAt' (Vector3 expected, got nil)
+CFLOOK| lookAt(v) ERR ServerScriptService.lookat:51: missing argument #2 to 'lookAt' (Vector3 expected)
+CFLOOK| lookAt(v, nil) ERR ServerScriptService.lookat:52: invalid argument #2 to 'lookAt' (Vector3 expected, got nil)
+CFLOOK| lookAt(1, 2) ERR ServerScriptService.lookat:53: invalid argument #1 to 'lookAt' (Vector3 expected, got number)
+CFLOOK| lookAt(v, 2) ERR ServerScriptService.lookat:54: invalid argument #2 to 'lookAt' (Vector3 expected, got number)
+CFLOOK| lookAt(v, v, 1) ERR ServerScriptService.lookat:55: invalid argument #3 to 'lookAt' (Vector3 expected, got number)
+CFLOOK| lookAt(v, v, 'x') ERR ServerScriptService.lookat:56: invalid argument #3 to 'lookAt' (Vector3 expected, got string)
+CFLOOK| lookAt(v, v, nil) ERR ServerScriptService.lookat:57: invalid argument #3 to 'lookAt' (Vector3 expected, got nil)
+CFLOOK| lookAt(v, v, v, 1) = 1 2 3 -0.707106769 -0.408248276 -0.577350259 0 0.816496551 -0.577350259 0.707106769 -0.408248276 -0.577350259
+CFLOOK| lookAt({}, v) ERR ServerScriptService.lookat:59: invalid argument #1 to 'lookAt' (Vector3 expected, got table)
+CFLOOK| lookAlong() ERR ServerScriptService.lookat:60: missing argument #1 to 'lookAlong' (Vector3 expected)
+CFLOOK| lookAlong(v) ERR ServerScriptService.lookat:61: missing argument #2 to 'lookAlong' (Vector3 expected)
+CFLOOK| lookAlong(1, 2) ERR ServerScriptService.lookat:62: invalid argument #1 to 'lookAlong' (Vector3 expected, got number)
+CFLOOK| lookAlong(v, v, 1) ERR ServerScriptService.lookat:63: invalid argument #3 to 'lookAlong' (Vector3 expected, got number)
+CFLOOK| new(v, 1) ERR ServerScriptService.lookat:64: invalid argument #2 to 'new' (Vector3 expected, got number)
+CFLOOK| new(v, nil) ERR ServerScriptService.lookat:65: invalid argument #2 to 'new' (Vector3 expected, got nil)
+CFLOOK| lookAt(0,(1,0,0)).RightVector = Vector3 0, 0, 1
+CFLOOK| lookAt(0,(1,0,0)).UpVector = Vector3 0, 1, 0
+CFLOOK| lookAt(0,(1,0,0)).LookVector = Vector3 1, 0, 0

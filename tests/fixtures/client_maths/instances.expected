@@ -1,0 +1,64 @@
+INS| game signal== true connect== false
+INS| game connected true
+INS| game Disconnect(nil) false invalid argument #1 to 'Disconnect' (RBXScriptConnection expected, got nil)
+INS| game after false
+INS| game wait true nil suspended
+INS| game close true true dead
+INS| game getmetatable The metatable is locked
+INS| workspace signal== true connect== false
+INS| workspace connected true
+INS| workspace Disconnect(nil) false invalid argument #1 to 'Disconnect' (RBXScriptConnection expected, got nil)
+INS| workspace after false
+INS| workspace wait true nil suspended
+INS| workspace close true true dead
+INS| workspace getmetatable The metatable is locked
+INS| f parent=nil name=Folder typeof=Instance tostring=Folder class=Folder
+INS| f signal== true connect== false
+INS| f connected true
+INS| f Disconnect(nil) false invalid argument #1 to 'Disconnect' (RBXScriptConnection expected, got nil)
+INS| f after false
+INS| f wait true nil suspended
+INS| f close true true dead
+INS| f getmetatable The metatable is locked
+INS| GetAttribute(Vector3) false Expected ':' not '.' calling member function GetAttribute
+INS| GetChildren #0
+INS| f destroyed parent=nil
+INS| Instance.new(Folder, destroyed) true Folder
+INS| g parent=Folder name=Folder typeof=Instance tostring=Folder class=Folder
+INS| g signal== true connect== false
+INS| g connected true
+INS| g Disconnect(nil) false invalid argument #1 to 'Disconnect' (RBXScriptConnection expected, got nil)
+INS| g after false
+INS| g wait true nil suspended
+INS| g close true true dead
+INS| g getmetatable The metatable is locked
+INS| g.Parent x3 Folder true
+INS| WaitForChild(nil) false Expected ':' not '.' calling member function WaitForChild
+INS| WaitForChild found 1240615383 same=true
+INS| after destroy g.Parent=nil f.Parent=nil
+INS| reparent false The Parent property of 1240615383 is locked, current parent: NULL, new parent Folder
+INS| reparent nil true nil
+INS| rename destroyed true nil name=x
+INS| HttpService signal== true connect== false
+INS| HttpService connected true
+INS| HttpService Disconnect(nil) false invalid argument #1 to 'Disconnect' (RBXScriptConnection expected, got nil)
+INS| HttpService after false
+INS| HttpService wait true nil suspended
+INS| HttpService close true true dead
+INS| HttpService getmetatable The metatable is locked
+INS| RunService signal== true connect== false
+INS| RunService connected true
+INS| RunService Disconnect(nil) false invalid argument #1 to 'Disconnect' (RBXScriptConnection expected, got nil)
+INS| RunService after false
+INS| RunService wait true nil suspended
+INS| RunService close true true dead
+INS| RunService getmetatable The metatable is locked
+INS| IsStudio() false Expected ':' not '.' calling member function IsStudio
+INS| IsClient() false Expected ':' not '.' calling member function IsClient
+INS| IsServer() false Expected ':' not '.' calling member function IsServer
+INS| GetChildren() false Expected ':' not '.' calling member function GetChildren
+INS| typeof(Enum) Enums Wedge Enum.PartType.Wedge Enum.PartType.Wedge
+INS| IsA() false missing argument #1 to 'IsA' (EnumItem expected)
+INS| FromName() false missing argument #1 to 'FromName' (Enum expected)
+INS| FromValue() false missing argument #1 to 'FromValue' (Enum expected)
+INS| Random.new({}) false invalid argument #1 to 'new' (number expected, got table)

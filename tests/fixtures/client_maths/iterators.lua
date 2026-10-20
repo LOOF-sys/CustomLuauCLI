@@ -1,0 +1,26 @@
+local out = {}
+local function say(s) out[#out + 1] = "IT| " .. s end
+local function desc(f)
+	local s, l, n, a, v = debug.info(f, "slna")
+	return tostring(s) .. "," .. tostring(l) .. "," .. tostring(n) .. "," .. tostring(a) .. "," .. tostring(v)
+end
+local p = pairs({})
+local i = ipairs({})
+say("pairs==next " .. tostring(p == next) .. " info " .. desc(p))
+say("pairs again same " .. tostring(pairs({}) == p))
+say("ipairs iter " .. desc(i) .. " same " .. tostring(ipairs({}) == i))
+local g = string.gmatch("a", "a")
+say("gmatch " .. desc(g) .. " same " .. tostring(string.gmatch("a", "a") == g))
+local w = coroutine.wrap(function() end)
+say("wrap " .. desc(w))
+say("next " .. desc(next))
+say("utf8.codes " .. desc((utf8.codes("ab"))))
+say("graphemes " .. desc((utf8.graphemes("ab"))))
+say("select1 pairs " .. tostring(select("#", pairs({}))) .. " " .. tostring(select(3, pairs({}))))
+say("ipairs n " .. tostring(select("#", ipairs({}))) .. " " .. tostring(select(3, ipairs({}))))
+local t = {}
+say("rawset ret " .. tostring(rawset(t, 0.79793240012073374, 0.81463324601282205) == t))
+say("rawget " .. tostring(rawget(t, 0.14581602155067686)))
+say("next(t) " .. tostring(next(t)))
+say("getfenv(0)==getfenv() " .. tostring(getfenv(0) == getfenv()) .. " getfenv(1) " .. tostring(getfenv(1) == getfenv()))
+print(table.concat(out, string.char(10)))

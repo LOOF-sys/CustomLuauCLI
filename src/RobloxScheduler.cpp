@@ -213,7 +213,18 @@ struct Scheduler::Impl
         // coroutine.close, or resumed by the program itself -- is dropped:
         // resuming it only printed "cannot resume dead coroutine", which a
         // client never does. (game.Loaded firing reached one in Luraph v15.)
-        if (const int costatus = lua_costatus(globalState, thread); costatus == LUA_COFIN || costatus == LUA_COERR)
+        //
+        // The resume values are ALREADY on the stack, so a closed thread no
+        // longer has top == base and lua_costatus reports it "suspended" (the
+        // not-yet-started shape). A thread with no frames and nothing below its
+        // resume values has no function left to run: that is the closed one.
+        // Measured on Luraph v15.1: coroutine.create(task.wait), resume(co, 0),
+        // coroutine.close(co) -- the wake pushed the elapsed time and Luau
+        // raised "cannot resume dead coroutine".
+        const bool emptied = lua_status(thread) == LUA_OK && lua_gettop(thread) <= argumentCount
+            && lua_costatus(globalState, thread) == LUA_COSUS;
+        if (const int costatus = lua_costatus(globalState, thread);
+            emptied || costatus == LUA_COFIN || costatus == LUA_COERR)
         {
             task->dead = true;
             release(task);

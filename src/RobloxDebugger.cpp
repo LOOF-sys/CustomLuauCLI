@@ -203,11 +203,14 @@ struct Watch
     const void* pointer = nullptr;
 
     // Variable watches. The frame is stored as a depth from the stack base so
-    // it stays meaningful as the stack grows and shrinks.
+    // it stays meaningful as the stack grows and shrinks. A local lives in one
+    // frame of one thread's stack, so this is the one kind of registration
+    // that is bound to a thread: the one whose stack it was found on.
     int frameDepth = -1;
     int localIndex = -1;
     bool hasLast = false;
     TValue last{};
+    lua_State* boundThread = nullptr;
 
     // The name did not exist yet when the watch was created -- the usual case
     // for a breakpoint armed from the init call, which runs before the script
@@ -221,25 +224,76 @@ struct Watch
     bool arming = false;
 };
 
-// One debugger per thread. A watch armed on one coroutine does not fire on
-// another: they are separate executions, and sharing a breakpoint set between
-// them would report stops the caller never asked for.
-struct Session
+// *** ONE SET OF REGISTRATIONS, FOR EVERY THREAD. *** (owner, 2026-10-18)
+// Everything xdebug.connect registers applies on every thread the guest runs
+// -- the main thread, every coroutine, every scheduler task -- exactly as on
+// the thread that registered it, the way the symbolic engine's callbacks
+// already did. A coroutine is not a blind spot: nothing has to be registered
+// again on it, and nothing can be missed inside it. A callback that wants one
+// thread only asks `context.thread` or `coroutine.running()`. What IS per
+// thread is execution state -- the Session below: the line a thread is on, a
+// step() it asked for, the call it is stopped in.
+//
+// The registry also holds what describes the ENVIRONMENT rather than a thread:
+// the one callback environment every callback runs in (so the debugger's own
+// code is recognised as such on any thread), and the environment's names and
+// tables as they stood before the program's first instruction.
+struct Registry
 {
     // A list, so a registration connected or disconnected from a callback
     // moves none of the others under a walk that is still going (WatchWalk).
     std::list<Watch> watches;
-    // Walks of `watches` in progress on this thread (WatchWalk), and whether a
+    // Walks of `watches` in progress -- on any thread: a callback on one thread
+    // can run guest code on another, which walks the same list -- and whether a
     // registration died or was born during one.
     int walking = 0;
     bool watchesChanged = false;
     int nextId = 1;
-    bool enabled = true;
+    // How many watches are still waiting for their name to appear.
+    int pendingWatches = 0;
+    // Stops open right now, on every thread together. A callback can run guest
+    // code on another thread, which stops there in turn, so the cap on nesting
+    // (fire) has to count across threads or it bounds nothing.
+    int stopsOpen = 0;
+    // Every guest thread has been armed for stepping (armGuestThreads); once
+    // is enough, as every later thread inherits it from the one creating it.
+    bool guestThreadsArmed = false;
 
     // The environment the setup script and every connect() callback run in. It
-    // persists for the life of the session, so a callback keeps its own state
-    // and reaches xdebug across stops.
+    // persists for the run, so a callback keeps its own state and reaches
+    // xdebug across stops, on whichever thread it fires.
     int callbackEnvRef = LUA_NOREF;
+    const void* callbackEnvPointer = nullptr;
+
+    // Tables reachable from the global environment, for monitor globals
+    // "nested". Collected once: this is consulted per instruction.
+    std::unordered_set<const void*> envTables;
+    bool envTablesCollected = false;
+    // The environment's global NAMES, captured before the program's first
+    // instruction. Under --no-sandbox the guest writes into the same table the
+    // environment uses, so "is it a raw key" cannot separate them there; a name
+    // that did not exist before the program started is the program's.
+    std::unordered_set<std::string> envGlobalNames;
+    bool envGlobalNamesCollected = false;
+    // Set when the walk met an __index that is a FUNCTION. Such a chain cannot
+    // be listed -- names can only be probed -- so the captured set is known to
+    // be incomplete and a miss cannot be read as "the program defined it".
+    bool envChainUnenumerable = false;
+    // Qualified names for the environment's own functions -- "Instance.new"
+    // rather than a bare "new", which several constructors share. Collected
+    // once, lazily, on the first call a monitor reports.
+    std::unordered_map<const void*, std::string> envPaths;
+    bool envPathsCollected = false;
+};
+
+// One thread's execution state under the debugger. The registrations are not
+// here: they are the Registry's, and apply on every thread.
+struct Session
+{
+    // The registrations, shared by every session (set by sessionFor).
+    Registry* registry = nullptr;
+    bool enabled = true;
+
     // The one-shot setup script has been executed on this thread.
     bool setupDone = false;
 
@@ -275,30 +329,9 @@ struct Session
     int lastLine = -1;
     Proto* lastProto = nullptr;
     Watch stepOnceWatch;
-    // How many watches are still waiting for their name to appear, and a
-    // counter so the retry does not run a name search on every instruction.
-    int pendingWatches = 0;
+    // The line this thread last retried waiting watches at, so the retry does
+    // not run a name search on every instruction (the count is the Registry's).
     int resolveLastLine = -1;
-
-    // Tables reachable from the global environment, for monitor globals
-    // "nested". Collected once: this is consulted per instruction.
-    std::unordered_set<const void*> envTables;
-    bool envTablesCollected = false;
-    // The environment's global NAMES, captured before the program's first
-    // instruction. Under --no-sandbox the guest writes into the same table the
-    // environment uses, so "is it a raw key" cannot separate them there; a name
-    // that did not exist before the program started is the program's.
-    std::unordered_set<std::string> envGlobalNames;
-    bool envGlobalNamesCollected = false;
-    // Set when the walk met an __index that is a FUNCTION. Such a chain cannot
-    // be listed -- names can only be probed -- so the captured set is known to
-    // be incomplete and a miss cannot be read as "the program defined it".
-    bool envChainUnenumerable = false;
-    // Qualified names for the environment's own functions -- "Instance.new"
-    // rather than a bare "new", which several constructors share. Collected
-    // once, lazily, on the first call a monitor reports.
-    std::unordered_map<const void*, std::string> envPaths;
-    bool envPathsCollected = false;
 
     // ctx.skip(): do not perform the call stopped on. Outranks resume.
     //
@@ -349,10 +382,6 @@ struct Session
     // guest's count (CUSTOM_LUAU_WORD_UNCOUNTED), until control is back in it.
     lua_State* uncountedThread = nullptr;
     std::ptrdiff_t uncountedCi = -1;
-    // The debugger environment as a pointer, resolved once. Consulted on every
-    // CALL, which is too often to unref a registry slot each time.
-    const void* callbackEnvPointer = nullptr;
-    bool callbackEnvResolved = false;
 };
 
 // *** A REGISTRATION IS NEVER REMOVED WHILE ITS THREAD'S LIST IS WALKED. ***
@@ -368,14 +397,17 @@ struct Session
 // registration dead and connect marks the new one arming (both not enabled);
 // the last walk to close erases the dead and enables the arming, so a
 // registration connected from a callback is live from the next event, as before.
-void settleWatches(Session& session)
+// The list is every thread's (Registry), so the count is too: a callback on one
+// thread that resumes guest code on another opens a second walk inside the
+// first, and only the outermost closing settles.
+void settleWatches(Registry& registry)
 {
-    session.watchesChanged = false;
-    for (auto it = session.watches.begin(); it != session.watches.end();)
+    registry.watchesChanged = false;
+    for (auto it = registry.watches.begin(); it != registry.watches.end();)
     {
         if (it->dead)
         {
-            it = session.watches.erase(it);
+            it = registry.watches.erase(it);
             continue;
         }
         if (it->arming)
@@ -389,21 +421,25 @@ void settleWatches(Session& session)
 
 struct WatchWalk
 {
-    explicit WatchWalk(Session& session)
-        : session_(session)
+    explicit WatchWalk(Registry& registry)
+        : registry_(registry)
     {
-        ++session_.walking;
+        ++registry_.walking;
+    }
+    explicit WatchWalk(Session& session)
+        : WatchWalk(*session.registry)
+    {
     }
     ~WatchWalk()
     {
-        if (--session_.walking == 0 && session_.watchesChanged)
-            settleWatches(session_);
+        if (--registry_.walking == 0 && registry_.watchesChanged)
+            settleWatches(registry_);
     }
     WatchWalk(const WatchWalk&) = delete;
     WatchWalk& operator=(const WatchWalk&) = delete;
 
 private:
-    Session& session_;
+    Registry& registry_;
 };
 
 // Read register `index` of the frame that is currently executing.
@@ -458,16 +494,10 @@ private:
 // caller is simply the frame running now.
 [[nodiscard]] bool callerIsDebuggerEnv(lua_State* state, Session& session)
 {
-    if (session.callbackEnvRef == LUA_NOREF)
-        return false;
-    if (!session.callbackEnvResolved)
-    {
-        debuggerGetRef(state, session.callbackEnvRef);
-        session.callbackEnvPointer = lua_topointer(state, -1);
-        lua_pop(state, 1);
-        session.callbackEnvResolved = true;
-    }
-    if (!session.callbackEnvPointer)
+    // One callback environment for every thread (Registry), so a callback's own
+    // code is recognised on a coroutine as surely as on the thread that set it up.
+    const void* debuggerEnv = session.registry ? session.registry->callbackEnvPointer : nullptr;
+    if (!debuggerEnv)
         return false;
     if (state->ci == state->base_ci || !ttisfunction(state->ci->func))
         return false;
@@ -476,7 +506,7 @@ private:
     // caller's, so it cannot be attributed this way; only Lua closures are.
     if (!cl || cl->isC)
         return false;
-    return static_cast<const void*>(cl->env) == session.callbackEnvPointer;
+    return static_cast<const void*>(cl->env) == debuggerEnv;
 }
 
 // Whether the code that called into here belongs to the debugger's own
@@ -633,16 +663,8 @@ void pushIsolatedValue(lua_State* state, int index,
 
 [[nodiscard]] bool nearestLuaCallerIsDebuggerEnv(lua_State* state, Session& session)
 {
-    if (session.callbackEnvRef == LUA_NOREF)
-        return false;
-    if (!session.callbackEnvResolved)
-    {
-        debuggerGetRef(state, session.callbackEnvRef);
-        session.callbackEnvPointer = lua_topointer(state, -1);
-        lua_pop(state, 1);
-        session.callbackEnvResolved = true;
-    }
-    if (!session.callbackEnvPointer)
+    const void* debuggerEnv = session.registry ? session.registry->callbackEnvPointer : nullptr;
+    if (!debuggerEnv)
         return false;
     for (CallInfo* frame = state->ci; frame > state->base_ci; --frame)
     {
@@ -651,7 +673,7 @@ void pushIsolatedValue(lua_State* state, int index,
         const Closure* closure = clvalue(frame->func);
         if (!closure || closure->isC)
             continue; // a C closure carries its own env, so it says nothing
-        return static_cast<const void*>(closure->env) == session.callbackEnvPointer;
+        return static_cast<const void*>(closure->env) == debuggerEnv;
     }
     return false;
 }
@@ -679,9 +701,9 @@ void pushIsolatedValue(lua_State* state, int index,
     // script and shared already are -- and those would be misreported as the
     // program's. Presence at T0 is the definition; raw-ness is an artifact of
     // one sandboxing strategy.
-    if (!session.envGlobalNamesCollected)
+    if (!session.registry->envGlobalNamesCollected)
         return true; // nothing observed yet; do not silently drop reads
-    if (session.envGlobalNames.count(key) != 0)
+    if (session.registry->envGlobalNames.count(key) != 0)
         return true;
 
     // A miss is decisive only when the T0 set was complete. If the environment
@@ -689,7 +711,7 @@ void pushIsolatedValue(lua_State* state, int index,
     // is born -- the set never could be complete, so fall back to asking where
     // the name lives: raw in the thread's own table means the program put it
     // there, and anything else reached it through the environment's chain.
-    if (!session.envChainUnenumerable)
+    if (!session.registry->envChainUnenumerable)
         return false;
     lua_pushvalue(state, LUA_GLOBALSINDEX);
     lua_pushlstring(state, key.data(), key.size());
@@ -835,9 +857,12 @@ struct Debugger::Impl
     lua_State* globalState = nullptr;
     CompileCallback compile;
 
-    // Per-thread state. A thread that never touches the debugger never gets an
-    // entry, which is also what keeps the step callback cheap for it.
+    // Per-thread execution state. A thread that never touches the debugger
+    // never gets an entry, which is also what keeps the step callback cheap
+    // for it.
     std::unordered_map<lua_State*, Session> sessions;
+    // The registrations -- every thread's, the same set (see Registry).
+    Registry registry;
 
     // Every callback ever loaded, kept referenced for the life of the process
     // and deliberately never released. A callback's prototypes can still be
@@ -883,7 +908,12 @@ struct Debugger::Impl
     static void onInterrupt(lua_State* state, int gc);
     void chainInterrupt(lua_State* state);
 
-    Session& sessionFor(lua_State* state) { return sessions[state]; }
+    Session& sessionFor(lua_State* state)
+    {
+        Session& session = sessions[state];
+        session.registry = &registry;
+        return session;
+    }
 
     Session* existingSession(lua_State* state)
     {
@@ -893,19 +923,20 @@ struct Debugger::Impl
 
     [[nodiscard]] bool anyKind(Kind kind) const
     {
-        for (const auto& [thread, session] : sessions)
-        {
-            (void)thread;
-            for (const Watch& watch : session.watches)
-                if (watch.enabled && watch.kind == kind)
-                    return true;
-        }
+        for (const Watch& watch : registry.watches)
+            if (watch.enabled && watch.kind == kind)
+                return true;
         return false;
     }
 
     static bool needsStepping(const Session& session)
     {
-        for (const Watch& watch : session.watches)
+        return session.registry && needsStepping(*session.registry);
+    }
+
+    static bool needsStepping(const Registry& registry)
+    {
+        for (const Watch& watch : registry.watches)
         {
             // an arming registration is live from the next event: it counts
             if (!watch.enabled && !watch.arming)
@@ -1690,7 +1721,7 @@ int lFullEnd(lua_State* state)
 
 void Debugger::Impl::ensureCallbackEnv(lua_State* state, Session& session)
 {
-    if (session.callbackEnvRef != LUA_NOREF)
+    if (session.registry->callbackEnvRef != LUA_NOREF)
         return;
 
     lua_newtable(state);
@@ -1875,7 +1906,10 @@ void Debugger::Impl::ensureCallbackEnv(lua_State* state, Session& session)
     // callback, not as globals here, so it is only in scope where it means
     // something -- inside a firing callback.
 
-    session.callbackEnvRef = debuggerRef(state, -1);
+    // One environment for the whole run, every thread's callbacks included
+    // (Registry): its pointer is what recognises the debugger's own code.
+    session.registry->callbackEnvPointer = lua_topointer(state, -1);
+    session.registry->callbackEnvRef = debuggerRef(state, -1);
     lua_pop(state, 1);
 }
 
@@ -1896,7 +1930,7 @@ bool Debugger::Impl::loadCallback(lua_State* state, Session& session, std::strin
         return false;
     }
 
-    debuggerGetRef(state, session.callbackEnvRef);
+    debuggerGetRef(state, session.registry->callbackEnvRef);
     lua_setfenv(state, -2);
 
     // Compiled once; executed once by runInit before the guest runs.
@@ -1954,7 +1988,7 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     // monitored. Cap the depth so a handler that re-triggers itself through the
     // guest stops instead of recursing until the stack gives out.
     constexpr int kMaxNestedStops = 4;
-    if (session.fireDepth >= kMaxNestedStops)
+    if (session.fireDepth >= kMaxNestedStops || (session.registry && session.registry->stopsOpen >= kMaxNestedStops))
         return;
     // Nothing reports from a speculative path: its state is discarded.
     if (symbolic::speculating() && !evenSpeculating)
@@ -1971,6 +2005,8 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     OpenStopScope openStop(state);
     ++watch.hits;
     ++session.fireDepth;
+    if (session.registry)
+        ++session.registry->stopsOpen;
     const bool wasInCallback = session.inCallback;
     const bool wasElevated = elevated;
     session.inCallback = true;
@@ -1980,7 +2016,7 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
 
     const int restore = lua_gettop(state);
 
-    debuggerGetRef(state, session.callbackEnvRef);
+    debuggerGetRef(state, session.registry->callbackEnvRef);
     const int envIndex = lua_gettop(state);
 
     lua_createtable(state, 0, 28);
@@ -2317,6 +2353,8 @@ void Debugger::Impl::fire(lua_State* state, Session& session, Watch& watch, cons
     elevated = wasElevated;
     session.inCallback = wasInCallback;
     --session.fireDepth;
+    if (session.registry)
+        --session.registry->stopsOpen;
     --gDebuggerCallbackDepth;
     openStop.close();
 
@@ -2353,9 +2391,9 @@ int resolveName(lua_State* state, const std::string& name, int requestedLevel, i
 // nothing.
 const char* Debugger::Impl::environmentPathFor(lua_State* state, Session& session, int index)
 {
-    if (!session.envPathsCollected)
+    if (!session.registry->envPathsCollected)
     {
-        session.envPathsCollected = true;
+        session.registry->envPathsCollected = true;
         const int base = lua_gettop(state);
         lua_pushvalue(state, LUA_GLOBALSINDEX);
         for (int depth = 0; depth < 8 && lua_istable(state, -1); ++depth)
@@ -2368,7 +2406,7 @@ const char* Debugger::Impl::environmentPathFor(lua_State* state, Session& sessio
                     ? lua_tostring(state, -2) : nullptr;
                 if (key && lua_isfunction(state, -1))
                 {
-                    session.envPaths.emplace(lua_topointer(state, -1), key);
+                    session.registry->envPaths.emplace(lua_topointer(state, -1), key);
                 }
                 else if (key && lua_istable(state, -1))
                 {
@@ -2381,7 +2419,7 @@ const char* Debugger::Impl::environmentPathFor(lua_State* state, Session& sessio
                             std::string path = key;
                             path += ".";
                             path += lua_tostring(state, -2);
-                            session.envPaths.emplace(lua_topointer(state, -1), std::move(path));
+                            session.registry->envPaths.emplace(lua_topointer(state, -1), std::move(path));
                         }
                         lua_pop(state, 1);
                     }
@@ -2395,8 +2433,8 @@ const char* Debugger::Impl::environmentPathFor(lua_State* state, Session& sessio
         }
         lua_settop(state, base);
     }
-    const auto found = session.envPaths.find(lua_topointer(state, index));
-    return found == session.envPaths.end() ? nullptr : found->second.c_str();
+    const auto found = session.registry->envPaths.find(lua_topointer(state, index));
+    return found == session.registry->envPaths.end() ? nullptr : found->second.c_str();
 }
 
 namespace
@@ -2474,7 +2512,7 @@ bool forceFastcallBail(lua_State* state, Session& session, const Instruction* pc
     if (!target || !target->isC)
         return false;
     bool wanted = false;
-    for (const Watch& watch : session.watches)
+    for (const Watch& watch : session.registry->watches)
     {
         if (watch.enabled && watch.kind == Kind::Calls
             && (watch.allCalls || watch.callFunctions.count(target) != 0))
@@ -2516,7 +2554,7 @@ void settleFastcallBail(lua_State* state, Session& session)
 
 void Debugger::Impl::step(lua_State* state, Session& session)
 {
-    // Every walk of session.watches below may fire a callback (D2).
+    // Every walk of session.registry->watches below may fire a callback (D2).
     WatchWalk walk(session);
     settleFastcallBail(state, session);
     if (!session.enabled)
@@ -2524,8 +2562,11 @@ void Debugger::Impl::step(lua_State* state, Session& session)
     // A callback in progress suppresses stepping only for the debugger's own
     // frames. When a callback calls into the guest -- to run one of the
     // program's own functions -- that guest code is still the program, and what
-    // it touches is still worth reporting, so stepping continues there.
-    if (session.inCallback && callerIsDebuggerEnv(state, session))
+    // it touches is still worth reporting, so stepping continues there. The
+    // callback may be on ANOTHER thread: one that creates and resumes a
+    // coroutine of its own runs debugger code on a thread whose session is not
+    // in a callback, and that code is the operator's all the same.
+    if ((session.inCallback || debuggerInCallback()) && callerIsDebuggerEnv(state, session))
         return;
 
     // One interrupt, one dispatch: the step latch covers every handler that
@@ -2538,7 +2579,7 @@ void Debugger::Impl::step(lua_State* state, Session& session)
     // armed from the init call. A name search is far too expensive to run on
     // every instruction, but a local only comes into scope at a new line, so
     // retrying when the line changes is both cheap and timely.
-    if (session.pendingWatches > 0)
+    if (session.registry->pendingWatches > 0)
     {
         Proto* pendingProto = currentProto(state);
         const Instruction* pendingPc = pendingProto ? state->ci->savedpc : nullptr;
@@ -2549,9 +2590,9 @@ void Debugger::Impl::step(lua_State* state, Session& session)
             goto pendingDone;
         session.resolveLastLine = pendingLine;
     }
-    if (session.pendingWatches > 0)
+    if (session.registry->pendingWatches > 0)
     {
-        for (Watch& watch : session.watches)
+        for (Watch& watch : session.registry->watches)
         {
             if (!watch.pending)
                 continue;
@@ -2571,7 +2612,7 @@ void Debugger::Impl::step(lua_State* state, Session& session)
             // this watch on every line change and drives the counter below the
             // number still waiting, which stops resolution for the others.
             watch.pending = false;
-            --session.pendingWatches;
+            --session.registry->pendingWatches;
         }
     }
 pendingDone:;
@@ -2628,7 +2669,7 @@ pendingDone:;
             const std::string path = session.pendingFastcallPath;
             const std::size_t dot = path.find('.');
             const std::string bare = dot == std::string::npos ? path : path.substr(dot + 1);
-            for (Watch& watch : session.watches)
+            for (Watch& watch : session.registry->watches)
             {
                 if (!watch.enabled || watch.kind != Kind::Calls)
                     continue;
@@ -2656,7 +2697,7 @@ pendingDone:;
     // --- per-instruction execution registrations -------------------------
     // connect("execution", cb, "instruction") fires on every instruction, with
     // reason "step".
-    for (Watch& watch : session.watches)
+    for (Watch& watch : session.registry->watches)
     {
         if (watch.enabled && watch.kind == Kind::ExecInstruction)
             fire(state, session, watch, "step", {});
@@ -2702,7 +2743,7 @@ pendingDone:;
             lua_setfield(target, -2, "levels");
             lua_setfield(target, context, "jcc");
         };
-        for (Watch& watch : session.watches)
+        for (Watch& watch : session.registry->watches)
         {
             if (!watch.enabled || watch.kind != Kind::Operation)
                 continue;
@@ -2814,7 +2855,7 @@ pendingDone:;
 
         if (!callerIsDebuggerEnv(state, session))
         {
-            for (Watch& watch : session.watches)
+            for (Watch& watch : session.registry->watches)
             {
                 if (!watch.enabled || watch.kind != Kind::Calls)
                     continue;
@@ -2850,7 +2891,7 @@ pendingDone:;
                     // members are userdata, so they are untouched by this.
                     const TValue* self = registerAt(state, objectRegister);
                     if (self && ttistable(self)
-                        && session.envTables.count(hvalue(self)) == 0)
+                        && session.registry->envTables.count(hvalue(self)) == 0)
                         continue;
                 }
                 fire(state, session, watch, "call",
@@ -2950,8 +2991,16 @@ pendingDone:;
         if (!alreadyReported && callee && ttisfunction(callee)
             && !callerIsDebuggerEnv(state, session))
         {
-            const void* fn = clvalue(callee);
-            for (Watch& watch : session.watches)
+            // *** NOTHING POINTING INTO THE STACK OUTLIVES A CALLBACK. *** `callee`
+            // is a slot of the Lua stack, and a callback that deepens this
+            // thread reallocates the stack -- after the first stop below it
+            // pointed into the freed one. The closure (a heap object) is taken
+            // here, once; the register is read again after the stops (the
+            // segfault under a calls monitor deep in a Luraph coroutine,
+            // 2026-10-18, stack ~4000 frames deep where it doubles).
+            Closure* const calleeClosure = clvalue(callee);
+            const void* fn = calleeClosure;
+            for (Watch& watch : session.registry->watches)
             {
                 if (!watch.enabled || watch.kind != Kind::Calls)
                     continue;
@@ -2961,10 +3010,10 @@ pendingDone:;
                 // own Lua closures, which are its code rather than the surface.
                 // A method reached through __namecall is dispatched by a C
                 // closure, so it qualifies either way.
-                if (watch.allCalls && !clvalue(callee)->isC)
+                if (watch.allCalls && !calleeClosure->isC)
                     continue;
                 const int calleeRegister = LUAU_INSN_A(instruction);
-                const char* calleeName = closureDebugName(clvalue(callee));
+                const char* calleeName = closureDebugName(calleeClosure);
                 // B counts the callee itself; 0 means "everything to the top".
                 // That has no *static* count, but it reads off the stack: the
                 // preceding multret expression set L->top to the end of the
@@ -3052,7 +3101,10 @@ pendingDone:;
                 ? outerField - 1
                 : std::max(0, static_cast<int>(state->top - state->base)
                                   - (outerRegister + 1));
-            const char* via = closureDebugName(clvalue(callee));
+            // Read the register again: the stops above may have moved the stack
+            // (and a skip() replaced the callee).
+            const TValue* outerCallee = registerAt(state, outerRegister);
+            const char* via = outerCallee && ttisfunction(outerCallee) ? closureDebugName(clvalue(outerCallee)) : nullptr;
             int innerRegister = outerRegister + 1;
             while (isProtectedCall(via))
             {
@@ -3071,7 +3123,7 @@ pendingDone:;
                 const void* innerFn = innerClosure;
                 const char* innerName = closureDebugName(innerClosure);
                 const char* dispatcher = via;
-                for (Watch& watch : session.watches)
+                for (Watch& watch : session.registry->watches)
                 {
                     if (!watch.enabled || watch.kind != Kind::Calls)
                         continue;
@@ -3167,7 +3219,7 @@ pendingDone:;
         {
             const void* ownerPointer = hvalue(owner);
             const std::string member = constantString(proto, static_cast<int>(pc[1]));
-            for (Watch& watch : session.watches)
+            for (Watch& watch : session.registry->watches)
             {
                 if (!watch.enabled || watch.kind != Kind::GlobalAccess)
                     continue;
@@ -3177,9 +3229,9 @@ pendingDone:;
                 // table the guest built itself is its own data. The set is
                 // collected once -- walking the globals on every GETTABLEKS is
                 // ruinous, and this runs on every instruction.
-                if (!session.envTablesCollected)
+                if (!session.registry->envTablesCollected)
                 {
-                    session.envTablesCollected = true;
+                    session.registry->envTablesCollected = true;
                     // luaL_sandbox puts the real globals behind __index, so the
                     // thread's own table holds almost nothing -- the chain has
                     // to be walked or this finds no libraries at all.
@@ -3201,7 +3253,7 @@ pendingDone:;
                                 && !(lua_type(state, -2) == LUA_TSTRING
                                     && isEnvironmentGlobal(state, session, lua_tostring(state, -2)));
                             if (!guestOwned && lua_istable(state, -1))
-                                session.envTables.insert(lua_topointer(state, -1));
+                                session.registry->envTables.insert(lua_topointer(state, -1));
                             lua_pop(state, 1);
                         }
                         if (!lua_getmetatable(state, level))
@@ -3211,7 +3263,7 @@ pendingDone:;
                     }
                     lua_settop(state, base);
                 }
-                if (session.envTables.count(ownerPointer) == 0)
+                if (session.registry->envTables.count(ownerPointer) == 0)
                     continue;
                 fire(state, session, watch, "read", [&](lua_State* target, int context) {
                     lua_pushlstring(target, member.data(), member.size());
@@ -3223,7 +3275,7 @@ pendingDone:;
 
     if (haveGlobalRead)
     {
-        for (Watch& watch : session.watches)
+        for (Watch& watch : session.registry->watches)
         {
             if (!watch.enabled || watch.kind != Kind::GlobalAccess)
                 continue;
@@ -3251,7 +3303,7 @@ pendingDone:;
     }
 
     const bool anyLine = [&] {
-        for (const Watch& watch : session.watches)
+        for (const Watch& watch : session.registry->watches)
             if (watch.enabled && watch.kind == Kind::ExecLine)
                 return true;
         return false;
@@ -3288,7 +3340,7 @@ pendingDone:;
                 }
             }
 
-            for (Watch& watch : session.watches)
+            for (Watch& watch : session.registry->watches)
             {
                 if (!watch.enabled || watch.kind != Kind::ExecLine)
                     continue;
@@ -3301,9 +3353,13 @@ pendingDone:;
     // Change detection rather than opcode matching: a local is written by many
     // different instructions, and a call result lands in one with no store
     // instruction at all.
-    for (Watch& watch : session.watches)
+    for (Watch& watch : session.registry->watches)
     {
         if (!watch.enabled || watch.kind != Kind::Variable || !wantsWrite(watch.access))
+            continue;
+        // A local is a frame of one thread's stack: the same depth on another
+        // thread is some other function's frame.
+        if (watch.boundThread && watch.boundThread != state)
             continue;
         const int depth = static_cast<int>(state->ci - state->base_ci);
         if (watch.frameDepth < 0 || depth < watch.frameDepth)
@@ -3337,7 +3393,7 @@ pendingDone:;
 
     // --- table and global access via store/load opcodes ------------------
     bool haveDataWatches = false;
-    for (const Watch& watch : session.watches)
+    for (const Watch& watch : session.registry->watches)
         if (watch.enabled && (watch.kind == Kind::Table || watch.kind == Kind::GlobalVar))
             haveDataWatches = true;
     if (!haveDataWatches)
@@ -3412,7 +3468,22 @@ pendingDone:;
             return;
     }
 
-    for (Watch& watch : session.watches)
+    // Copy the values out ONCE, before any stop: building a context -- and the
+    // callback itself -- can reallocate the stack these point into. Copying
+    // per registration read them through the stale pointers from the second
+    // matching registration on.
+    TValue accessValue{};
+    const bool accessHasValue = newValue != nullptr;
+    if (accessHasValue)
+        accessValue = *newValue;
+    TValue accessTarget{};
+    const bool accessHasTarget = tableSlot != nullptr;
+    if (accessHasTarget)
+        accessTarget = *tableSlot;
+    newValue = nullptr;
+    tableSlot = nullptr;
+
+    for (Watch& watch : session.registry->watches)
     {
         if (!watch.enabled)
             continue;
@@ -3440,17 +3511,12 @@ pendingDone:;
             continue;
         }
 
-        // Copy the values out before firing: building `context` pushes enough
-        // to reallocate the stack, and these point into it.
+        // The copies taken before the loop (accessValue, accessTarget).
         const std::string capturedKey = key;
-        TValue capturedValue{};
-        const bool haveValue = newValue != nullptr;
-        if (haveValue)
-            capturedValue = *newValue;
-        TValue capturedTarget{};
-        const bool haveTarget = tableSlot != nullptr;
-        if (haveTarget)
-            capturedTarget = *tableSlot;
+        const TValue capturedValue = accessValue;
+        const bool haveValue = accessHasValue;
+        const TValue capturedTarget = accessTarget;
+        const bool haveTarget = accessHasTarget;
         const int sourceRegister = isWrite ? LUAU_INSN_A(instruction) : -1;
 
         fire(state, session, watch, isWrite ? "write" : "read",
@@ -3629,16 +3695,22 @@ void Debugger::Impl::onDebugStep(lua_State* state, lua_Debug* ar)
     if (!session)
     {
         // First instruction this thread executes under stepping. If a script
-        // was named on the command line, run it once here so it can arm its own
-        // breakpoints -- that is what makes the setup a Lua problem instead of
-        // a command-line one, and it has to happen on this thread because a
-        // session belongs to the thread that armed it.
-        if (impl->initialCallbackPath.empty())
+        // was named on the command line and has not run yet, run it here so it
+        // can arm its breakpoints -- that is what makes the setup a Lua problem
+        // instead of a command-line one.
+        if (impl->initialCallbackPath.empty() && impl->registry.watches.empty())
             return;
         Session& fresh = impl->sessionFor(state);
         impl->seedSession(state, fresh);
-        impl->runInit(state, fresh);
-        return;
+        if (!impl->setupComplete && !impl->initialCallbackPath.empty())
+        {
+            impl->runInit(state, fresh);
+            return;
+        }
+        // Any other thread -- a coroutine, a scheduler task -- is dispatched
+        // from its very first instruction: the registrations are every
+        // thread's, and this one is not a moment late for them.
+        session = &fresh;
     }
     if (!impl->setupComplete && !impl->initialCallbackPath.empty())
     {
@@ -3691,6 +3763,24 @@ bool collectThread(void* context, lua_Page* page, GCObject* o)
         return false;
     walk.threads.push_back(gco2th(o));
     return false;
+}
+
+// Every guest thread that exists, stepping from its next entry into the VM.
+// The registrations are every thread's, so a coroutine or task created before
+// one that needs stepping was connected -- from a thread that was not stepping
+// -- would otherwise run past it unseen. New threads inherit the flag from the
+// thread that creates them (lua_newthread), and the global state is armed too
+// for the ones made from it.
+void armGuestThreads(lua_State* state)
+{
+    ThreadWalk walk;
+    walk.g = state->global;
+    walk.sweeping = walk.g->gcstate == GCSsweep;
+    luaM_visitgco(state, &walk, &collectThread);
+    for (lua_State* thread : walk.threads)
+        lua_singlestep(thread, 1);
+    lua_singlestep(state, 1);
+    lua_singlestep(state->global->mainthread, 1);
 }
 
 std::vector<lua_State*> interruptibleThreads(lua_State* state)
@@ -4083,6 +4173,8 @@ void bindWatchTarget(lua_State* state, Watch& watch, int level, int localIndex)
     {
         watch.localIndex = localIndex;
         watch.frameDepth = static_cast<int>(state->ci - state->base_ci) - level;
+        // a frame of THIS thread's stack (see Watch::boundThread)
+        watch.boundThread = state;
         watch.last = *(state->top - 1);
         watch.hasLast = true;
     }
@@ -4586,10 +4678,12 @@ void Debugger::Impl::describeFailingInstruction(lua_State* state, int contextInd
     lua_setfield(state, contextIndex, "opcode");
 }
 
-void Debugger::onError(lua_State* state, const char* message, bool protectedCall)
+void Debugger::onError(lua_State* state, const char* message, bool protectedCall, bool threadEnded)
 {
-    Session* session = impl_->existingSession(state);
-    if (!session || !session->enabled || session->inCallback)
+    // Every thread's errors are offered to the monitors, a coroutine's included
+    // -- even one that never ran a stepped instruction (its body a C function).
+    Session* session = &impl_->sessionFor(state);
+    if (!session->enabled || session->inCallback)
         return;
     // *** NOT AN ERROR RAISED UNDER THE HOST. *** (owner, 2026-10-12) One
     // raised by the debugger's or the engine's own code -- a hook body, a
@@ -4601,7 +4695,7 @@ void Debugger::onError(lua_State* state, const char* message, bool protectedCall
     const std::string captured = message ? message : "";
     // Every connect("monitor","error") registration is offered the failure.
     WatchWalk walk(*session);
-    for (Watch& reg : session->watches)
+    for (Watch& reg : session->registry->watches)
     {
         if (!reg.enabled || reg.kind != Kind::Error)
             continue;
@@ -4616,6 +4710,13 @@ void Debugger::onError(lua_State* state, const char* message, bool protectedCall
                 // did not arrive at all.
                 lua_pushboolean(target, protectedCall ? 1 : 0);
                 lua_setfield(target, context, "protected");
+                // The error ended a coroutine: nothing inside it caught it, and
+                // its resumer gets (false, error). Not the end of the run.
+                if (threadEnded)
+                {
+                    lua_pushboolean(target, 1);
+                    lua_setfield(target, context, "threadended");
+                }
                 impl_->describeFailingInstruction(target, context);
             });
     }
@@ -4628,27 +4729,20 @@ void Debugger::onRunFinished(const char* error)
     // mid-unwind put the debugger's file at the top of the reported backtrace
     // and never ran the callback at all -- the run's reported result must not
     // depend on whether anyone was watching.
-    // Watches live in the session of the state that REGISTERED them, which is
-    // the guest thread rather than the global state -- looking only at the
-    // latter found nothing and fired nothing. Every session is offered the
-    // notification, on its own state.
     // Fire on the GLOBAL state, not on the thread that ran the guest. When the
     // run ends in an error that thread's status is LUA_ERRRUN and it can no
     // longer be called into -- which is exactly why this fired on a successful
-    // run and stayed silent on a failed one, the case it exists for. The
-    // session is still walked for its watches; only the state differs, and the
-    // callback env ref lives in the shared registry either way.
+    // run and stayed silent on a failed one, the case it exists for. Each error
+    // monitor fires once: the registrations are every thread's (Registry).
     lua_State* const host = impl_->globalState;
     if (!host)
         return;
     const std::string captured = error ? error : "";
-    for (auto& [state, session] : impl_->sessions)
+    Session& session = impl_->sessionFor(host);
+    if (session.enabled && !session.inCallback)
     {
-        (void)state;
-        if (!session.enabled || session.inCallback)
-            continue;
         WatchWalk walk(session);
-        for (Watch& reg : session.watches)
+        for (Watch& reg : session.registry->watches)
         {
         if (!reg.enabled || reg.kind != Kind::Error)
             continue;
@@ -4795,11 +4889,7 @@ bool Debugger::catching() const
     if (impl_->catchErrors)
         return true;
     // A connect("monitor","error") registration turns the error hook on.
-    for (const auto& entry : impl_->sessions)
-        for (const auto& reg : entry.second.watches)
-            if (reg.enabled && reg.kind == Kind::Error)
-                return true;
-    return false;
+    return impl_->anyKind(Kind::Error);
 }
 
 void Debugger::breakAtNextLine(lua_State* state, const char* /*label*/)
@@ -4814,10 +4904,9 @@ bool Debugger::hasCallback() const
 {
     if (!impl_->initialCallbackPath.empty() || impl_->setupScriptRef != LUA_NOREF)
         return true;
-    for (const auto& entry : impl_->sessions)
-        for (const auto& reg : entry.second.watches)
-            if (reg.callbackRef != LUA_NOREF)
-                return true;
+    for (const Watch& reg : impl_->registry.watches)
+        if (reg.callbackRef != LUA_NOREF)
+            return true;
     return false;
 }
 
@@ -4847,12 +4936,12 @@ void Debugger::onInstanceAccess(
     std::string_view key,
     bool write)
 {
-    Session* session = impl_->existingSession(state);
-    if (!session || !session->enabled || session->inCallback)
+    Session* session = &impl_->sessionFor(state);
+    if (!session->enabled || session->inCallback)
         return;
     GuestStackGuard stackGuard(state);
     WatchWalk walk(*session);
-    for (Watch& watch : session->watches)
+    for (Watch& watch : session->registry->watches)
     {
         if (!watch.enabled || watch.kind != Kind::Instance)
             continue;
@@ -4878,12 +4967,12 @@ void Debugger::onBufferAccess(
     std::string_view operation,
     bool write)
 {
-    Session* session = impl_->existingSession(state);
-    if (!session || !session->enabled || session->inCallback)
+    Session* session = &impl_->sessionFor(state);
+    if (!session->enabled || session->inCallback)
         return;
     GuestStackGuard stackGuard(state);
     WatchWalk walk(*session);
-    for (Watch& watch : session->watches)
+    for (Watch& watch : session->registry->watches)
     {
         if (!watch.enabled || watch.kind != Kind::Buffer)
             continue;
@@ -4918,12 +5007,12 @@ Access parseAccessWord(const std::string& word)
 // monitoring its own surface is both meaningless and a mistake.
 bool isDebuggerEnvFunction(lua_State* state, Session& session, int index)
 {
-    if (!lua_isfunction(state, index) || session.callbackEnvRef == LUA_NOREF)
+    if (!lua_isfunction(state, index) || session.registry->callbackEnvRef == LUA_NOREF)
         return false;
     const Closure* cl = static_cast<const Closure*>(lua_topointer(state, index));
     if (!cl || cl->isC)
         return false;
-    debuggerGetRef(state, session.callbackEnvRef);
+    debuggerGetRef(state, session.registry->callbackEnvRef);
     const bool isDebuggerEnv = static_cast<const void*>(cl->env) == lua_topointer(state, -1);
     lua_pop(state, 1);
     return isDebuggerEnv;
@@ -4940,7 +5029,7 @@ int lConnect(lua_State* state)
     luaL_checktype(state, 2, LUA_TFUNCTION);
 
     Watch reg;
-    reg.id = session->nextId++;
+    reg.id = session->registry->nextId++;
     lua_pushvalue(state, 2);
     reg.callbackRef = debuggerRef(state, -1);
     lua_pop(state, 1);
@@ -5025,7 +5114,7 @@ int lConnect(lua_State* state)
         else
         {
             reg.pending = true;
-            ++session->pendingWatches;
+            ++session->registry->pendingWatches;
         }
     }
     else if (kindText == "operation")
@@ -5122,15 +5211,23 @@ int lConnect(lua_State* state)
 
     // Connected from a callback while a walk is open: live once it closes, so
     // the event being dispatched is not offered to it (WatchWalk).
-    if (session->walking > 0)
+    if (session->registry->walking > 0)
     {
         reg.enabled = false;
         reg.arming = true;
-        session->watchesChanged = true;
+        session->registry->watchesChanged = true;
     }
-    session->watches.push_back(reg);
+    session->registry->watches.push_back(reg);
+    // A registration is every thread's, so every thread steps for it.
     if (Debugger::Impl::needsStepping(*session))
+    {
         impl->enableStepping(state, *session);
+        if (!session->registry->guestThreadsArmed)
+        {
+            session->registry->guestThreadsArmed = true;
+            armGuestThreads(state);
+        }
+    }
 
     int* handle = static_cast<int*>(lua_newuserdata(state, sizeof(int)));
     *handle = reg.id;
@@ -5159,12 +5256,13 @@ int lDisconnect(lua_State* state)
             return 1;
         }
     }
-    Session* session = impl ? impl->existingSession(state) : nullptr;
-    if (!session)
+    if (!impl)
         return 0;
+    // Every registration is in the one registry, so any thread can drop any.
+    Registry* registry = &impl->registry;
     void* raw = luaL_checkudata(state, 1, kRegistrationMeta);
     const int id = *static_cast<int*>(raw);
-    for (auto it = session->watches.begin(); it != session->watches.end(); ++it)
+    for (auto it = registry->watches.begin(); it != registry->watches.end(); ++it)
     {
         if (it->id != id || it->dead)
             continue;
@@ -5175,11 +5273,11 @@ int lDisconnect(lua_State* state)
             debuggerUnref(state, it->paramsRef);
         it->paramsRef = LUA_NOREF;
         if (it->pending)
-            --session->pendingWatches;
+            --registry->pendingWatches;
         it->pending = false;
-        if (session->walking == 0)
+        if (registry->walking == 0)
         {
-            session->watches.erase(it);
+            registry->watches.erase(it);
         }
         else
         {
@@ -5188,7 +5286,7 @@ int lDisconnect(lua_State* state)
             it->dead = true;
             it->enabled = false;
             it->arming = false;
-            session->watchesChanged = true;
+            registry->watchesChanged = true;
         }
         lua_pushboolean(state, 1);
         return 1;
@@ -5244,58 +5342,62 @@ void Debugger::captureIntegratedGlobals(lua_State* thread)
     // runInit's own contract says it runs before the guest; this is what makes
     // that true.
     impl->runInit(thread, session);
-    if (session.envGlobalNamesCollected)
-        return;
-    session.envGlobalNamesCollected = true;
-    session.envTablesCollected = true;
-
-    // EVERY read here is raw. A metatable-driven walk -- or worse, a proxy
-    // metatable installed to observe lookups -- is exactly what a program
-    // checks for, so the whole capture has to be invisible to it:
-    //   * lua_next traverses the table directly and ignores __pairs, which is
-    //     itself a mutable global the program may have replaced.
-    //   * lua_getmetatable is a raw read and is not stopped by __metatable.
-    //   * __index is read with lua_rawget; lua_getfield would run a metamethod
-    //     on the metatable, which the program could see.
-    const int base = lua_gettop(thread);
-    // The program's own environment, not the caller's. Nothing is running on
-    // this thread yet -- that is the point of capturing here -- so
-    // LUA_GLOBALSINDEX has no frame to answer for and resolves to the wrong
-    // table. The chunk about to be resumed is at index 1 and carries the
-    // environment it will actually index.
-    if (lua_isfunction(thread, 1))
-        lua_getfenv(thread, 1);
-    else
-        lua_pushvalue(thread, LUA_GLOBALSINDEX);
-    for (int depth = 0; depth < 8 && lua_istable(thread, -1); ++depth)
+    // The environment is captured ONCE, from the first script thread, and is
+    // every thread's (Registry). A later script thread skips the capture but
+    // is still armed below -- returning here instead left it not stepping.
+    if (!session.registry->envGlobalNamesCollected)
     {
-        const int level = lua_gettop(thread);
-        lua_pushnil(thread);
-        while (lua_next(thread, level) != 0)
+        session.registry->envGlobalNamesCollected = true;
+        session.registry->envTablesCollected = true;
+
+        // EVERY read here is raw. A metatable-driven walk -- or worse, a proxy
+        // metatable installed to observe lookups -- is exactly what a program
+        // checks for, so the whole capture has to be invisible to it:
+        //   * lua_next traverses the table directly and ignores __pairs, which is
+        //     itself a mutable global the program may have replaced.
+        //   * lua_getmetatable is a raw read and is not stopped by __metatable.
+        //   * __index is read with lua_rawget; lua_getfield would run a metamethod
+        //     on the metatable, which the program could see.
+        const int base = lua_gettop(thread);
+        // The program's own environment, not the caller's. Nothing is running on
+        // this thread yet -- that is the point of capturing here -- so
+        // LUA_GLOBALSINDEX has no frame to answer for and resolves to the wrong
+        // table. The chunk about to be resumed is at index 1 and carries the
+        // environment it will actually index.
+        if (lua_isfunction(thread, 1))
+            lua_getfenv(thread, 1);
+        else
+            lua_pushvalue(thread, LUA_GLOBALSINDEX);
+        for (int depth = 0; depth < 8 && lua_istable(thread, -1); ++depth)
         {
-            // Names: every export, whatever its type -- script, _G and shared
-            // as much as print, and every executor function.
-            if (lua_type(thread, -2) == LUA_TSTRING)
-                session.envGlobalNames.insert(lua_tostring(thread, -2));
-            // Tables: the "nested" mode reports members of these when the
-            // program indexes them, including through an alias it made itself.
-            if (lua_istable(thread, -1))
-                session.envTables.insert(lua_topointer(thread, -1));
-            lua_pop(thread, 1);
+            const int level = lua_gettop(thread);
+            lua_pushnil(thread);
+            while (lua_next(thread, level) != 0)
+            {
+                // Names: every export, whatever its type -- script, _G and shared
+                // as much as print, and every executor function.
+                if (lua_type(thread, -2) == LUA_TSTRING)
+                    session.registry->envGlobalNames.insert(lua_tostring(thread, -2));
+                // Tables: the "nested" mode reports members of these when the
+                // program indexes them, including through an alias it made itself.
+                if (lua_istable(thread, -1))
+                    session.registry->envTables.insert(lua_topointer(thread, -1));
+                lua_pop(thread, 1);
+            }
+            if (!lua_getmetatable(thread, level))
+                break;
+            lua_pushliteral(thread, "__index");
+            lua_rawget(thread, -2);
+            lua_remove(thread, -2);
+            // A function here resolves names on demand: the reachable set is not
+            // enumerable even in principle, and lazily-created globals live behind
+            // exactly this. Record it so a miss is treated as "unknown" rather than
+            // "the program's".
+            if (lua_isfunction(thread, -1))
+                session.registry->envChainUnenumerable = true;
         }
-        if (!lua_getmetatable(thread, level))
-            break;
-        lua_pushliteral(thread, "__index");
-        lua_rawget(thread, -2);
-        lua_remove(thread, -2);
-        // A function here resolves names on demand: the reachable set is not
-        // enumerable even in principle, and lazily-created globals live behind
-        // exactly this. Record it so a miss is treated as "unknown" rather than
-        // "the program's".
-        if (lua_isfunction(thread, -1))
-            session.envChainUnenumerable = true;
+        lua_settop(thread, base);
     }
-    lua_settop(thread, base);
 
     // Arm stepping for this thread now rather than on its first stop. The
     // hook was being installed a moment too late, so the program's FIRST
@@ -5668,7 +5770,7 @@ bool debuggerHasIntegratedCapture(lua_State* state) noexcept
     if (!impl || !state)
         return false;
     Session* session = impl->existingSession(state);
-    return session && session->envTablesCollected && !session->envTables.empty();
+    return session && session->registry->envTablesCollected && !session->registry->envTables.empty();
 }
 
 bool debuggerIsIntegratedTable(lua_State* state, const void* table) noexcept
@@ -5677,16 +5779,35 @@ bool debuggerIsIntegratedTable(lua_State* state, const void* table) noexcept
     if (!impl || !state || !table)
         return false;
     Session* session = impl->existingSession(state);
-    return session && session->envTables.count(table) != 0;
+    return session && session->registry->envTables.count(table) != 0;
 }
 
 // Asked by the executor's file routines: a write from the debugger's own code
 // goes to a real file, a write from the program under inspection does not.
+//
+// *** THE DEBUGGER'S CODE IS ITS OWN ON ANY THREAD. *** (2026-10-16) This was
+// asked of the thread's debugger session alone, and a guest coroutine has none
+// until it is stepped: a hook whose body ran on a coroutine.wrap thread wrote
+// its file into the GUEST's in-memory filesystem, where the guest could
+// isfile/readfile it and the debugger's own isfile could not -- a way to see
+// the debugger. The debugger's code is compiled in its own memory category, so
+// the nearest Lua frame's prototype answers on any thread.
 bool debuggerEnvIsCalling(lua_State* state) noexcept
 {
     Debugger::Impl* impl = activeImpl();
     if (!impl || !state)
         return false;
+    for (CallInfo* frame = state->ci; frame > state->base_ci; --frame)
+    {
+        if (!ttisfunction(frame->func))
+            continue;
+        const Closure* closure = clvalue(frame->func);
+        if (closure->isC)
+            continue; // a C closure says nothing about whose code called it
+        if (closure->l.p->memcat == kDebuggerMemoryCategory)
+            return true;
+        break;
+    }
     Session* session = impl->existingSession(state);
     return session && nearestLuaCallerIsDebuggerEnv(state, *session);
 }

@@ -185,6 +185,15 @@ custom_luau_host_patch(_ldo ldo.cpp [=[        if (lua_isyieldable(L) != 0 && L-
         }
         ch = restoreci(L, customhandler);
 ]=] 1)
+# An error that ENDS the coroutine -- no handler inside it -- is handed to the
+# debugger too, frames still in place (CustomLuauHost.h custom_luau_threaderror).
+custom_luau_host_patch(_ldo ldo.cpp [=[    // C call count base was set to an incremented value of C call count in resume, so we decrement here
+]=] [=[    // CustomLuauCLI: the coroutine ends in this error; nothing inside it caught it
+    if (status != LUA_OK && custom_luau_threaderror)
+        custom_luau_threaderror(L, status);
+
+    // C call count base was set to an incremented value of C call count in resume, so we decrement here
+]=] 1)
 custom_luau_host_patch(_ldo ldo.cpp [=[            // restore the baseline we established in resume_start
             L->nCcalls = oldnCcalls;
             L->baseCcalls = L->nCcalls;
@@ -266,6 +275,7 @@ string(APPEND _ldo [=[
 // CustomLuauCLI: the host's frames left out of Luau's call limits
 // (src/luau_patch/CustomLuauHost.h).
 void (*custom_luau_unyieldableerror)(lua_State* L) = nullptr;
+void (*custom_luau_threaderror)(lua_State* L, int status) = nullptr;
 lua_CFunction custom_luau_guestfacing[CUSTOM_LUAU_GUESTFACING_MAX] = {};
 int custom_luau_guestfacingcount = 0;
 lua_CFunction custom_luau_hostfunctions[CUSTOM_LUAU_GUESTFACING_MAX] = {};

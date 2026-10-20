@@ -3,7 +3,11 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstdint>
+#include <functional>
 #include <limits>
+#include <string>
+#include <unordered_map>
 
 namespace medal
 {
@@ -134,6 +138,102 @@ bool isNameIn(const Bytes& name, IdentifierContext context)
 constexpr std::size_t kColumnBudget = 120;
 constexpr std::size_t kTableColumnBudget = 500;
 constexpr std::size_t kDeclarationRunBreak = 3;
+
+// *** A CALL IS FORMATTED ONCE PER INDENTATION. *** formatArgList measures its
+// arguments (toString), may format them inline into a scratch buffer and then
+// format them wrapped: three renderings of every argument, each of which does
+// the same for its own arguments -- 3^depth for a call nested `depth` deep.
+// symbolic.decompile of a SHA-256 round chain (bit32 calls nested inside one
+// another) never finished; `--decompile` of `pick(pick(...), "long text")`
+// took 16 s at 16 levels and did not end at 18. What a Formatter appends for a
+// call depends only on the call node and on the formatter's indentation level,
+// indentation mode and dialect (it only appends to `out`), so the text is kept
+// for as long as the outermost formatting call runs and is reused.
+//
+// Keyed by the node's address, so the nodes must outlive the memo: the AST a
+// caller hands in does. A temporary copy the formatter makes itself (a table
+// without its shadowed fields, a SetList's values: Box deep-copies) gets a memo
+// of its own for as long as it lives (CallMemoBarrier), so no address of a
+// freed copy is ever looked up.
+struct CallMemoKey
+{
+    const void* node = nullptr;
+    std::size_t level = 0;
+    std::uint8_t spaces = 0;
+    bool tab = true;
+    int dialect = 0;
+
+    bool operator==(const CallMemoKey& other) const
+    {
+        return node == other.node && level == other.level && spaces == other.spaces && tab == other.tab && dialect == other.dialect;
+    }
+};
+
+struct CallMemoHash
+{
+    std::size_t operator()(const CallMemoKey& key) const
+    {
+        std::size_t h = std::hash<const void*>{}(key.node);
+        h ^= (key.level * 0x9e3779b97f4a7c15ULL) + (h << 6) + (h >> 2);
+        h ^= (static_cast<std::size_t>(key.spaces) << 1 | (key.tab ? 1u : 0u)) + (static_cast<std::size_t>(key.dialect) << 16) + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct CallMemo
+{
+    std::unordered_map<CallMemoKey, std::string, CallMemoHash> texts;
+    std::size_t bytes = 0;
+};
+
+// What the memo may hold before it starts again (an outermost call formats a
+// whole listing: every call's text, at every depth, would otherwise stay).
+constexpr std::size_t kCallMemoBudget = std::size_t(256) << 20;
+
+thread_local CallMemo* gCallMemo = nullptr;
+
+// The outermost formatting call owns the memo; nested ones share it.
+class CallMemoScope
+{
+public:
+    CallMemoScope()
+    {
+        if (!gCallMemo)
+        {
+            gCallMemo = &memo_;
+            owner_ = true;
+        }
+    }
+    ~CallMemoScope()
+    {
+        if (owner_)
+            gCallMemo = nullptr;
+    }
+    CallMemoScope(const CallMemoScope&) = delete;
+    CallMemoScope& operator=(const CallMemoScope&) = delete;
+
+private:
+    CallMemo memo_;
+    bool owner_ = false;
+};
+
+// A memo of its own while a temporary copy of AST nodes is formatted.
+class CallMemoBarrier
+{
+public:
+    CallMemoBarrier()
+        : saved_(gCallMemo)
+    {
+        gCallMemo = &memo_;
+    }
+    ~CallMemoBarrier() { gCallMemo = saved_; }
+    CallMemoBarrier(const CallMemoBarrier&) = delete;
+    CallMemoBarrier& operator=(const CallMemoBarrier&) = delete;
+
+private:
+    CallMemo memo_;
+    CallMemo* saved_;
+};
 
 class Formatter
 {
@@ -436,11 +536,13 @@ public:
 
     static bool tableRendersMultiline(const Table& table, std::size_t indentationWidth)
     {
+        const CallMemoBarrier barrier; // formats a copy (see CallMemo)
         return compactedTableRendersMultiline(tableWithoutShadowedLiteralFields(table), indentationWidth);
     }
 
     void formatTable(const Table& table)
     {
+        const CallMemoBarrier barrier; // formats a copy (see CallMemo)
         const Table compacted = tableWithoutShadowedLiteralFields(table);
         if (compactedTableRendersMultiline(compacted, indentationWidth()))
             writeTableMultiline(compacted);
@@ -812,7 +914,49 @@ public:
         out.push_back(']');
     }
 
+    // Append what `format` appends, from the memo when this node was formatted
+    // at this indentation before (see CallMemo).
+    template<class F>
+    void memoized(const void* node, F&& format)
+    {
+        CallMemo* memo = gCallMemo;
+        if (!memo)
+        {
+            format();
+            return;
+        }
+        const CallMemoKey key{node, indentationLevel, indentationMode.spaces, indentationMode.tab, static_cast<int>(dialect)};
+        if (const auto found = memo->texts.find(key); found != memo->texts.end())
+        {
+            out += found->second;
+            return;
+        }
+        const std::size_t start = out.size();
+        format();
+        // the nested calls may have filled (or restarted) the memo meanwhile
+        memo = gCallMemo;
+        if (!memo)
+            return;
+        if (memo->bytes > kCallMemoBudget)
+        {
+            memo->texts.clear();
+            memo->bytes = 0;
+        }
+        memo->bytes += out.size() - start;
+        memo->texts.emplace(key, out.substr(start));
+    }
+
     void formatCall(const Call& call)
+    {
+        memoized(&call, [&] { formatCallText(call); });
+    }
+
+    void formatMethodCall(const MethodCall& call)
+    {
+        memoized(&call, [&] { formatMethodCallText(call); });
+    }
+
+    void formatCallText(const Call& call)
     {
         const bool wrap = shouldWrapLeftRvalue(*call.value);
         if (wrap)
@@ -825,7 +969,7 @@ public:
         out.push_back(')');
     }
 
-    void formatMethodCall(const MethodCall& call)
+    void formatMethodCallText(const MethodCall& call)
     {
         const bool wrap = shouldWrapLeftRvalue(*call.value);
         if (wrap)
@@ -1092,6 +1236,7 @@ std::string indentLines(const Block& block)
 template<class F>
 std::string withFormatter(F&& f)
 {
+    const CallMemoScope memo;
     std::string out;
     Formatter formatter(out);
     f(formatter);
@@ -1306,6 +1451,7 @@ std::string toString(const Statement& statement)
                               return "__close_uv(" + locals + ")";
                           },
                           [](const SetList& setList) {
+                              const CallMemoBarrier barrier; // formats a copy (see CallMemo)
                               std::vector<RValue> values = setList.values;
                               if (setList.tail)
                                   values.push_back(*setList.tail);
@@ -1319,6 +1465,7 @@ std::string toString(const Statement& statement)
 
 std::string formatBlock(const Block& block, IndentationMode mode, OutputDialect dialect)
 {
+    const CallMemoScope memo;
     std::string out;
     Formatter formatter(out, 0, mode, dialect);
     formatter.formatBlockNoIndent(block);

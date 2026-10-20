@@ -61,6 +61,35 @@ errors are recorded whether or not it has been reached.
 > without `--disable-builtins bit32.band` it reports "0 schedules" for every
 > sample, including ones that have them.
 
+## Property reads: `--envdump-members`
+
+The call log never sees a property read. `part.Name`, `v.X`, `cf.Position` and
+`game.ChildAdded` are `GETTABLEKS`/`GETTABLE` on a userdata, not calls, and a
+Luraph VM indexes with the key in a register (`inst[k]`), so they reached no
+channel at all -- every property a fingerprint read was invisible.
+`--envdump-members` (implies `--envdump`) logs every member read and write on a
+host object -- userdata or a vector -- with the value read or written, decoded
+from the instruction stream like the rest of this log:
+
+```
+#2  t.lua:3 pc=8  [index] (userdata: ..., name: Folder, class: Folder, path: Folder) .Name  -> "Folder"  [total 1]
+#5  t.lua:4 pc=14  [newindex] (userdata: ..., class: Folder, ...) .Name = "x"  [total 1]
+#7  t.lua:6 pc=24  [index] (Vector3: 1, 2, 3) .X  -> 1  [total 1]
+#10  t.lua:7 pc=1  [index] (userdata: ...) .Nope  -> <did not return>  [total 1]
+```
+
+A read that raised is `<did not return>`, as a call is. Method calls are still
+logged as calls; this adds the reads that fetch them (`.GetChildren -> function`)
+and every plain property.
+
+## Exact numbers: `--envdump-exact`
+
+Numbers are written `%.14g`, which does not round-trip a double, so a logged
+call cannot be replayed bit-exactly against a client. `--envdump-exact` (implies
+`--envdump`) writes them `%.17g`, and vector components `%.9g` (float32
+round-trips at nine digits). Use it to lift a sample's exact inputs -- its math
+battery, say -- into a Studio probe.
+
 ## Comparing two builds: `--envdump-canonical`
 
 To prove a transformation did not change behaviour, run the original and the

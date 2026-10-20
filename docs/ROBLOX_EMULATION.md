@@ -698,11 +698,33 @@ the STANDARD, not the thing being emulated. It agreed with the standard on all
 were eventually measured. An oracle that is not the emulated system confirms
 only that the code is self-consistent.
 
-`graphemes` iterates grapheme clusters, yielding each cluster's start and end
-byte offsets. Full UAX #29 segmentation needs data this host does not carry, so
-clusters break at every codepoint except combining marks, variation selectors
-and ZWJ sequences, which stay attached: exact for Latin and accented text,
-conservative for emoji.
+`graphemes(s [, i [, j]])` iterates extended grapheme clusters, yielding each
+cluster's start and end byte offsets. A client's segmentation is **standard
+UAX #29 on Unicode 17.0.0** -- unlike its normalisation, this one IS the
+standard: it passes all 764 cases of 17.0's `GraphemeBreakTest.txt` (and every
+15.1 and 16.0 case but the one 17.0 changed). The version shows in three places:
+U+0897 is Extend (16.0), Myanmar conjuncts join through Indic_Conjunct_Break
+(17.0), and the 689 assigned non-emoji symbols 17.0 removed from
+Extended_Pictographic (U+2701, U+2605, the mahjong tiles, ...) break after a
+ZWJ. This host carries the three properties the rules read in
+`src/GraphemeBreakTable.hpp`, generated from the 17.0 UCD files by
+`tools/gen_grapheme_table.py`. Measured 2026-10-17; pinned by the `graphemes`
+fixture of `tests/client_maths_runtime.cmake`. Two client behaviours are not in
+the standard:
+
+- **Ill-formed UTF-8 never raises.** A byte that cannot start a sequence
+  (80-C1, F5-FF) is a unit of its own; a sequence stops at the first byte
+  outside its allowed range *and takes that byte with it* (`E2 28 A1` splits
+  `[E2 28][A1]`, `ED A0 80` splits `[ED A0][80]`, `C2 'x'` is one unit); one cut
+  off by the end is what it read. Each bad unit is an ordinary character
+  (Other): it takes a following combining mark and follows a Prepend.
+- **The bounds.** A negative `i` or `j` counts from the end, and one that lands
+  before the string gives an empty iterator; 0 means 1; `j` past the end is the
+  end; `i` past the end or `i > j` is empty. Iteration starts at the cluster
+  that *contains* byte `i` and yields every cluster that *starts* at or before
+  `j`, whole -- so `utf8.graphemes("d" .. U+034D, 2, 2)` yields `1-3`. Nothing about
+  the bounds raises. (This host used to raise "initial position out of bounds"
+  and cut clusters at `j`.)
 
 `debug` gains `profilebegin`, `profileend`, `getmemorycategory`,
 `setmemorycategory`, `resetmemorycategory` and `dumpcodesize`. The profiling and
@@ -807,7 +829,12 @@ turn true, and neither would a client. The 100 ms are wall time: under
 `--debugger`, which slows a script down, `Loaded` lands at a different point of
 the program than without it (Luraph v15 then takes a path that prints `Roblox
 scheduler: cannot resume dead coroutine`). A waiter the program closed before
-`Loaded` fired is dropped quietly.
+`Loaded` fired is dropped quietly -- and so, since 2026-10-16, is any closed
+waiter: a wake pushes its resume values before resuming, and on a thread
+`coroutine.close` emptied that made `coroutine.status` read "suspended", so
+`coroutine.create(task.wait)`, `resume(co, 0)`, `close(co)` (Luraph v15.1 does
+exactly this) still printed the message. The scheduler now treats a thread with
+no frames and nothing below its resume values as finished.
 
 Before 2026-10-11 the game was loaded from the start and `Loaded` never fired,
 so `game.Loaded:Wait()` waited forever.
@@ -1214,6 +1241,62 @@ settings() == settings()   --> true
 settings().ClassName       --> GlobalSettings
 stats().ClassName          --> Stats
 ```
+
+### CFrame and vector maths: float32, the UCRT's float trig, G3D's structures
+
+Measured 2026-10-16 against Studio with discriminating inputs (probes BAT1,
+FIT1-FIT3: random frames, deliberately non-orthonormal ones, the gimbal edges,
+all six Euler orders, angles where the trig implementations disagree), and
+pinned by `tests/client_maths_runtime.cmake`, which holds the captures. A
+Luraph v15.1 build runs a battery of exactly these calls, so "close" is not
+enough: the host computed most of them in double, and was one or more ULP out on
+most outputs, with four functions structurally wrong.
+
+**Two rules hold for everything below.**
+
+1. Every operation rounds to float32 in source order -- `(a*b + c*d) + e*f` --
+   never accumulated in double and narrowed once.
+2. `sin`, `cos`, `asin`, `acos` are the UCRT's `sinf`/`cosf`/`asinf`/`acosf`,
+   **not** the correctly rounded value. They differ on 0.26% of float inputs
+   (sin/cos) and on 5 of 51 measured asin/acos inputs. On angles chosen where
+   they differ, the client matched the UCRT 24/24 and the correctly rounded
+   value 0/24; asin/acos 51/51. The host links the same UCRT and calls it.
+   `atan2f` agrees with the correctly rounded value on 100,000 random pairs.
+
+| operation | what a client does | fit |
+|---|---|---|
+| `fromEulerAngles(x,y,z,order)`, `Angles`, `fromEulerAnglesXYZ/YXZ`, `fromOrientation` | the axis matrices multiplied `(A*B)*C` in the order's letter order, **structural zeros left out of every sum** (the closed form) | 78/78 + 13/13 ×4 |
+| `fromEulerAngles` order argument | honoured -- it was ignored, so all six orders built XYZ | |
+| `fromAxisAngle` | G3D `Matrix3::fromAxisAngle`, axis normalised by reciprocal multiply | 13/13 |
+| `Inverse` | transpose; translation `0 - (Rᵀp)` (negating gives -0 for the identity) | 16/16 |
+| `ToObjectSpace(b)` | `Inverse() * b` | 16/16 |
+| `VectorToWorldSpace(v)` | `R v` -- not `transformPoint - position` | 16/16 |
+| `PointToObjectSpace(v)` | `Rᵀ(v - p)`, nothing added after (a `+0` turned -0 into +0) | 16/16 |
+| `ToEulerAngles(order)`, `ToEulerAnglesXYZ/YXZ`, `ToOrientation` | G3D `toEulerAngles*` for each order, float32, `asinf` | 16/16 ×6 |
+| `ToAxisAngle` | G3D `toAxisAngle`; the axis unitized with G3D's tolerance, so a symmetric matrix answers `(0,0,0)`, not NaN | 16/16, 51/51 |
+| `Orthonormalize` | G3D Gram-Schmidt over the columns, the third reduced by `(d0*q0 + d1*q1)` | 16/16 |
+| `AngleBetween` | **in double**: `acos((trace(AᵀB) - 1) * 0.5)` from the float32 components | 29/30 |
+| `Lerp` | position `a + (b-a)*t` in float32; rotation a quaternion slerp (was a linear blend of the nine components) | position 16/16; rotation 13/26 |
+| `fromRotationBetweenVectors` | a shortest-arc quaternion (Ogre `getRotationTo`) | special cases; general 1-3 ULP |
+| `FuzzyEq` (all three types) | per component: equal, or `|a-b| <= eps*(1+|self|)` | 1200/1200 |
+| CFrame `FuzzyEq` | positions, and the RELATIVE rotation `AᵀB` against the identity -- a non-orthonormal frame is not fuzzy-equal to itself | 16/18 rotational |
+| `FuzzyEq` tolerance | absent: 1e-5; Vector2/CFrame refuse an explicit nil and anything outside [0, 0.1] (`The eps value provided to FuzzyEq should be a small positive value <= 0.1`); Vector3 takes an explicit nil as 0 and any number | |
+| Vector3 `Dot` | float32, left to right | 17/17 |
+| Vector3 `Angle(b, axis)` | `atan2f(|a×b|, a·b)`; a zero cross answers `0` or the **double** `math.pi`; negative when `(a×b)·axis < 0` (the axis was ignored) | 17/17, 34/34 |
+| Vector2 `Dot`, `Cross`, `Angle` | float32 (they returned doubles); `Angle` is `atan2f(cross, dot)`, absolute unless signed | 11/11 |
+| Vector2 `Unit`, `/ number` | reciprocal multiply (Vector3 `/ number` divides -- the types differ) | 11/11, 16/16 |
+| `UDim2:Lerp` offsets | rounded half away from zero (they were truncated) | 336/336 |
+
+**Not reproduced, and recorded rather than fudged:** `Lerp` between two
+rotations (13 of 26 exact, the rest 1-3 ULP: the best of ~600 slerp variants);
+`fromRotationBetweenVectors` on general vectors (1-3 ULP in every component of
+the quaternion, which looks like a different normalisation inside the client)
+and two antiparallel pairs (the sign of a zero); one `AngleBetween` row (one
+double ULP).
+
+A Luraph v15.1 build discards most battery results (`GetBoundingRect` included)
+and reads the rest; none of the residue above is on the path its key takes
+(`tools/recover_rc4_keys.py` reads the same key A with and without these fixes).
 
 ### Path2D curve evaluation is float32 grouping-sensitive
 

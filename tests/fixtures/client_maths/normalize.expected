@@ -1,0 +1,11 @@
+NORM| nfc_sample ed98bced9384ed82beec8babec9fb8eca892c882ed8997eb9da6
+NORM| nfd_sample e1848ce185aae186abe18492e185a2e186b7e18480e185b5e186b1e18489e185aee186ade18483e185afe186bc
+NORM| nfc_LV eab080
+NORM| nfc_LVT eab081
+NORM| nfc_syl_T eab081
+NORM| nfd_syl e18480e185a1
+NORM| nfd_sylT e18480e185a1e186a8
+NORM| nfc_syl eab081
+NORM| nfd_LV e18480e185a1
+NORM| nfc_A0311 c882
+NORM| nfd_0202 41cc91

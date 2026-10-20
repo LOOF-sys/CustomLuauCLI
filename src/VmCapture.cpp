@@ -475,6 +475,10 @@ namespace
 struct EnvCanonicaliser
 {
     bool enabled = false;
+    // --envdump-exact: numbers and vector components in %.17g, which round-trips
+    // a double, instead of the readable %.14g that does not. Replaying a logged
+    // call bit-exactly against a real client needs the exact inputs.
+    bool exactNumbers = false;
     // Keyed by "<kind>@<address>" so the kind is part of the identity without
     // needing an ordered map or a hash for std::pair.
     std::unordered_map<std::string, std::string> labels;
@@ -520,6 +524,7 @@ VmCapture::VmCapture(CaptureConfig config)
     // table cleared -- a second capture in one process starts again at #1
     // rather than continuing the first one's numbering.
     envCanonicaliser().enabled = config_.envLogCanonical;
+    envCanonicaliser().exactNumbers = config_.envLogExact;
     envCanonicaliser().reset();
 
     if (!config_.substitutionMap.empty())
@@ -1704,7 +1709,8 @@ void appendEnvValue(std::string& out, lua_State* state, const TValue* v)
         if (n == static_cast<double>(static_cast<long long>(n)))
             std::snprintf(text, sizeof(text), "%lld", static_cast<long long>(n));
         else
-            std::snprintf(text, sizeof(text), "%.14g", n);
+            std::snprintf(text, sizeof(text),
+                          envCanonicaliser().exactNumbers ? "%.17g" : "%.14g", n);
         out += text;
         return;
     }
@@ -1721,7 +1727,9 @@ void appendEnvValue(std::string& out, lua_State* state, const TValue* v)
         // Printing a fake address would be worse than printing none.
         const float* components = vvalue(v);
         char vectorText[96];
-        std::snprintf(vectorText, sizeof(vectorText), "(Vector3: %.14g, %.14g, %.14g)",
+        std::snprintf(vectorText, sizeof(vectorText),
+                      envCanonicaliser().exactNumbers ? "(Vector3: %.9g, %.9g, %.9g)"
+                                                      : "(Vector3: %.14g, %.14g, %.14g)",
                       static_cast<double>(components[0]),
                       static_cast<double>(components[1]),
                       static_cast<double>(components[2]));
@@ -2427,6 +2435,73 @@ void VmCapture::onEnvStep(lua_State* state)
         // Bailed: dropped on purpose. The GETIMPORT+CALL it fell through to is
         // about to be logged by the ordinary path, and counting both is the
         // defect this exists to prevent.
+    }
+
+    // --envdump-members: every member read or write on a HOST object --
+    // userdata (Instances, datatypes, signals) or a vector. A Luraph VM indexes
+    // `inst[k]` with the key in a register, so GETTABLE as well as GETTABLEKS;
+    // neither reaches the call log, which made every property read of a
+    // fingerprint (Name, Parent, AbsoluteSize, X) invisible. Decoded from the
+    // instruction stream like everything else here: nothing is installed.
+    if (config_.envLogMembers
+        && (opcode == LOP_GETTABLEKS || opcode == LOP_GETTABLE
+            || opcode == LOP_SETTABLEKS || opcode == LOP_SETTABLE)
+        && !(config_.envLogMax > 0 && impl_->envEntries >= config_.envLogMax))
+    {
+        const StkId object = ci->base + LUAU_INSN_B(instruction);
+        const bool keyed = opcode == LOP_GETTABLEKS || opcode == LOP_SETTABLEKS;
+        const TString* key = nullptr;
+        if (keyed)
+        {
+            key = constantString(proto, static_cast<int>(pc[1]));
+        }
+        else
+        {
+            const StkId slot = ci->base + LUAU_INSN_C(instruction);
+            if (slot < ci->top && ttisstring(slot))
+                key = tsvalue(slot);
+        }
+        if (key && object < ci->top && (ttisuserdata(object) || ttisvector(object)))
+        {
+            const bool write = opcode == LOP_SETTABLEKS || opcode == LOP_SETTABLE;
+            const std::string name = std::string(write ? "[newindex] ." : "[index] .")
+                + std::string(getstr(key), key->len);
+            const std::uint64_t total = ++impl_->envCounts[name];
+            ++impl_->envEntries;
+            Impl::EnvPending entry;
+            std::string& line = entry.text;
+            line += "#";
+            line += std::to_string(impl_->envEntries);
+            line += "  ";
+            appendEnvSite(line, proto, static_cast<int>(pc - proto->code));
+            line += write ? "  [newindex] " : "  [index] ";
+            appendEnvValue(line, state, object);
+            line += " .";
+            line.append(getstr(key), key->len);
+            if (write)
+            {
+                const StkId value = ci->base + LUAU_INSN_A(instruction);
+                line += " = ";
+                if (value < ci->top)
+                    appendEnvValue(line, state, value);
+                line += "  [total ";
+                line += std::to_string(total);
+                line += "]\n";
+                emitEnvLine(std::move(line), impl_->envEntries);
+            }
+            else
+            {
+                // The value lands in A; the next step in this frame reads it,
+                // and a read that raised is flushed as <did not return>.
+                entry.ci = ci;
+                entry.resultRegister = LUAU_INSN_A(instruction);
+                entry.wanted = 1;
+                entry.name = name;
+                entry.total = total;
+                entry.entryNumber = impl_->envEntries;
+                impl_->envPending.push_back(std::move(entry));
+            }
+        }
     }
 
     // Global reads and environment member reads are decoded straight out of the

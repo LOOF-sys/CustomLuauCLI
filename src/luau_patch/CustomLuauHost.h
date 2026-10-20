@@ -84,6 +84,15 @@ static_assert(sizeof(void*) == 8, "lua_State::userdata holds the host's counts")
 // set by src/LuauRuntime.cpp.
 extern void (*custom_luau_unyieldableerror)(lua_State* L);
 
+// Called when an error ENDS a coroutine: nothing inside it caught the error, so
+// the coroutine dies and its resumer gets (false, error) -- an error no
+// debugprotectederror ever saw, as no pcall on that thread was there to swallow
+// it. Called from resume_finish with the thread's frames still in place and,
+// for LUA_ERRRUN, the error value on top of its stack (status says which).
+// Defined in the ldo.cpp copy; set by src/LuauRuntime.cpp. (owner, 2026-10-18:
+// an event inside a coroutine must not be one the debugger can miss.)
+extern void (*custom_luau_threaderror)(lua_State* L, int status);
+
 // The limit checks, in the ldo.cpp copy.
 void custom_luau_checkci(lua_State* L, CallInfo* ci);
 void custom_luau_checkcstack(lua_State* L, bool host);
